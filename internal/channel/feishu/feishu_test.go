@@ -1765,3 +1765,29 @@ func TestFeishuHelpersEdgeCases(t *testing.T) {
 		t.Fatalf("expected recoverPanic to log panic, got %q", recovered)
 	}
 }
+
+func TestCleanFeishuMentionsTenPlusUsers(t *testing.T) {
+	mentions := make([]feishuMention, 0, 11)
+	for i := 1; i <= 11; i++ {
+		m := feishuMention{
+			Key:  fmt.Sprintf("@_user_%d", i),
+			Name: fmt.Sprintf("User%d", i),
+		}
+		m.ID.OpenID = fmt.Sprintf("ou_%d", i)
+		mentions = append(mentions, m)
+	}
+	// Bot is @_user_1; @_user_10 and @_user_11 must NOT be partially matched by @_user_1!
+	mentions[0].Name = "WeftBot"
+	got := cleanFeishuMentions("@_user_1 ping @_user_10, @_user_11, and @_user_2", mentions, "ou_1")
+	want := "ping @User10, @User11, and @User2"
+	if got != want {
+		t.Fatalf("bot=@_user_1: got %q, want %q", got, want)
+	}
+
+	// Reverse order: @_user_10 appears before @_user_1, and bot is @_user_10.
+	got2 := cleanFeishuMentions("@_user_10 ask @_user_1 and @_user_11", mentions, "ou_10")
+	want2 := "ask @WeftBot and @User11"
+	if got2 != want2 {
+		t.Fatalf("bot=@_user_10: got %q, want %q", got2, want2)
+	}
+}

@@ -851,21 +851,45 @@ func cleanFeishuMentions(text string, mentions []feishuMention, botOpenID string
 		return ""
 	}
 	if botOpenID != "" {
+		type replPair struct {
+			old string
+			new string
+		}
+		pairs := make([]replPair, 0, len(mentions)*2)
 		for _, m := range mentions {
 			if m.Key == "" {
 				continue
 			}
 			if m.ID.OpenID == botOpenID {
-				text = strings.ReplaceAll(text, m.Key+" ", "")
-				text = strings.ReplaceAll(text, m.Key, "")
+				pairs = append(pairs,
+					replPair{old: m.Key + " ", new: ""},
+					replPair{old: m.Key, new: ""},
+				)
 				if m.Name != "" {
 					// Also strip @BotName emitted by "post" `at` elements.
-					text = strings.ReplaceAll(text, "@"+m.Name+" ", "")
-					text = strings.ReplaceAll(text, "@"+m.Name, "")
+					pairs = append(pairs,
+						replPair{old: "@" + m.Name + " ", new: ""},
+						replPair{old: "@" + m.Name, new: ""},
+					)
 				}
 			} else if m.Name != "" {
-				text = strings.ReplaceAll(text, m.Key, "@"+m.Name)
+				pairs = append(pairs, replPair{old: m.Key, new: "@" + m.Name})
 			}
+		}
+		if len(pairs) > 0 {
+			// Sort longest-key-first so @_user_10 matches before @_user_1, and apply in a
+			// single pass so replacement names cannot be re-matched by later keys.
+			slices.SortFunc(pairs, func(a, b replPair) int {
+				if len(a.old) != len(b.old) {
+					return len(b.old) - len(a.old)
+				}
+				return strings.Compare(a.old, b.old)
+			})
+			args := make([]string, 0, len(pairs)*2)
+			for _, p := range pairs {
+				args = append(args, p.old, p.new)
+			}
+			text = strings.NewReplacer(args...).Replace(text)
 		}
 		return strings.TrimSpace(text)
 	}
