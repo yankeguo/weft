@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/session"
 )
 
 func TestParseMode(t *testing.T) {
@@ -78,12 +79,20 @@ func TestAllocateUIDConcurrencyAndPersistence(t *testing.T) {
 		}
 	}
 
+	wantPath := filepath.Join(root, "data", "users", ".uidmap.json")
+	if UIDMapPath(root) != wantPath {
+		t.Fatalf("UIDMapPath = %q, want %q", UIDMapPath(root), wantPath)
+	}
 	info, err := os.Stat(UIDMapPath(root))
 	if err != nil {
 		t.Fatalf("stat uidmap: %v", err)
 	}
 	if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("uidmap permissions = %o, want 0600", perm)
+	}
+	// Ensure .uidmap.json / .uidmap.lock in data/users/ are never listed as users.
+	if listed, err := session.NewStore(root).ListUsers(); err != nil || len(listed) != 0 {
+		t.Fatalf("expected ListUsers to ignore .uidmap dotfiles, got (%v, %v)", listed, err)
 	}
 }
 

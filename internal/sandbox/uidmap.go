@@ -29,9 +29,9 @@ type uidMapData struct {
 
 var uidMapMu sync.Mutex
 
-// UIDMapPath returns the path to <rootDir>/data/.uidmap.json.
+// UIDMapPath returns the path to <rootDir>/data/users/.uidmap.json.
 func UIDMapPath(rootDir string) string {
-	return filepath.Join(rootDir, "data", uidMapFileName)
+	return filepath.Join(session.UsersRoot(rootDir), uidMapFileName)
 }
 
 // LookupUID returns the persisted UID for user without allocating a new entry.
@@ -56,20 +56,20 @@ func LookupUID(rootDir, user string) (uint32, bool, error) {
 
 // AllocateUID returns the persistent Linux UID/GID assigned to user under rootDir,
 // allocating and atomically persisting a new collision-free UID if needed.
-// Concurrency across processes is coordinated via flock on data/.uidmap.lock.
+// Concurrency across processes is coordinated via flock on data/users/.uidmap.lock.
 func AllocateUID(rootDir, user string) (uint32, error) {
 	if err := session.ValidateUser(user); err != nil {
 		return 0, err
 	}
-	dataDir := filepath.Join(rootDir, "data")
-	if err := os.MkdirAll(dataDir, 0o711); err != nil {
-		return 0, fmt.Errorf("create data dir: %w", err)
+	usersDir := session.UsersRoot(rootDir)
+	if err := os.MkdirAll(usersDir, 0o711); err != nil {
+		return 0, fmt.Errorf("create users dir: %w", err)
 	}
 
 	uidMapMu.Lock()
 	defer uidMapMu.Unlock()
 
-	lockPath := filepath.Join(dataDir, uidLockFileName)
+	lockPath := filepath.Join(usersDir, uidLockFileName)
 	unlock, err := lockFile(lockPath)
 	if err != nil {
 		return 0, err
@@ -77,7 +77,7 @@ func AllocateUID(rootDir, user string) (uint32, error) {
 	defer unlock()
 	_ = os.Chmod(lockPath, 0o600)
 
-	mapPath := filepath.Join(dataDir, uidMapFileName)
+	mapPath := filepath.Join(usersDir, uidMapFileName)
 	data := uidMapData{
 		NextUID: BaseUID,
 		Users:   make(map[string]uint32),

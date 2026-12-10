@@ -116,7 +116,7 @@ Every user principal (defaulting to `cli`, switchable via `--user <id>` or `WEFT
    - Writes are confined to the active user's `workspace/`; reads extend only to `workspace/` and the active agent's permitted `./skills/<name>/` directories (read-only). Both `..` traversal and symlink escapes pointing to other users' workspaces or `.env` are rejected by the OS kernel.
 2. **Linux Multi-UID OS Isolation (`--isolation auto | strict | off`, env `WEFT_ISOLATION`)**:
    - Automatically activates in `auto` mode when running on Linux as UID 0 (default in Docker containers); set `WEFT_ISOLATION=strict` to fail fast if UID isolation cannot be enforced.
-   - Assigns each user a persistent, collision-free Linux UID/GID (`20000..60000`, stored in `data/.uidmap.json` with `flock` synchronization).
+   - Assigns each user a persistent, collision-free Linux UID/GID (`20000..60000`, stored in `data/users/.uidmap.json` with `flock` synchronization).
    - Hardens directory permissions: `.env` (`0600`), `models/` & `agents/` & `sessions/` (`0700 root:root`), `data/` & `data/users/` & `skills/` (`0711 root:root` — traverse-only, no directory listing), `data/users/<user>/` (`0710 root:<user-gid>` — blocks cross-user traversal even if a user runs `chmod 777` inside their workspace), and `workspace/`/`home/`/`tmp/` (`0700 <uid>:<gid>`).
    - Spawns `bash` via `syscall.Credential` under the user's non-root UID/GID with cleared supplementary groups (zero Linux capabilities), `umask 0077`, and a scrubbed allowlist environment. Files created via `write_file`/`edit_file` are `f.Chown`ed on the open descriptor to `<uid>:<gid>` so user `bash` processes own them cleanly.
 

@@ -95,12 +95,6 @@ func HardenRoot(rootDir string) error {
 	if err := chmodIgnoreROFS(dataDir, 0o711); err != nil {
 		return err
 	}
-	if err := tightenIfExists(filepath.Join(dataDir, uidMapFileName), 0o600, 0, 0); err != nil {
-		return err
-	}
-	if err := tightenIfExists(filepath.Join(dataDir, uidLockFileName), 0o600, 0, 0); err != nil {
-		return err
-	}
 
 	usersDir := filepath.Join(dataDir, "users")
 	if err := os.MkdirAll(usersDir, 0o711); err != nil {
@@ -110,6 +104,12 @@ func HardenRoot(rootDir string) error {
 		return err
 	}
 	if err := chmodIgnoreROFS(usersDir, 0o711); err != nil {
+		return err
+	}
+	if err := tightenIfExists(filepath.Join(usersDir, uidMapFileName), 0o600, 0, 0); err != nil {
+		return err
+	}
+	if err := tightenIfExists(filepath.Join(usersDir, uidLockFileName), 0o600, 0, 0); err != nil {
 		return err
 	}
 

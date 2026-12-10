@@ -116,7 +116,7 @@ ENTRYPOINT ["/usr/local/bin/weft"]
    - 写操作严格限定在当前用户的 `workspace/` 内；读操作仅限 `workspace/` 与当前 Agent 被授权的 `./skills/<name>/`（只读）。任何 `..` 路径穿越或软链逃逸（如指向他人 workspace 或 `.env`）都会在内核层被拒绝。
 2. **Linux 多 UID 系统级隔离（`--isolation auto | strict | off`，环境变量 `WEFT_ISOLATION`）**：
    - `auto`（默认）在 Linux 且以 UID 0 运行时（Docker 容器默认形态）自动开启；生产环境可设 `WEFT_ISOLATION=strict`，若无法开启多 UID 隔离则直接快速失败。
-   - 为每个用户分配持久化、无冲突的独立 Linux UID/GID（`20000..60000`，通过 `flock` 并发安全地持久化在 `data/.uidmap.json`）。
+   - 为每个用户分配持久化、无冲突的独立 Linux UID/GID（`20000..60000`，通过 `flock` 并发安全地持久化在 `data/users/.uidmap.json`）。
    - 自动收紧目录权限：`.env`（`0600`）、`models/` / `agents/` / `sessions/`（`0700 root:root`）、`data/` / `data/users/` / `skills/`（`0711 root:root`，仅可穿过、禁止 `ls` 列举）、`data/users/<user>/`（`0710 root:<user-gid>`，即使用户在自己 workspace 内执行 `chmod 777`，其他用户仍会被挡在用户根目录外）、`workspace/` / `home/` / `tmp/`（`0700 <uid>:<gid>`）。
    - `bash` 子进程通过 `syscall.Credential` 降权至该用户的非 root UID/GID 并清空附加组（内核自动清零全部 Linux capabilities），同时启用 `umask 0077` 与白名单环境变量；`write_file`/`edit_file` 写入文件时直接在打开的 FD 上 `f.Chown` 为 `<uid>:<gid>`，与 `bash` 权限无缝衔接。
 
