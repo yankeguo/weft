@@ -45,10 +45,11 @@
 
 ### 容器打包思路
 
-官方多架构镜像（`linux/amd64`、`linux/arm64`）发布至 GHCR：
+官方多架构镜像（`linux/amd64`、`linux/arm64`）同步发布至 GHCR、Docker Hub 与 Quay.io：
 
-- `ghcr.io/yankeguo/weft:latest` — 由 `main` 主分支构建推送
-- `ghcr.io/yankeguo/weft:<version>` — 由 Git Tag 去除前缀 `v` 后构建推送（例如 `v0.2.0` → `0.2.0`）
+- `ghcr.io/yankeguo/weft`、`docker.io/yankeguo/weft`、`quay.io/yankeguo/weft`
+- `:latest` — 由 `main` 主分支构建推送
+- `:<version>` — 由 Git Tag 去除前缀 `v` 后构建推送（例如 `v0.2.0` → `0.2.0`）
 
 由于全部静态配置均位于根目录，而全部可变运行时数据均收敛在 `./data/`，支持两种常见打包方式：
 

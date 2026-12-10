@@ -56,7 +56,7 @@ weft run --user feishu_ou_123 -y "Create notes.md in my workspace"
 
 ## Container Usage (Multi-Stage Fat Image)
 
-The official image (`ghcr.io/yankeguo/weft:latest`, or pinned `ghcr.io/yankeguo/weft:<version>`) is intentionally lightweight (Alpine + a single static `CGO_ENABLED=0` binary at `/usr/local/bin/weft`).
+The official image (`ghcr.io/yankeguo/weft:latest`, also mirrored to `docker.io/yankeguo/weft` and `quay.io/yankeguo/weft`, or pinned `:<version>`) is intentionally lightweight (Alpine + a single static `CGO_ENABLED=0` binary at `/usr/local/bin/weft`).
 
 When your agent needs a rich ("fat") runtime environment—such as `python3`, `node`, `git`, `jq`, or custom internal CLIs—pull the static `weft` binary into your own base image via a multi-stage `Dockerfile` and run `weft` as the container's main process:
 

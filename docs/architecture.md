@@ -45,10 +45,11 @@ English | [简体中文](./architecture.zh.md) · [Back to README](../README.md)
 
 ### Container Packaging
 
-Official multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR:
+Official multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR, Docker Hub, and Quay.io:
 
-- `ghcr.io/yankeguo/weft:latest` — built from `main`
-- `ghcr.io/yankeguo/weft:<version>` — built from git tags with any leading `v` trimmed (e.g. `v0.2.0` → `0.2.0`)
+- `ghcr.io/yankeguo/weft`, `docker.io/yankeguo/weft`, `quay.io/yankeguo/weft`
+- `:latest` — built from `main`
+- `:<version>` — built from git tags with any leading `v` trimmed (e.g. `v0.2.0` → `0.2.0`)
 
 Because all configuration lives directly in the root and all mutable runtime data is confined to `./data/`, you can package your agent in two ways:
 

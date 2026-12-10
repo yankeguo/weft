@@ -56,7 +56,7 @@ weft run --user feishu_ou_123 -y "在我的 workspace 里创建 notes.md"
 
 ## 容器化使用（Multi-Stage 嵌入自定义 Fat 镜像）
 
-官方镜像 `ghcr.io/yankeguo/weft:latest`（以及按版本发布的 `ghcr.io/yankeguo/weft:<version>`）本身是极轻量化镜像（Alpine + 位于 `/usr/local/bin/weft` 的 `CGO_ENABLED=0` 静态二进制）。
+官方镜像 `ghcr.io/yankeguo/weft:latest`（同步发布至 `docker.io/yankeguo/weft` 与 `quay.io/yankeguo/weft`，均支持按版本固定 `:<version>`）本身是极轻量化镜像（Alpine + 位于 `/usr/local/bin/weft` 的 `CGO_ENABLED=0` 静态二进制）。
 
 实际场景中，智能体通常需要丰富的工具链（如 `python3`、`node`、`git`、`jq` 或内部 CLI）。推荐通过 Docker **multi-stage** 直接从官方镜像拷贝静态 `weft` 二进制到你自己的 **fat 基础镜像** 中，并将 `weft` 作为容器主进程（`ENTRYPOINT`）：
 
