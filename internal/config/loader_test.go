@@ -126,10 +126,14 @@ Follow these steps.
 		t.Fatalf("unexpected coder subagent permissions")
 	}
 
-	// Verify default model resolved from front matter `default: true`
-	defModel, err := reg.ResolveModel("", nil)
-	if err != nil || defModel.Name != "claude" {
-		t.Fatalf("ResolveModel('') = %+v, %v; want claude", defModel, err)
+	// Verify model binding: explicit agent model vs fallback to default: true model
+	boundModel, err := reg.ResolveModel(defAg)
+	if err != nil || boundModel.Name != "claude" {
+		t.Fatalf("ResolveModel(coder) = %+v, %v; want claude", boundModel, err)
+	}
+	fallbackModel, err := reg.ResolveModel(reg.Agents["reviewer"])
+	if err != nil || fallbackModel.Name != "claude" {
+		t.Fatalf("ResolveModel(reviewer) = %+v, %v; want default claude", fallbackModel, err)
 	}
 
 	// Verify skill discovery and companion files

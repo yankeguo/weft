@@ -438,24 +438,19 @@ func (r *Registry) ResolveAgent(name string) (*AgentConfig, error) {
 	}, nil
 }
 
-// ResolveModel resolves a model in priority order:
-// explicit name > agent.Model > model with default: true > first sorted model.
-func (r *Registry) ResolveModel(name string, agent *AgentConfig) (*ModelConfig, error) {
+// ResolveModel resolves the model bound to agent.
+// If agent specifies a model in front matter, that model is required;
+// otherwise the default model (default: true, or first sorted model) is assigned automatically.
+func (r *Registry) ResolveModel(agent *AgentConfig) (*ModelConfig, error) {
 	if len(r.Models) == 0 {
 		return nil, fmt.Errorf("no models found in ./models; run `weft init` or create ./models/<name>.md")
 	}
-	lookup := func(n string) (*ModelConfig, error) {
-		m, ok := r.Models[n]
+	if agent != nil && agent.Model != "" {
+		m, ok := r.Models[agent.Model]
 		if !ok {
-			return nil, fmt.Errorf("model %q not found (available: %s)", n, strings.Join(r.ModelNames(), ", "))
+			return nil, fmt.Errorf("agent %q references unknown model %q (available: %s)", agent.Name, agent.Model, strings.Join(r.ModelNames(), ", "))
 		}
 		return m, nil
-	}
-	if name != "" {
-		return lookup(name)
-	}
-	if agent != nil && agent.Model != "" {
-		return lookup(agent.Model)
 	}
 	if def := r.DefaultModelName(); def != "" {
 		return r.Models[def], nil

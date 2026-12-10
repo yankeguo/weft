@@ -48,7 +48,6 @@ type EventType string
 const (
 	EventMeta        EventType = "meta"
 	EventMessage     EventType = "message"
-	EventModelSwitch EventType = "model_switch"
 	EventAgentSwitch EventType = "agent_switch"
 	EventUsage       EventType = "usage"
 )
@@ -326,27 +325,19 @@ func (st *Store) AppendMessage(sess *Session, msg llm.Message) error {
 	})
 }
 
-// AppendModelSwitch records a model change event in the session log.
-func (st *Store) AppendModelSwitch(sess *Session, model string) error {
-	now := time.Now().UTC()
-	sess.Meta.Model = model
-	sess.Meta.UpdatedAt = now
-	return st.appendEvent(sess, Event{
-		Type:      EventModelSwitch,
-		Timestamp: now,
-		Model:     model,
-	})
-}
-
-// AppendAgentSwitch records an agent change event in the session log.
-func (st *Store) AppendAgentSwitch(sess *Session, agent string) error {
+// AppendAgentSwitch records an agent change (and its bound model) in the session log.
+func (st *Store) AppendAgentSwitch(sess *Session, agent, model string) error {
 	now := time.Now().UTC()
 	sess.Meta.Agent = agent
+	if model != "" {
+		sess.Meta.Model = model
+	}
 	sess.Meta.UpdatedAt = now
 	return st.appendEvent(sess, Event{
 		Type:      EventAgentSwitch,
 		Timestamp: now,
 		Agent:     agent,
+		Model:     model,
 	})
 }
 
@@ -439,13 +430,12 @@ func (st *Store) Load(user, id string) (*Session, error) {
 					if ev.Title != "" && sess.Meta.Title == "" {
 						sess.Meta.Title = ev.Title
 					}
-				case EventModelSwitch:
-					if ev.Model != "" {
-						sess.Meta.Model = ev.Model
-					}
 				case EventAgentSwitch:
 					if ev.Agent != "" {
 						sess.Meta.Agent = ev.Agent
+					}
+					if ev.Model != "" {
+						sess.Meta.Model = ev.Model
 					}
 				case EventUsage:
 					if ev.Usage != nil {

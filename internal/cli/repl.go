@@ -67,7 +67,7 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 	if err != nil {
 		return err
 	}
-	model, err := reg.ResolveModel(base.Model, ag)
+	model, err := reg.ResolveModel(ag)
 	if err != nil {
 		return err
 	}
@@ -92,16 +92,12 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 		return err
 	}
 
-	// If resuming a session without explicit --agent/--model flags, restore session's recorded agent/model.
-	if base.Session != "" {
-		if base.Agent == "" && sess.Meta.Agent != "" {
-			if restored, err := reg.ResolveAgent(sess.Meta.Agent); err == nil {
+	// If resuming a session without an explicit --agent flag, restore the session's recorded agent and its bound model.
+	if base.Session != "" && base.Agent == "" && sess.Meta.Agent != "" {
+		if restored, err := reg.ResolveAgent(sess.Meta.Agent); err == nil {
+			if m, merr := reg.ResolveModel(restored); merr == nil {
 				ag = restored
-			}
-		}
-		if base.Model == "" && sess.Meta.Model != "" {
-			if restored, err := reg.ResolveModel(sess.Meta.Model, ag); err == nil {
-				model = restored
+				model = m
 			}
 		}
 	}
@@ -130,10 +126,7 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 }
 
 func (st *replState) promptString() string {
-	label := st.model.Name
-	if st.ag != nil && st.ag.Name != st.reg.DefaultAgentName() && st.ag.Name != "default" {
-		label = st.ag.Name + ":" + label
-	}
+	label := st.ag.Name + ":" + st.model.Name
 	if len(st.pendingImages) > 0 {
 		label += fmt.Sprintf(" +%dimg", len(st.pendingImages))
 	}
@@ -253,8 +246,7 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		return true, nil
 	case "/help", "/h":
 		fmt.Fprint(st.app.Stdout, `Commands:
-  /model [name]              Show or switch active model
-  /agent [name]              Show or switch active agent
+  /agent [name]              Show active agent (with bound model) or switch agent
   /thinking [effort]         Override thinking effort (none|minimal|low|medium|high|xhigh|max)
   /skills                    List available skills for the active agent
   /skill <name> [prompt]     Load a skill and optionally send a prompt immediately
@@ -271,38 +263,26 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 `)
 		return false, nil
 
-	case "/model":
-		if rest == "" {
-			st.app.printModelDetail(st.model)
-			return false, nil
-		}
-		m, ok := st.reg.Models[rest]
-		if !ok {
-			return false, fmt.Errorf("model %q not found (available: %s)", rest, strings.Join(st.reg.ModelNames(), ", "))
-		}
-		st.model = m
-		_ = st.store.AppendModelSwitch(st.sess, m.Name)
-		fmt.Fprintf(st.app.Stdout, "Switched model to %s (%s / %s, vision=%v)\n", m.Name, m.Provider, m.EffectiveModelID(), m.Vision)
-		return false, nil
-
 	case "/agent":
 		if rest == "" {
-			fmt.Fprintf(st.app.Stdout, "Active agent: %s — %s\nAvailable: %s\n", st.ag.Name, st.ag.Description, strings.Join(st.reg.AgentNames(), ", "))
+			fmt.Fprintf(st.app.Stdout, "Active agent: %s — %s\nAvailable:    %s\n\nBound Model:\n",
+				st.ag.Name, st.ag.Description, strings.Join(st.reg.AgentNames(), ", "))
+			st.app.printModelDetail(st.model)
 			return false, nil
 		}
 		ag, err := st.reg.ResolveAgent(rest)
 		if err != nil {
 			return false, err
 		}
-		st.ag = ag
-		_ = st.store.AppendAgentSwitch(st.sess, ag.Name)
-		if ag.Model != "" {
-			if m, ok := st.reg.Models[ag.Model]; ok {
-				st.model = m
-				_ = st.store.AppendModelSwitch(st.sess, m.Name)
-			}
+		m, err := st.reg.ResolveModel(ag)
+		if err != nil {
+			return false, err
 		}
-		fmt.Fprintf(st.app.Stdout, "Switched agent to %s (model=%s)\n", st.ag.Name, st.model.Name)
+		st.ag = ag
+		st.model = m
+		_ = st.store.AppendAgentSwitch(st.sess, ag.Name, m.Name)
+		fmt.Fprintf(st.app.Stdout, "Switched agent to %s (model=%s, %s / %s, vision=%v)\n",
+			st.ag.Name, st.model.Name, st.model.Provider, st.model.EffectiveModelID(), st.model.Vision)
 		return false, nil
 
 	case "/thinking":
@@ -377,7 +357,7 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		if ag, err := newReg.ResolveAgent(st.ag.Name); err == nil {
 			st.ag = ag
 		}
-		if m, err := newReg.ResolveModel(st.model.Name, st.ag); err == nil {
+		if m, err := newReg.ResolveModel(st.ag); err == nil {
 			st.model = m
 		}
 		fmt.Fprintf(st.app.Stdout, "Reloaded configs from %s: %d model(s), %d agent(s), %d skill(s).\n",
@@ -434,10 +414,8 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 				st.ag = ag
 			}
 		}
-		if loaded.Meta.Model != "" {
-			if m, err := st.reg.ResolveModel(loaded.Meta.Model, st.ag); err == nil {
-				st.model = m
-			}
+		if m, err := st.reg.ResolveModel(st.ag); err == nil {
+			st.model = m
 		}
 		fmt.Fprintf(st.app.Stdout, "Resumed session %s (%d msgs, %d assets, agent=%s, model=%s)\n",
 			loaded.Meta.ID, len(loaded.Messages), loaded.AssetCount(), st.ag.Name, st.model.Name)
@@ -548,7 +526,7 @@ type replCompleter struct {
 }
 
 var slashCommands = []string{
-	"/help", "/model", "/agent", "/thinking", "/skills", "/skill",
+	"/help", "/agent", "/thinking", "/skills", "/skill",
 	"/image", "/reload", "/user", "/sessions", "/resume", "/new",
 	"/clear", "/usage", "/prompt", "/exit",
 }
@@ -571,8 +549,6 @@ func (c *replCompleter) Do(line []rune, pos int) ([][]rune, int) {
 	cmd, arg, _ := strings.Cut(prefix, " ")
 	arg = strings.TrimLeft(arg, " ")
 	switch strings.ToLower(cmd) {
-	case "/model":
-		return matchCandidates(arg, c.st.reg.ModelNames())
 	case "/agent":
 		return matchCandidates(arg, c.st.reg.AgentNames())
 	case "/skill":

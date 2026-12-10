@@ -40,7 +40,6 @@ func NewApp() *App {
 
 type commonFlags struct {
 	User     string
-	Model    string
 	Agent    string
 	Session  string
 	Thinking string
@@ -66,8 +65,6 @@ func (c *commonFlags) bindBase(fs *flag.FlagSet) {
 
 func (c *commonFlags) bindRun(fs *flag.FlagSet) {
 	c.bindBase(fs)
-	fs.StringVar(&c.Model, "model", c.Model, "Model name from ./models/")
-	fs.StringVar(&c.Model, "m", c.Model, "Alias for --model")
 	fs.StringVar(&c.Agent, "agent", c.Agent, "Agent name from ./agents/")
 	fs.StringVar(&c.Agent, "a", c.Agent, "Alias for --agent")
 	fs.StringVar(&c.Session, "session", c.Session, "Resume session by ID or 'last'")
@@ -234,7 +231,6 @@ Usage:
 
 Common Flags:
   -u, --user <name>        User identity for session/workspace isolation (default: cli, env: WEFT_USER)
-  -m, --model <name>       Model name from ./models/ (default: model with default: true)
   -a, --agent <name>       Agent name from ./agents/ (default: agent with default: true)
   -s, --session <id|last>  Resume an existing session
       --thinking <effort>  Override thinking effort (none|minimal|low|medium|high|xhigh|max)

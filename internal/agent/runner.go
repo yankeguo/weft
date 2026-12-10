@@ -90,9 +90,13 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 
 	// Fail fast if user explicitly attached images while using a non-vision model.
 	if userMsg.HasImages() && !req.Model.Vision {
+		agentName := "default"
+		if req.Agent != nil {
+			agentName = req.Agent.Name
+		}
 		return nil, fmt.Errorf(
-			"model %q does not support images (vision: false in %s); switch to a vision-capable model with /model or --model",
-			req.Model.Name, req.Model.SourcePath,
+			"model %q (bound to agent %q) does not support images (vision: false in %s); switch to an agent with a vision-capable model",
+			req.Model.Name, agentName, req.Model.SourcePath,
 		)
 	}
 
@@ -372,7 +376,7 @@ func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task str
 	if err != nil {
 		return "", err
 	}
-	model, err := a.runner.Registry.ResolveModel("", ag)
+	model, err := a.runner.Registry.ResolveModel(ag)
 	if err != nil {
 		return "", err
 	}

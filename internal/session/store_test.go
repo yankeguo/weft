@@ -96,8 +96,8 @@ func TestStoreLifecycleAssetsAndLazyHydration(t *testing.T) {
 		t.Fatalf("AppendMessage tool failed: %v", err)
 	}
 
-	if err := store.AppendModelSwitch(sess, "gpt-5"); err != nil {
-		t.Fatalf("AppendModelSwitch failed: %v", err)
+	if err := store.AppendAgentSwitch(sess, "reviewer", "gpt-5"); err != nil {
+		t.Fatalf("AppendAgentSwitch failed: %v", err)
 	}
 	if err := store.AppendUsage(sess, llm.Usage{InputTokens: 100, OutputTokens: 50}); err != nil {
 		t.Fatalf("AppendUsage failed: %v", err)
@@ -120,7 +120,7 @@ func TestStoreLifecycleAssetsAndLazyHydration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if loaded.Meta.Model != "gpt-5" || loaded.Meta.Title != "Inspect this image" {
+	if loaded.Meta.Agent != "reviewer" || loaded.Meta.Model != "gpt-5" || loaded.Meta.Title != "Inspect this image" {
 		t.Fatalf("unexpected loaded meta: %+v", loaded.Meta)
 	}
 	if loaded.Usage.InputTokens != 100 || loaded.Usage.OutputTokens != 50 {

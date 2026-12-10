@@ -9,8 +9,8 @@
 - **单一根目录契约（容器友好）**
   - 在 `weft` 根目录启动，全部配置直接从当前目录加载。
   - `./AGENTS.md`：全局系统与智能体指令。
-  - `./models/<name>.md`：文件名（支持子目录如 `openai/gpt-5.md`）即模型名；YAML Front Matter 配置 `provider`、`url`、`model`、`api_key`、`default: true`、`vision`、`thinking`、`extra_body` 等，Markdown 正文作为该模型专属附加指令。
-  - `./agents/<name>.md`：多智能体/角色定义；通过 Front Matter 的 `default: true` 标记默认 Agent，并可绑定模型、思考强度、工具白/黑名单、可见 Skill 及可委派子智能体（`subagents`）。
+  - `./models/<name>.md`：文件名（支持子目录如 `openai/gpt-5.md`）即模型名；YAML Front Matter 配置 `provider`、`url`、`model`、`api_key`、`default: true`（供未显式指定模型的 Agent 自动分配）、`vision`、`thinking`、`extra_body` 等，Markdown 正文作为该模型专属附加指令。
+  - `./agents/<name>.md`：多智能体/角色定义；通过 Front Matter 的 `default: true` 标记默认 Agent，强绑定其 `model`（省略时自动分配默认模型），并可配置思考强度、工具白/黑名单、可见 Skill 及可委派子智能体（`subagents`）。
   - `./skills/<name>/SKILL.md`：遵循开放 Agent Skills 规范，启动时仅将摘要注入 System Prompt，运行时通过 `load_skill` 按需加载。
   - 凭据隔离：支持 `${VAR}` 与 `${VAR:-default}` 插值（优先读取进程环境变量，回退本地 `.env`）；`.env` 仅用于内存配置渲染，不注入 `bash` 子进程环境。
 - **轻量化自研多协议 LLM 层**（标准库 HTTP + 无行长限制 SSE 解析）
@@ -119,7 +119,7 @@ extra_body: {}
 ---
 default: true                    # 标记为默认 Agent
 description: General-purpose engineering assistant.
-model: claude-sonnet             # 可选：覆盖默认模型
+model: claude-sonnet             # 强绑定的模型名（省略时自动分配标记 default: true 的默认模型）
 thinking: medium                 # 可选：覆盖模型思考强度
 tools:
   - "*"
@@ -136,10 +136,10 @@ max_turns: 50
 
 ```bash
 # 交互式对话（支持中文编辑、Tab 补全与 /reload 热重载）
-weft --model gpt-5 --agent reviewer
+weft --agent reviewer
 
 # 单次执行 + 多模态图片输入 + NDJSON 输出
-weft run --model claude-sonnet -i ./screenshot.png --output json "分析这个界面布局问题"
+weft run --agent default -i ./screenshot.png --output json "分析这个界面布局问题"
 
 # 模拟第三方渠道用户隔离运行
 weft run --user feishu_ou_123 -y "在我的 workspace 里创建 notes.md"
@@ -148,8 +148,7 @@ weft sessions --all-users
 
 ### 交互模式斜杠命令
 
-- `/model [name]` — 查看或切换模型
-- `/agent [name]` — 查看或切换 Agent
+- `/agent [name]` — 查看当前 Agent 及绑定模型，或切换 Agent
 - `/thinking [effort]` — 动态调整思考强度
 - `/skills` / `/skill <name> [prompt]` — 列出或主动加载 Skill
 - `/image <path> [prompt]` — 附加本地图片

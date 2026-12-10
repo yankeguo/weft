@@ -220,7 +220,11 @@ func (a *App) cmdAgents(base commonFlags, args []string) error {
 		}
 		modelStr := ag.Model
 		if modelStr == "" {
-			modelStr = "(default)"
+			if defModel := reg.DefaultModelName(); defModel != "" {
+				modelStr = defModel + " (default)"
+			} else {
+				modelStr = "(default)"
+			}
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", label, modelStr, strings.Join(ag.Subagents, ","), ag.Description, relDisplay(reg.RootDir, ag.SourcePath))
 	}
@@ -413,7 +417,7 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 	if err != nil {
 		return err
 	}
-	model, err := reg.ResolveModel(base.Model, ag)
+	model, err := reg.ResolveModel(ag)
 	if err != nil {
 		return err
 	}

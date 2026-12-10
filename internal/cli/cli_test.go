@@ -53,7 +53,7 @@ func TestCLIEndToEndRootInitCheckAndRun(t *testing.T) {
 		t.Fatalf("unexpected init output: %s", stdout)
 	}
 
-	// Add a local mock model pointing to srv.URL
+	// Add a local mock model and an agent strongly bound to it
 	mockModel := fmt.Sprintf(`---
 provider: openai
 url: %s
@@ -67,6 +67,15 @@ Always be concise.
 `, srv.URL)
 	if err := os.WriteFile(filepath.Join(root, "models", "mock.md"), []byte(mockModel), 0o644); err != nil {
 		t.Fatalf("write mock model: %v", err)
+	}
+	mockAgent := `---
+description: Mock test agent
+model: mock
+---
+You are a mock test agent.
+`
+	if err := os.WriteFile(filepath.Join(root, "agents", "mock-agent.md"), []byte(mockAgent), 0o644); err != nil {
+		t.Fatalf("write mock agent: %v", err)
 	}
 
 	// 2. weft check
@@ -87,8 +96,8 @@ Always be concise.
 		t.Fatalf("expected masked key & model body in show output:\n%s", stdout)
 	}
 
-	// 4. weft run (default cli user) creates users/cli/workspace
-	stdout, _, err = runCLI(root, "", "run", "--model", "mock", "--output", "json", "hi cli")
+	// 4. weft run (default cli user, via bound agent) creates users/cli/workspace
+	stdout, _, err = runCLI(root, "", "run", "--agent", "mock-agent", "--output", "json", "hi cli")
 	if err != nil {
 		t.Fatalf("weft run cli failed: %v", err)
 	}
@@ -96,8 +105,8 @@ Always be concise.
 		t.Fatalf("expected users/cli/workspace dir: %v", err)
 	}
 
-	// 5. weft run --user feishu_ou_123 --output json "hi"
-	stdout, _, err = runCLI(root, "", "run", "--user", "feishu_ou_123", "--model", "mock", "--output", "json", "hi")
+	// 5. weft run --user feishu_ou_123 --agent mock-agent --output json "hi"
+	stdout, _, err = runCLI(root, "", "run", "--user", "feishu_ou_123", "--agent", "mock-agent", "--output", "json", "hi")
 	if err != nil {
 		t.Fatalf("weft run feishu failed: %v", err)
 	}
