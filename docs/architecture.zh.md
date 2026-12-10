@@ -8,7 +8,7 @@
 
 ## 1. 单一根目录契约与容器化
 
-`weft` 始终在包含 `./models/`、`./agents/`、`./skills/` 或 `./mcp_servers/` 的 **weft 根目录**启动。
+`weft` 始终在包含 `./models/`、`./agents/`、`./skills/`、`./mcp_servers/` 或 `./channels/` 的 **weft 根目录**启动。
 
 ```text
 <weft-root>/                      # 启动目录（容器内如 WORKDIR /weft）
@@ -24,6 +24,9 @@
 │       └── SKILL.md
 ├── mcp_servers/                  # MCP 服务器定义（stdio / sse / streamable-http）
 │   └── github.md
+├── channels/                     # IM 与 HTTP 渠道定义（feishu / wecom / http）
+│   ├── feishu.md
+│   └── api.md
 └── data/                         # 全部运行时持久化状态（容器部署挂载单一 Volume）
     └── users/
         ├── cli/
@@ -42,6 +45,7 @@
 - 在常规运行模式（`weft`、`weft chat`、`weft run`）下，`weft` 从启动根目录加载配置，随后解析并创建 `./data/users/<user>/workspace/`，自动执行 `os.Chdir` 切入该目录，确保文件工具与 `bash` 命令默认仅操作当前用户的工作区。
 - 内存中始终保留原始启动根目录路径，因此即使切换了工作目录，`/reload` 仍会准确从 weft 根目录重新加载 `./models/`、`./agents/`、`./skills/`、`./mcp_servers/` 与 `./.env`（并平滑重置已缓存的 MCP 连接）。
 - 在 `weft setup` 模式下，`weft` 直接在根目录工作，便于就地编排与校验配置文件，且不会在 `./data/users/` 下产生持久化会话。
+- 在 `weft serve` 常驻多用户模式下，`weft` 不会调用全局 `os.Chdir`；每个并发回合均通过独立的 `sandbox.FS`（`os.OpenRoot`）、用户/群隔离上下文、热复用 MCP 连接池与线程会话索引（`data/users/<user>/sessions/.threads.json`）隔离运行。
 
 ### 容器打包思路
 
@@ -131,7 +135,7 @@ ENTRYPOINT ["/usr/local/bin/weft"]
 2. **Linux 多 UID 系统级隔离（`--isolation auto | strict | off`，环境变量 `WEFT_ISOLATION`）**：
    - `auto`（默认）在 Linux 且以 UID 0 运行时（Docker 容器默认形态）自动开启；生产环境可设 `WEFT_ISOLATION=strict`，若无法开启多 UID 隔离则直接快速失败。
    - 为每个用户分配持久化、无冲突的独立 Linux UID/GID（`20000..60000`，通过 `flock` 并发安全地持久化在 `data/users/.uidmap.json`）。
-   - 自动收紧目录权限：`.env`（`0600`）、`models/` / `agents/` / `mcp_servers/` / `sessions/`（`0700 root:root`）、`data/` / `data/users/` / `skills/`（`0711 root:root`，仅可穿过、禁止 `ls` 列举）、`data/users/<user>/`（`0710 root:<user-gid>`，即使用户在自己 workspace 内执行 `chmod 777`，其他用户仍会被挡在用户根目录外）、`workspace/` / `home/` / `tmp/`（`0700 <uid>:<gid>`）。
+   - 自动收紧目录权限：`.env`（`0600`）、`models/` / `agents/` / `mcp_servers/` / `channels/` / `sessions/`（`0700 root:root`）、`data/` / `data/users/` / `skills/`（`0711 root:root`，仅可穿过、禁止 `ls` 列举）、`data/users/<user>/`（`0710 root:<user-gid>`，即使用户在自己 workspace 内执行 `chmod 777`，其他用户仍会被挡在用户根目录外）、`workspace/` / `home/` / `tmp/`（`0700 <uid>:<gid>`）。
    - `bash` 与 `stdio` MCP 子进程均通过 `syscall.Credential` 降权至该用户的非 root UID/GID 并清空附加组（内核自动清零全部 Linux capabilities），同时启用 `umask 0077` 与白名单环境变量（`stdio` MCP 子进程仅额外叠加其自身配置中显式声明的 `env:`）；`write_file`/`edit_file` 写入文件时直接在打开的 FD 上 `f.Chown` 为 `<uid>:<gid>`，与 `bash` 权限无缝衔接。
 
 ### 核心存储保障
@@ -156,6 +160,7 @@ System Prompt 按固定确定顺序组装：
 4. `<available_skills>` — 当前 Agent 允许访问的 Skill 摘要清单（名称、描述与路径；当 `model.tools` 与 `load_skill` 开启时注入），运行时通过 `load_skill` 按需加载全文。
 5. `<available_agents>` — 当前 Agent 的 `subagents:` 允许委派的子智能体摘要清单（当 `model.tools` 与 `delegate_agent` 开启时注入），通过 `delegate_agent` 调用。
 6. `<mcp_servers>` — 当前 Agent 激活的 MCP 服务器的 `./mcp_servers/<name>.md` 正文使用指引与服务端握手返回的 `instructions`（当 `model.tools` 开启时注入）。
+7. `<channel_context>` — 在渠道常驻模式（`weft serve`）下，注入当前渠道的稳定能力声明、格式规范、动态暴露的 `channel__*` 工具清单以及 `./channels/<name>.md` 正文指引（单条消息动态元数据随 User Message 附带，不破坏前缀 KV Cache）。
 
 ---
 

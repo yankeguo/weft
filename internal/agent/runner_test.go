@@ -275,3 +275,112 @@ func (c cancelOnApprove) Approve(ctx context.Context, _ tools.ApprovalRequest) (
 	c.cancel()
 	return false, context.Canceled
 }
+
+type dummyChannelTool struct {
+	name   string
+	called int
+}
+
+func (d *dummyChannelTool) Name() string               { return d.name }
+func (d *dummyChannelTool) Description() string        { return "dummy channel tool" }
+func (d *dummyChannelTool) Parameters() json.RawMessage { return json.RawMessage(`{"type":"object","properties":{}}`) }
+func (d *dummyChannelTool) Mutating() bool             { return false }
+func (d *dummyChannelTool) Summarize(json.RawMessage) (string, string) {
+	return d.name, ""
+}
+func (d *dummyChannelTool) Execute(context.Context, *tools.ExecContext, json.RawMessage) (tools.Result, error) {
+	d.called++
+	return tools.TextResult("sent via " + d.name), nil
+}
+
+func TestRunnerExtraToolsAndChannelContext(t *testing.T) {
+	root := t.TempDir()
+	uctx, err := session.ResolveUserContext(root, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := session.NewStore(root)
+	sess, err := store.Create(uctx, session.Meta{Agent: "default", Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var capturedPrompt string
+	var capturedTools []string
+	mockProv := &scriptedProvider{
+		script: func(call int, req *llm.GenerateRequest) (*llm.Response, error) {
+			if call == 1 {
+				capturedPrompt = req.SystemPrompt
+				for _, td := range req.Tools {
+					capturedTools = append(capturedTools, td.Name)
+				}
+				return &llm.Response{
+					Message: llm.Message{
+						Role: llm.RoleAssistant,
+						Parts: []llm.ContentPart{
+							llm.ToolCallPart("c1", "channel__send_file", json.RawMessage(`{}`)),
+						},
+					},
+					StopReason: "tool_calls",
+				}, nil
+			}
+			return &llm.Response{
+				Message:    llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{llm.TextPart("done")}},
+				StopReason: "stop",
+			}, nil
+		},
+	}
+
+	allowedTool := &dummyChannelTool{name: "channel__send_file"}
+	blockedTool := &dummyChannelTool{name: "channel__feishu_send_card"}
+	ag := &config.AgentConfig{
+		Name:            "default",
+		Tools:           []string{"*"},
+		DisallowedTools: []string{"channel__feishu_*"},
+		MaxTurns:        5,
+	}
+	model := &config.ModelConfig{Name: "m", Provider: config.ProviderOpenAI, Tools: true}
+
+	r := &Runner{
+		Registry: &config.Registry{RootDir: root},
+		Store:    store,
+		Tools:    tools.DefaultRegistry(),
+		ProviderFactory: func(*config.ModelConfig) (llm.Provider, error) {
+			return mockProv, nil
+		},
+	}
+
+	res, err := r.RunTurn(context.Background(), TurnRequest{
+		Session:        sess,
+		UserContext:    uctx,
+		Agent:          ag,
+		Model:          model,
+		UserParts:      []llm.ContentPart{llm.TextPart("send it")},
+		ExtraTools:     []tools.Tool{allowedTool, blockedTool},
+		ChannelContext: "Channel: feishu\nBe concise.",
+	})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.FinalMessage.TextContent() != "done" {
+		t.Fatalf("unexpected final text: %q", res.FinalMessage.TextContent())
+	}
+	if allowedTool.called != 1 || blockedTool.called != 0 {
+		t.Fatalf("unexpected tool calls: allowed=%d blocked=%d", allowedTool.called, blockedTool.called)
+	}
+	if !strings.Contains(capturedPrompt, "<channel_context>\nChannel: feishu\nBe concise.\n</channel_context>") {
+		t.Fatalf("missing <channel_context> in system prompt:\n%s", capturedPrompt)
+	}
+	foundAllowed, foundBlocked := false, false
+	for _, n := range capturedTools {
+		if n == "channel__send_file" {
+			foundAllowed = true
+		}
+		if n == "channel__feishu_send_card" {
+			foundBlocked = true
+		}
+	}
+	if !foundAllowed || foundBlocked {
+		t.Fatalf("unexpected exposed tools: %v", capturedTools)
+	}
+}

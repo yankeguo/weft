@@ -6,18 +6,20 @@
 
 ## 1. CLI 子命令
 
-所有命令均在 weft 根目录（包含 `./models`、`./agents`、`./skills` 或 `./mcp_servers`）下执行。
+所有命令均在 weft 根目录（包含 `./models`、`./agents`、`./skills`、`./mcp_servers` 或 `./channels`）下执行。
 
 | 命令 | 说明 |
 | --- | --- |
 | `weft [chat] [flags]` | 启动交互式会话（TTY 下为全屏 TUI，管道下自动降级为行交互 REPL）。 |
 | `weft run [flags] [prompt]` | 单次非交互执行（支持 stdin 管道、`--image` 图片输入与 `--output json`）。 |
+| `weft serve [flags]` | 以多用户常驻模式运行 `./channels/` 中配置的 IM 与 HTTP 渠道（支持 `--listen`、`--channel`、`--isolation`）。 |
 | `weft setup` | 在当前目录初始化并进入引导式交互配置模式（不接受命令行参数）。 |
-| `weft check`（别名 `doctor`） | 校验 `./models`、`./agents`、`./skills`、`./mcp_servers` 及环境变量引用。 |
+| `weft check`（别名 `doctor`） | 校验 `./models`、`./agents`、`./skills`、`./mcp_servers`、`./channels` 及环境变量引用。 |
 | `weft models [show <name>]` | 列出所有模型（`*` 标记默认模型）或查看单个模型详情。 |
 | `weft agents [show <name>]` | 列出所有 Agent（`*` 标记默认 Agent）或查看单个 Agent 详情。 |
 | `weft skills [show <name>]` | 列出所有 Skill 或查看指定 Skill 的正文与伴随文件。 |
 | `weft mcp [list\|show <name>\|tools <name>]` | 列出 `./mcp_servers/` 中的 MCP 服务器、查看详情（自动脱敏密钥），或实时握手并列出发现的远端工具（`test` 为 `tools` 别名）。 |
+| `weft channels [list\|show <name>]` | 列出 `./channels/` 中的渠道配置或查看详情（自动脱敏密钥）。 |
 | `weft sessions [list\|show <id>\|delete <id>]` | 管理 `./data/users/<user>/sessions/` 下的持久化会话（`--all-users` 查看全部用户；`rm` 为 `delete` 别名）。 |
 | `weft version` / `-v` / `--version` | 打印 `weft` 版本号。 |
 | `weft help` / `-h` / `--help` | 打印帮助信息（任意子命令后加 `--help` 可查看对应说明）。 |
@@ -32,6 +34,8 @@
 | `--thinking <effort>` | — | 临时覆盖思考强度（`none\|minimal\|low\|medium\|high\|xhigh\|max`）。 |
 | `--approval <mode>` | `WEFT_APPROVAL` | 有副作用工具审批策略：`ask \| auto \| readonly`。 |
 | `--isolation <mode>` | `WEFT_ISOLATION` | Linux 多 UID 系统级隔离模式：`auto`（默认，Linux UID 0 下自动开启）\| `strict`（不可用时快速失败）\| `off`；也支持写在子命令前。（`os.OpenRoot` 工作区监禁与 `bash` 环境变量白名单始终生效。） |
+| `--listen <addr>` | `WEFT_LISTEN` | （仅 `weft serve`）Webhook 与 HTTP/SSE 渠道的监听地址（存在 HTTP 路由时默认 `:8080`）。 |
+| `--channel <name>` | — | （仅 `weft serve`，可重复）仅启动 `./channels/` 中的指定渠道。 |
 | — | `WEFT_BASH_ENV_PASS` | 可选，逗号分隔的环境变量名或通配符模式（如 `GITHUB_TOKEN,JIRA_*`），用于显式放行特定外部服务密钥进入用户 `bash` 命令执行环境（优先读进程环境变量，回退读 `./.env`；`WEFT_*`、沙箱保留变量与加载器/Shell 注入变量始终禁止透传），适合 Skill 脚本访问外部服务。 |
 | `-y, --yes` | — | 自动放行所有有副作用工具（等价于 `--approval auto`）。 |
 | `--no-tui` | — | （仅 `weft` / `weft chat`）即使在 TTY 终端下也强制使用纯文本行交互 REPL。 |

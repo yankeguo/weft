@@ -6,11 +6,12 @@ English | [简体中文](./README.zh.md)
 
 `weft` is a lightweight, container-friendly Go AI agent built around **Filesystem-as-Configuration**.
 
-Every model endpoint, agent persona, thinking policy, multimodal capability, skill, and MCP server lives as a plain Markdown file with YAML front matter in a single root directory. All runtime state—per-user workspaces, JSONL session logs, and deduplicated image assets—is isolated under `./data/`, so you can bake configuration into a container image and mount a single data volume.
+Every model endpoint, agent persona, thinking policy, multimodal capability, skill, MCP server, and IM/HTTP channel lives as a plain Markdown file with YAML front matter in a single root directory. All runtime state—per-user workspaces, JSONL session logs, and deduplicated image assets—is isolated under `./data/`, so you can bake configuration into a container image and mount a single data volume.
 
 ## Highlights
 
-- **Filesystem-as-Configuration**: Define models (`./models/*.md`), agents (`./agents/*.md`), skills (`./skills/*/SKILL.md`), and MCP servers (`./mcp_servers/*.md`, supporting `stdio`, `sse`, and `streamable-http`) in readable Markdown with `${VAR}` / `${VAR:-default}` secret interpolation and isolated `.env` loading.
+- **Filesystem-as-Configuration**: Define models (`./models/*.md`), agents (`./agents/*.md`), skills (`./skills/*/SKILL.md`), MCP servers (`./mcp_servers/*.md`, supporting `stdio`, `sse`, and `streamable-http`), and IM/HTTP channels (`./channels/*.md`, supporting `feishu`, `wecom`, and generic `http` SSE) in readable Markdown with `${VAR}` / `${VAR:-default}` secret interpolation and isolated `.env` loading.
+- **Built-In Multi-Channel Daemon (`weft serve`)**: Run Feishu (WebSocket long connection + CardKit streaming + interactive approval cards + rich chat tools), WeCom self-built app (Webhook + AES-256-CBC XML + template card approvals), and generic HTTP/SSE channels in a single container, with asymmetric per-channel tool exposure (`channel__*`) and cache-friendly `<channel_context>` prompt injection.
 - **Native Multi-Protocol LLM Layer**: Built on Go's standard HTTP client and a streaming SSE parser (bounded to 32 MiB per event) supporting `openai`, `openai-responses`, `anthropic` (with `thinking.signature` / `redacted_thinking`), and `gemini` (with `thinkingConfig` & `thoughtSignature`).
 - **Full-Screen Terminal TUI**: Powered by Bubble Tea and Glamour with live Markdown/code rendering, collapsible thinking blocks (`Ctrl+T`), tool/subagent timers, expandable inline approval cards, scrolling slash-command & argument autocomplete, and automatic plain-text fallback (`--no-tui` or pipes).
 - **Guided `weft setup` Mode**: Interactive model selector and `models.dev` configuration wizard, pre-session validation diagnostics, and `/fix` to resolve config issues with an embedded specification assistant.
@@ -25,6 +26,7 @@ Every model endpoint, agent persona, thinking policy, multimodal capability, ski
 ├── agents/               # Agent definitions (<name>.md; strongly bound to a model)
 ├── skills/               # Agent Skills (<name>/SKILL.md + companion files)
 ├── mcp_servers/          # MCP server definitions (<name>.md; stdio, sse, streamable-http)
+├── channels/             # IM & HTTP channel definitions (<name>.md; feishu, wecom, http)
 └── data/                 # Runtime state (mount a single Volume here in containers)
     └── users/<user>/
         ├── workspace/    # Working directory switched into automatically at startup
@@ -78,6 +80,7 @@ COPY models/ ./models/
 COPY agents/ ./agents/
 COPY skills/ ./skills/
 COPY mcp_servers/ ./mcp_servers/
+COPY channels/ ./channels/
 
 VOLUME ["/weft/data"]
 ENTRYPOINT ["/usr/local/bin/weft"]
@@ -86,6 +89,8 @@ ENTRYPOINT ["/usr/local/bin/weft"]
 ```bash
 docker build -t my-agent .
 docker run --rm -it -e ANTHROPIC_API_KEY -v my-agent-data:/weft/data my-agent
+# Or run configured channels in ./channels/ as a multi-user daemon:
+docker run --rm -e ANTHROPIC_API_KEY -e FEISHU_APP_SECRET -v my-agent-data:/weft/data my-agent serve
 ```
 
 ## Documentation

@@ -1,6 +1,6 @@
 ---
 name: weft-setup-guide
-description: Authoritative specification of the weft filesystem layout, Markdown front matter schemas (models/, agents/, skills/, mcp_servers/), secret handling, and container conventions.
+description: Authoritative specification of the weft filesystem layout, Markdown front matter schemas (models/, agents/, skills/, mcp_servers/, channels/), secret handling, and container conventions.
 ---
 # weft Directory & Configuration Specification
 
@@ -32,6 +32,10 @@ Every `weft` root directory follows a strict, container-friendly layout:
 ├── mcp_servers/                  # MCP server definitions: relative path without .md = server name.
 │   ├── filesystem.md             #   -> server name: "filesystem" (transport: stdio)
 │   └── github.md                 #   -> server name: "github" (transport: streamable-http or sse)
+├── channels/                     # IM & HTTP channel definitions for `weft serve` (feishu, wecom, http).
+│   ├── feishu.md                 #   -> Feishu WebSocket long-connection bot + CardKit streaming
+│   ├── wecom.md                  #   -> WeCom self-built app Webhook bot
+│   └── api.md                    #   -> Generic HTTP/SSE channel endpoint
 └── data/                         # Runtime persistent data (single Docker VOLUME mount point).
     └── users/
         └── <user>/
@@ -135,7 +139,35 @@ Every `weft` root directory follows a strict, container-friendly layout:
 - **Markdown body** (optional): usage guidance appended (alongside any runtime `initialize` instructions returned by the server) into `<mcp_servers>` in the system prompt whenever the server is active for an agent.
 - **Tool naming**: each exposed remote tool is registered as `mcp__<server>__<tool>` (non-alphanumeric characters normalized to `_`). Verify live connectivity and discovered tools with `weft mcp tools <name>`.
 
-## 6. Secret & Container Best Practices
+## 6. `./channels/<name>.md` Schema
+
+- **Channel name**: relative file path under `channels/` without `.md`. Served by `weft serve`.
+- **Front matter** (YAML between `---` fences):
+  - `type` (required): `feishu` (alias `lark`) | `wecom` (aliases `wxwork`, `qiwei`) | `http` (aliases `sse`, `api`).
+  - `enabled` (bool, default `true`): set `false` to disable without deleting the file.
+  - `description` (optional string): summary shown in `weft channels`.
+  - `agent`, `dm_agent`, `group_agent` (optional strings): agent bindings from `./agents/` for DM and group chats (omitting falls back to the default agent).
+  - `approval`, `dm_approval`, `group_approval` (optional: `ask` | `auto` | `readonly`, default `ask`): tool approval policy for interactive approval cards / HTTP callbacks.
+  - `approval_timeout` (optional duration, default `5m`).
+  - `group_policy` (optional: `mention` | `all` | `disabled`, default `mention`), `session_scope` (`thread` | `chat`, default `thread`).
+  - `allow_users`, `allow_chats`, `approval_users` (optional string lists; empty or `["*"]` allows all).
+  - `streaming` (bool, default `true`): enable CardKit / SSE streaming where supported.
+  - **For `type: feishu`**:
+    - `mode`: `websocket` (default, no public domain required) | `webhook`.
+    - `domain`: `feishu` (default) | `lark` | custom `http(s)://...`.
+    - `app_id`, `app_secret` (required; use `${VAR}` in `./.env`).
+    - Exposes dynamic tools: `channel__send_file`, `channel__send_image`, `channel__read_history`, `channel__react`, `channel__feishu_send_card`, and (in groups) `channel__feishu_list_members`.
+  - **For `type: wecom`** (self-built app Webhook, 1-on-1 DM):
+    - `corp_id`, `corp_secret`, `agent_id`, `token`, `encoding_aes_key` (43 chars; use `${VAR}` in `./.env`).
+    - `webhook_path` (default `/channels/<name>/webhook`), `msg_format` (`markdown` | `text`, default `markdown`).
+    - Exposes dynamic tools: `channel__send_file`, `channel__send_image`, `channel__wecom_send_card`.
+  - **For `type: http`** (generic HTTP + SSE):
+    - `path_prefix` (default `/channels/<name>`), optional `auth_token` (`${VAR}`).
+    - Exposes dynamic tools: `channel__send_file`, `channel__send_image`.
+- **Markdown body** (optional): channel-specific formatting & communication guidelines injected into `<channel_context>` in the system prompt.
+- **Agent tool filtering**: agents can allow/disallow channel tools using `channel__*` glob patterns in `tools` / `disallowed_tools`.
+
+## 7. Secret & Container Best Practices
 
 - Never commit `.env` or `./data/` to Git, and never bake them into Docker images. Keep `.gitignore` covering `.env`, `data/`, `bin/` and `.dockerignore` covering `.git`, `.gitignore`, `.dockerignore`, `.env`, `.env.*`, `data/`, `bin/`, `Dockerfile`.
 - `.env` is read only into weft's isolated config lookup map and is never leaked into `bash` tool subprocesses by default. Real OS environment variables always take precedence over `.env` (ideal for Docker/Kubernetes).
@@ -151,11 +183,12 @@ Every `weft` root directory follows a strict, container-friendly layout:
   COPY agents/ ./agents/
   COPY skills/ ./skills/
   COPY mcp_servers/ ./mcp_servers/
+  COPY channels/ ./channels/
   VOLUME ["/weft/data"]
   ENTRYPOINT ["/usr/local/bin/weft"]
   ```
 
-## 7. How to Assist the User in Setup Mode
+## 8. How to Assist the User in Setup Mode
 
 - Inspect existing files (`glob`, `read_file`) before proposing or making changes.
 - When the user asks to add a model, call `search_models_dev` first to retrieve exact model IDs, API URLs, context/output limits, vision support, reasoning efforts, and env variable names from `models.dev`.

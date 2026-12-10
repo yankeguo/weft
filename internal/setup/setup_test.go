@@ -50,6 +50,13 @@ func TestBootstrapRoot(t *testing.T) {
 		if len(mcpEntries) != 0 {
 			t.Fatalf("expected mcp_servers/ to stay empty, got %d entries", len(mcpEntries))
 		}
+		chEntries, err := os.ReadDir(filepath.Join(root, "channels"))
+		if err != nil {
+			t.Fatalf("read channels dir: %v", err)
+		}
+		if len(chEntries) != 0 {
+			t.Fatalf("expected channels/ to stay empty, got %d entries", len(chEntries))
+		}
 		for _, rel := range []string{".gitignore", ".dockerignore", "Dockerfile", "agents/default.md"} {
 			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
 				t.Fatalf("expected %s to exist: %v", rel, err)
@@ -77,6 +84,7 @@ func TestBootstrapRoot(t *testing.T) {
 			"FROM ubuntu:26.04",
 			"COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft",
 			"COPY mcp_servers/ ./mcp_servers/",
+			"COPY channels/ ./channels/",
 			`ENTRYPOINT ["/usr/local/bin/weft"]`,
 		} {
 			if !strings.Contains(string(dockerfileBytes), want) {

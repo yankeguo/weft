@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/yankeguo/weft/internal/setup"
 )
@@ -503,5 +506,96 @@ func TestCLIChatNewSessionResetsOnlySessionScopedMCP(t *testing.T) {
 	}
 	if sessInits.Load() != 2 || sessDeletes.Load() != 2 {
 		t.Fatalf("expected session-scoped inits=2 deletes=2 across /new + exit, got inits=%d deletes=%d", sessInits.Load(), sessDeletes.Load())
+	}
+}
+
+func TestCLIChannelsAndServeHTTP(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"served ok\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer llmSrv.Close()
+
+	root := t.TempDir()
+	_, _ = setup.BootstrapRoot(root)
+	_ = os.WriteFile(filepath.Join(root, ".env"), []byte("API_TOK=serve_secret_999\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(root, "models", "m.md"), []byte(fmt.Sprintf("---\nprovider: openai\nurl: %s\nmodel: mock\ndefault: true\n---\n", llmSrv.URL)), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "channels", "api.md"), []byte("---\ntype: http\ndescription: Local HTTP API\npath_prefix: /channels/api\nauth_token: ${API_TOK}\n---\nBe brief.\n"), 0o644)
+
+	// 1. weft channels list & show (verify secret is masked)
+	var out, errBuf bytes.Buffer
+	app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, HTTPClient: llmSrv.Client(), RootDir: root, Version: "test"}
+	if err := app.Run(context.Background(), []string{"channels"}); err != nil {
+		t.Fatalf("weft channels failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "api") || !strings.Contains(out.String(), "/channels/api") {
+		t.Fatalf("unexpected channels table:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := app.Run(context.Background(), []string{"channels", "show", "api"}); err != nil {
+		t.Fatalf("weft channels show failed: %v", err)
+	}
+	if strings.Contains(out.String(), "serve_secret_999") || !strings.Contains(out.String(), "${API_TOK} (resolved)") || !strings.Contains(out.String(), "Be brief.") {
+		t.Fatalf("unexpected channels show output:\n%s", out.String())
+	}
+
+	// 2. weft serve with an ephemeral free port, test /healthz and non-streaming POST /turns
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	defer cancelServe()
+	serveErr := make(chan error, 1)
+	go func() {
+		var sOut, sErr bytes.Buffer
+		sApp := &App{Stdin: strings.NewReader(""), Stdout: &sOut, Stderr: &sErr, HTTPClient: llmSrv.Client(), RootDir: root, Version: "test"}
+		serveErr <- sApp.Run(serveCtx, []string{"serve", "--listen", addr, "--isolation", "off"})
+	}()
+
+	// Poll /healthz until ready.
+	ready := false
+	for i := 0; i < 60; i++ {
+		resp, err := http.Get("http://" + addr + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("weft serve did not become healthy on %s", addr)
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/channels/api/turns", strings.NewReader(`{"user":"bob","text":"hello","stream":false}`))
+	req.Header.Set("Authorization", "Bearer serve_secret_999")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /turns: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "served ok") {
+		t.Fatalf("unexpected turn response (%d): %s", resp.StatusCode, string(body))
+	}
+
+	cancelServe()
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("weft serve shutdown error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("weft serve did not shut down cleanly")
 	}
 }

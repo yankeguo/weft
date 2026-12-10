@@ -64,6 +64,120 @@ const (
 	MCPScopeSession = "session"
 )
 
+const (
+	ChannelTypeFeishu = "feishu"
+	ChannelTypeWeCom  = "wecom"
+	ChannelTypeHTTP   = "http"
+)
+
+const (
+	ChannelModeWebSocket = "websocket"
+	ChannelModeWebhook   = "webhook"
+)
+
+const (
+	ChannelApprovalAsk      = "ask"
+	ChannelApprovalAuto     = "auto"
+	ChannelApprovalReadOnly = "readonly"
+)
+
+const (
+	GroupPolicyMention  = "mention"
+	GroupPolicyAll      = "all"
+	GroupPolicyDisabled = "disabled"
+)
+
+const (
+	ChannelSessionScopeThread = "thread"
+	ChannelSessionScopeChat   = "chat"
+)
+
+const (
+	WeComFormatMarkdown = "markdown"
+	WeComFormatText     = "text"
+)
+
+// NormalizeChannelType normalizes common channel type aliases into canonical form.
+func NormalizeChannelType(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "feishu", "lark":
+		return ChannelTypeFeishu
+	case "wecom", "wxwork", "qiwei":
+		return ChannelTypeWeCom
+	case "http", "sse", "api":
+		return ChannelTypeHTTP
+	default:
+		return s
+	}
+}
+
+// IsValidChannelType reports whether t is a supported built-in channel type.
+func IsValidChannelType(t string) bool {
+	switch NormalizeChannelType(t) {
+	case ChannelTypeFeishu, ChannelTypeWeCom, ChannelTypeHTTP:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeChannelMode normalizes channel transport mode aliases.
+func NormalizeChannelMode(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "", "ws", "websocket", "long_connection", "long-connection":
+		if s == "" {
+			return ""
+		}
+		return ChannelModeWebSocket
+	case "webhook", "http":
+		return ChannelModeWebhook
+	default:
+		return s
+	}
+}
+
+// IsValidChannelApproval reports whether policy is a valid channel tool approval mode.
+func IsValidChannelApproval(policy string) bool {
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "", ChannelApprovalAsk, ChannelApprovalAuto, ChannelApprovalReadOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidGroupPolicy reports whether policy is a valid group chat activation policy.
+func IsValidGroupPolicy(policy string) bool {
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "", GroupPolicyMention, GroupPolicyAll, GroupPolicyDisabled:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidChannelSessionScope reports whether scope is a valid channel session scoping mode.
+func IsValidChannelSessionScope(scope string) bool {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "", ChannelSessionScopeThread, ChannelSessionScopeChat:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidWeComFormat reports whether format is a supported WeCom outbound message format.
+func IsValidWeComFormat(format string) bool {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", WeComFormatMarkdown, WeComFormatText:
+		return true
+	default:
+		return false
+	}
+}
+
 // NormalizeMCPTransport normalizes common MCP transport aliases into canonical form.
 func NormalizeMCPTransport(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
@@ -620,6 +734,261 @@ func RelDisplayPath(rootDir, target string) string {
 	return target
 }
 
+// ChannelConfig represents a resolved ./channels/<name>.md file.
+type ChannelConfig struct {
+	Name            string
+	SourcePath      string
+	Type            string // feishu | wecom | http
+	Enabled         bool   // default true
+	Description     string
+	Agent           string // default agent (optional; inherits default agent if empty)
+	DMAgent         string // optional DM agent override
+	GroupAgent      string // optional group chat agent override
+	Approval        string // ask (default) | auto | readonly
+	DMApproval      string // optional DM approval override
+	GroupApproval   string // optional group approval override
+	GroupPolicy     string // mention (default) | all | disabled
+	SessionScope    string // thread (default) | chat
+	AllowUsers      []string
+	AllowChats      []string
+	ApprovalUsers   []string // optional approver allowlist in groups
+	Streaming       bool     // default true
+	ApprovalTimeout time.Duration
+
+	// Feishu settings
+	Mode           string // websocket (default) | webhook
+	Domain         string // feishu (default) | lark | custom http(s)://...
+	AppID          string
+	RawAppID       string
+	AppSecret      string
+	RawAppSecret   string
+	EncryptKey     string
+	RawEncryptKey  string
+	VerifyToken    string
+	RawVerifyToken string
+
+	// WeCom settings
+	BaseURL        string // optional override (default https://qyapi.weixin.qq.com)
+	CorpID         string
+	RawCorpID      string
+	CorpSecret     string
+	RawCorpSecret  string
+	AgentID        int64
+	Token          string
+	RawToken       string
+	EncodingAESKey string
+	RawEncodingAES string
+	WeComMsgFormat string // markdown (default) | text
+
+	// HTTP / Webhook settings
+	WebhookPath  string // e.g. /channels/<name>/webhook
+	PathPrefix   string // e.g. /channels/<name>
+	AuthToken    string
+	RawAuthToken string
+
+	MissingEnvVars []string
+	Instructions   string // optional Markdown body appended to <channel_context>
+}
+
+// EffectiveAgent returns the agent configured for DM or group chats (empty means default agent).
+func (c *ChannelConfig) EffectiveAgent(isGroup bool) string {
+	if c == nil {
+		return ""
+	}
+	if isGroup && strings.TrimSpace(c.GroupAgent) != "" {
+		return strings.TrimSpace(c.GroupAgent)
+	}
+	if !isGroup && strings.TrimSpace(c.DMAgent) != "" {
+		return strings.TrimSpace(c.DMAgent)
+	}
+	return strings.TrimSpace(c.Agent)
+}
+
+// EffectiveApproval returns the effective approval policy ("ask" | "auto" | "readonly").
+func (c *ChannelConfig) EffectiveApproval(isGroup bool) string {
+	if c == nil {
+		return ChannelApprovalAsk
+	}
+	raw := c.Approval
+	if isGroup && strings.TrimSpace(c.GroupApproval) != "" {
+		raw = c.GroupApproval
+	} else if !isGroup && strings.TrimSpace(c.DMApproval) != "" {
+		raw = c.DMApproval
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ChannelApprovalAuto:
+		return ChannelApprovalAuto
+	case ChannelApprovalReadOnly:
+		return ChannelApprovalReadOnly
+	default:
+		return ChannelApprovalAsk
+	}
+}
+
+// EffectiveGroupPolicy returns the effective group activation policy (default "mention").
+func (c *ChannelConfig) EffectiveGroupPolicy() string {
+	if c == nil {
+		return GroupPolicyMention
+	}
+	switch strings.ToLower(strings.TrimSpace(c.GroupPolicy)) {
+	case GroupPolicyAll:
+		return GroupPolicyAll
+	case GroupPolicyDisabled:
+		return GroupPolicyDisabled
+	default:
+		return GroupPolicyMention
+	}
+}
+
+// EffectiveSessionScope returns the effective session scope (default "thread").
+func (c *ChannelConfig) EffectiveSessionScope() string {
+	if c != nil && strings.ToLower(strings.TrimSpace(c.SessionScope)) == ChannelSessionScopeChat {
+		return ChannelSessionScopeChat
+	}
+	return ChannelSessionScopeThread
+}
+
+// EffectiveMode returns the effective Feishu transport mode (default "websocket").
+func (c *ChannelConfig) EffectiveMode() string {
+	if c != nil && NormalizeChannelMode(c.Mode) == ChannelModeWebhook {
+		return ChannelModeWebhook
+	}
+	return ChannelModeWebSocket
+}
+
+// EffectiveApprovalTimeout returns the approval timeout (default 5m).
+func (c *ChannelConfig) EffectiveApprovalTimeout() time.Duration {
+	if c != nil && c.ApprovalTimeout > 0 {
+		return c.ApprovalTimeout
+	}
+	return 5 * time.Minute
+}
+
+// EffectiveFeishuBaseURL returns the Feishu/Lark Open API base URL without trailing slash.
+func (c *ChannelConfig) EffectiveFeishuBaseURL() string {
+	d := ""
+	if c != nil {
+		d = strings.TrimSpace(c.Domain)
+	}
+	switch strings.ToLower(d) {
+	case "", "feishu":
+		return "https://open.feishu.cn"
+	case "lark":
+		return "https://open.larksuite.com"
+	default:
+		return strings.TrimRight(d, "/")
+	}
+}
+
+// EffectiveWeComBaseURL returns the WeCom API base URL without trailing slash.
+func (c *ChannelConfig) EffectiveWeComBaseURL() string {
+	if c != nil && strings.TrimSpace(c.BaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+	}
+	return "https://qyapi.weixin.qq.com"
+}
+
+// EffectiveWeComFormat returns the WeCom outbound message format (default "markdown").
+func (c *ChannelConfig) EffectiveWeComFormat() string {
+	if c != nil && strings.ToLower(strings.TrimSpace(c.WeComMsgFormat)) == WeComFormatText {
+		return WeComFormatText
+	}
+	return WeComFormatMarkdown
+}
+
+// EffectiveWebhookPath returns the normalized HTTP webhook route path.
+func (c *ChannelConfig) EffectiveWebhookPath() string {
+	if c == nil {
+		return ""
+	}
+	p := strings.TrimSpace(c.WebhookPath)
+	if p == "" {
+		p = "/channels/" + c.Name + "/webhook"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return path.Clean(p)
+}
+
+// EffectivePathPrefix returns the normalized HTTP channel path prefix (without trailing slash).
+func (c *ChannelConfig) EffectivePathPrefix() string {
+	if c == nil {
+		return ""
+	}
+	p := strings.TrimSpace(c.PathPrefix)
+	if p == "" {
+		p = "/channels/" + c.Name
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	cleaned := path.Clean(p)
+	if cleaned == "/" {
+		return ""
+	}
+	return strings.TrimRight(cleaned, "/")
+}
+
+// AllowsUser reports whether senderID is permitted by AllowUsers (empty or ["*"] allows all).
+func (c *ChannelConfig) AllowsUser(senderID string) bool {
+	if c == nil || len(c.AllowUsers) == 0 || slices.Contains(c.AllowUsers, "*") {
+		return true
+	}
+	return slices.Contains(c.AllowUsers, senderID)
+}
+
+// AllowsChat reports whether chatID is permitted by AllowChats (empty or ["*"] allows all).
+func (c *ChannelConfig) AllowsChat(chatID string) bool {
+	if c == nil || len(c.AllowChats) == 0 || slices.Contains(c.AllowChats, "*") {
+		return true
+	}
+	return slices.Contains(c.AllowChats, chatID)
+}
+
+// AllowsApprover reports whether operatorID is permitted to approve a tool call.
+func (c *ChannelConfig) AllowsApprover(operatorID, requesterID string, isGroup bool) bool {
+	if !isGroup {
+		return operatorID == requesterID
+	}
+	if c != nil && len(c.ApprovalUsers) > 0 {
+		return slices.Contains(c.ApprovalUsers, "*") || slices.Contains(c.ApprovalUsers, operatorID)
+	}
+	return operatorID == requesterID
+}
+
+// TargetSummary returns a concise secret-safe endpoint/mode summary for CLI tables.
+func (c *ChannelConfig) TargetSummary() string {
+	if c == nil {
+		return ""
+	}
+	switch c.Type {
+	case ChannelTypeFeishu:
+		mode := c.EffectiveMode()
+		if mode == ChannelModeWebhook {
+			return fmt.Sprintf("webhook %s", c.EffectiveWebhookPath())
+		}
+		dom := strings.TrimSpace(c.Domain)
+		if dom == "" {
+			dom = "feishu"
+		}
+		return fmt.Sprintf("websocket (%s)", dom)
+	case ChannelTypeWeCom:
+		return fmt.Sprintf("webhook %s (agent %d)", c.EffectiveWebhookPath(), c.AgentID)
+	case ChannelTypeHTTP:
+		p := c.EffectivePathPrefix()
+		if p == "" {
+			p = "/"
+		}
+		if c.AuthToken != "" || c.RawAuthToken != "" {
+			return p + " (bearer auth)"
+		}
+		return p
+	default:
+		return c.Type
+	}
+}
+
 // Registry contains all configurations loaded from the weft root directory.
 type Registry struct {
 	RootDir     string
@@ -627,6 +996,7 @@ type Registry struct {
 	Agents      map[string]*AgentConfig
 	Skills      map[string]*SkillConfig
 	MCPServers  map[string]*MCPServerConfig
+	Channels    map[string]*ChannelConfig
 	Diagnostics []Diagnostic
 }
 
@@ -664,6 +1034,16 @@ func (r *Registry) SkillNames() []string {
 func (r *Registry) MCPServerNames() []string {
 	names := make([]string, 0, len(r.MCPServers))
 	for k := range r.MCPServers {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// ChannelNames returns all discovered channel names sorted lexicographically.
+func (r *Registry) ChannelNames() []string {
+	names := make([]string, 0, len(r.Channels))
+	for k := range r.Channels {
 		names = append(names, k)
 	}
 	slices.Sort(names)
@@ -1122,11 +1502,244 @@ func (r *Registry) Validate() []Diagnostic {
 		}
 	}
 
+	// Validate channels and detect conflicting HTTP routes among enabled channels.
+	httpRoutes := make(map[string]string) // route -> channel name
+	for _, name := range r.ChannelNames() {
+		ch := r.Channels[name]
+		if !IsValidChannelType(ch.Type) {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     ch.SourcePath,
+				Message:  fmt.Sprintf("channel %q has unsupported type %q (expected feishu|wecom|http)", name, ch.Type),
+			})
+		}
+		for _, pair := range []struct {
+			field string
+			val   string
+		}{
+			{"approval", ch.Approval},
+			{"dm_approval", ch.DMApproval},
+			{"group_approval", ch.GroupApproval},
+		} {
+			if !IsValidChannelApproval(pair.val) {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("channel %q has invalid %s %q (expected ask|auto|readonly)", name, pair.field, pair.val),
+				})
+			}
+		}
+		if !IsValidGroupPolicy(ch.GroupPolicy) {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     ch.SourcePath,
+				Message:  fmt.Sprintf("channel %q has invalid group_policy %q (expected mention|all|disabled)", name, ch.GroupPolicy),
+			})
+		}
+		if !IsValidChannelSessionScope(ch.SessionScope) {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     ch.SourcePath,
+				Message:  fmt.Sprintf("channel %q has invalid session_scope %q (expected thread|chat)", name, ch.SessionScope),
+			})
+		}
+		for _, ref := range []struct {
+			field string
+			val   string
+		}{
+			{"agent", ch.Agent},
+			{"dm_agent", ch.DMAgent},
+			{"group_agent", ch.GroupAgent},
+		} {
+			if ref.val != "" {
+				if _, ok := r.Agents[ref.val]; !ok {
+					diags = append(diags, Diagnostic{
+						Severity: "error",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("channel %q %s references unknown agent %q", name, ref.field, ref.val),
+					})
+				}
+			}
+		}
+
+		switch ch.Type {
+		case ChannelTypeFeishu:
+			if m := NormalizeChannelMode(ch.Mode); m != "" && m != ChannelModeWebSocket && m != ChannelModeWebhook {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("channel %q has unsupported feishu mode %q (expected websocket|webhook)", name, ch.Mode),
+				})
+			}
+			if dom := strings.TrimSpace(ch.Domain); dom != "" && !strings.EqualFold(dom, "feishu") && !strings.EqualFold(dom, "lark") {
+				if u, err := url.Parse(dom); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					diags = append(diags, Diagnostic{
+						Severity: "error",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("channel %q has invalid domain %q (expected feishu|lark|http(s) URL)", name, RedactURL(dom)),
+					})
+				}
+			}
+			if strings.TrimSpace(ch.AppID) == "" && strings.TrimSpace(ch.RawAppID) == "" {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("feishu channel %q requires app_id", name),
+				})
+			}
+			if strings.TrimSpace(ch.AppSecret) == "" && strings.TrimSpace(ch.RawAppSecret) == "" {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("feishu channel %q requires app_secret", name),
+				})
+			}
+			for _, sec := range []struct{ field, raw string }{
+				{"app_secret", ch.RawAppSecret},
+				{"encrypt_key", ch.RawEncryptKey},
+				{"verify_token", ch.RawVerifyToken},
+			} {
+				if looksLikeChannelSecret(sec.raw) {
+					diags = append(diags, Diagnostic{
+						Severity: "warning",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("channel %q %s appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name, sec.field),
+					})
+				}
+			}
+			if ch.Enabled && ch.EffectiveMode() == ChannelModeWebhook {
+				route := ch.EffectiveWebhookPath()
+				if prev, exists := httpRoutes[route]; exists {
+					diags = append(diags, Diagnostic{
+						Severity: "error",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("channel %q webhook_path %q conflicts with channel %q", name, route, prev),
+					})
+				} else {
+					httpRoutes[route] = name
+				}
+			}
+
+		case ChannelTypeWeCom:
+			if !IsValidWeComFormat(ch.WeComMsgFormat) {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("wecom channel %q has invalid msg_format %q (expected markdown|text)", name, ch.WeComMsgFormat),
+				})
+			}
+			if bu := strings.TrimSpace(ch.BaseURL); bu != "" {
+				if u, err := url.Parse(bu); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					diags = append(diags, Diagnostic{
+						Severity: "error",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("wecom channel %q has invalid base_url %q (expected http(s) URL)", name, RedactURL(bu)),
+					})
+				}
+			}
+			if strings.TrimSpace(ch.CorpID) == "" && strings.TrimSpace(ch.RawCorpID) == "" {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("wecom channel %q requires corp_id", name),
+				})
+			}
+			if strings.TrimSpace(ch.CorpSecret) == "" && strings.TrimSpace(ch.RawCorpSecret) == "" {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("wecom channel %q requires corp_secret", name),
+				})
+			}
+			if ch.AgentID <= 0 {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("wecom channel %q requires a positive agent_id", name),
+				})
+			}
+			if strings.TrimSpace(ch.Token) == "" && strings.TrimSpace(ch.RawToken) == "" {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("wecom channel %q requires callback token", name),
+				})
+			}
+			if strings.TrimSpace(ch.EncodingAESKey) == "" && strings.TrimSpace(ch.RawEncodingAES) == "" {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("wecom channel %q requires encoding_aes_key", name),
+				})
+			} else if aes := strings.TrimSpace(ch.EncodingAESKey); aes != "" && len(aes) != 43 {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("wecom channel %q encoding_aes_key must be 43 characters (got %d)", name, len(aes)),
+				})
+			}
+			for _, sec := range []struct{ field, raw string }{
+				{"corp_secret", ch.RawCorpSecret},
+				{"token", ch.RawToken},
+				{"encoding_aes_key", ch.RawEncodingAES},
+			} {
+				if looksLikeChannelSecret(sec.raw) {
+					diags = append(diags, Diagnostic{
+						Severity: "warning",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("channel %q %s appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name, sec.field),
+					})
+				}
+			}
+			if ch.Enabled {
+				route := ch.EffectiveWebhookPath()
+				if prev, exists := httpRoutes[route]; exists {
+					diags = append(diags, Diagnostic{
+						Severity: "error",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("channel %q webhook_path %q conflicts with channel %q", name, route, prev),
+					})
+				} else {
+					httpRoutes[route] = name
+				}
+			}
+
+		case ChannelTypeHTTP:
+			if looksLikeChannelSecret(ch.RawAuthToken) {
+				diags = append(diags, Diagnostic{
+					Severity: "warning",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("channel %q auth_token appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name),
+				})
+			}
+			if ch.Enabled {
+				prefix := ch.EffectivePathPrefix()
+				if prev, exists := httpRoutes[prefix]; exists {
+					diags = append(diags, Diagnostic{
+						Severity: "error",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("channel %q path_prefix %q conflicts with channel %q", name, prefix, prev),
+					})
+				} else {
+					httpRoutes[prefix] = name
+				}
+			}
+		}
+
+		for _, envVar := range ch.MissingEnvVars {
+			diags = append(diags, Diagnostic{
+				Severity: "warning",
+				File:     ch.SourcePath,
+				Message:  fmt.Sprintf("channel %q references unset environment variable ${%s}", name, envVar),
+			})
+		}
+	}
+
 	return diags
 }
 
 func matchesKnownToolPattern(pat string) bool {
-	if builtinToolNames[pat] || strings.HasPrefix(pat, "mcp__") {
+	if builtinToolNames[pat] || strings.HasPrefix(pat, "mcp__") || strings.HasPrefix(pat, "channel__") {
 		return true
 	}
 	if strings.ContainsAny(pat, "*?[") {
@@ -1141,8 +1754,19 @@ func matchesKnownToolPattern(pat string) bool {
 		if matched, err := path.Match(pat, "mcp__server__tool"); err == nil && matched {
 			return true
 		}
+		if matched, err := path.Match(pat, "channel__send_file"); err == nil && matched {
+			return true
+		}
 	}
 	return false
+}
+
+func looksLikeChannelSecret(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.Contains(s, "${") {
+		return false
+	}
+	return true
 }
 
 func looksLikeHardcodedSecret(raw string) bool {

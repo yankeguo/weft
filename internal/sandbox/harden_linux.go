@@ -10,10 +10,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/yankeguo/weft/internal/session"
 )
+
+var hardenMu sync.Mutex
 
 // Required Linux capability bits for multi-UID OS isolation.
 const (
@@ -90,6 +93,9 @@ func checkIDMapCoversRange(path string, minID, maxID uint32) (bool, string) {
 // session logs, or other users' workspaces, while still traversing to their own
 // workspace and reading/executing permitted skills.
 func HardenRoot(rootDir string) error {
+	hardenMu.Lock()
+	defer hardenMu.Unlock()
+
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return fmt.Errorf("resolve root dir: %w", err)
@@ -112,6 +118,9 @@ func HardenRoot(rootDir string) error {
 		return err
 	}
 	if err := tightenIfExists(filepath.Join(absRoot, "mcp_servers"), 0o700, 0, 0); err != nil {
+		return err
+	}
+	if err := tightenIfExists(filepath.Join(absRoot, "channels"), 0o700, 0, 0); err != nil {
 		return err
 	}
 

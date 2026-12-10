@@ -6,11 +6,12 @@
 
 `weft` 是一个基于**文件系统即配置（Filesystem-as-Configuration）**理念、面向容器化部署设计的轻量化 Go AI 智能体。
 
-所有模型接入参数、Agent 角色设定、思考强度、图片能力、Skill 扩展与 MCP 服务器均以带 YAML Front Matter 的 Markdown 文件存放在单一根目录中；所有运行时持久化数据（多用户工作区、JSONL 会话日志与去重图片资产）统一收敛在 `./data/` 下，可直接将配置打包进容器镜像并挂载单一数据卷运行。
+所有模型接入参数、Agent 角色设定、思考强度、图片能力、Skill 扩展、MCP 服务器与 IM/HTTP 渠道均以带 YAML Front Matter 的 Markdown 文件存放在单一根目录中；所有运行时持久化数据（多用户工作区、JSONL 会话日志与去重图片资产）统一收敛在 `./data/` 下，可直接将配置打包进容器镜像并挂载单一数据卷运行。
 
 ## 核心特性
 
-- **文件系统即配置**：以 Markdown 文件定义模型（`./models/*.md`）、智能体（`./agents/*.md`）、技能（`./skills/*/SKILL.md`）与 MCP 服务器（`./mcp_servers/*.md`，原生支持 `stdio`、`sse`、`streamable-http`），支持 `${VAR}` / `${VAR:-default}` 变量插值与隔离式 `.env` 加载。
+- **文件系统即配置**：以 Markdown 文件定义模型（`./models/*.md`）、智能体（`./agents/*.md`）、技能（`./skills/*/SKILL.md`）、MCP 服务器（`./mcp_servers/*.md`，原生支持 `stdio`、`sse`、`streamable-http`）与渠道入口（`./channels/*.md`，原生支持 `feishu`、`wecom` 与通用 `http` SSE），支持 `${VAR}` / `${VAR:-default}` 变量插值与隔离式 `.env` 加载。
+- **内置多渠道常驻服务（`weft serve`）**：单容器直连飞书（WebSocket 长连接免公网域名 + CardKit 流式卡片 + 交互审批卡片 + 群历史/表情/卡片富工具）、企业微信自建应用（AES-256-CBC XML 回调 + `template_card` 审批 + 自动分段）与通用 HTTP/SSE 渠道，采用非对称渠道能力分层，按渠道真实能力动态注入 `channel__*` 工具与 `<channel_context>` 规范。
 - **轻量化自研多协议 LLM 层**：基于 Go 标准库 HTTP 与流式 SSE 解析器（单事件上限 32 MiB），原生支持 `openai`、`openai-responses`、`anthropic`（跨轮保留 `thinking.signature` / `redacted_thinking`）与 `gemini`（保留 `thinkingConfig` 与 `thoughtSignature`）。
 - **全屏终端 TUI**：基于 Bubble Tea + Glamour 实现实时 Markdown/代码高亮渲染、可折叠思考块（`Ctrl+T`）、工具/子智能体耗时卡片、可展开内联工具审批卡片、可滚动斜杠命令及参数补全浮层；支持 `--no-tui` 或非 TTY 管道模式自动降级为纯文本输出。
 - **引导式 `weft setup` 配置模式**：内置统一模型选择界面与 `models.dev` 实时配置向导、启动前配置检查诊断卡片，以及 `/fix` 一键将问题注入对话快速修复。
@@ -25,6 +26,7 @@
 ├── agents/               # 智能体定义（<name>.md，强绑定指定或默认模型）
 ├── skills/               # Agent Skills（<name>/SKILL.md 及附带资源）
 ├── mcp_servers/          # MCP 服务器定义（<name>.md，支持 stdio / sse / streamable-http）
+├── channels/             # IM 与 HTTP 渠道定义（<name>.md，支持 feishu / wecom / http）
 └── data/                 # 运行时持久化数据（容器部署仅需挂载此单一 Volume）
     └── users/<user>/
         ├── workspace/    # 启动后自动切入的用户工作目录
@@ -78,6 +80,7 @@ COPY models/ ./models/
 COPY agents/ ./agents/
 COPY skills/ ./skills/
 COPY mcp_servers/ ./mcp_servers/
+COPY channels/ ./channels/
 
 VOLUME ["/weft/data"]
 ENTRYPOINT ["/usr/local/bin/weft"]
@@ -86,6 +89,8 @@ ENTRYPOINT ["/usr/local/bin/weft"]
 ```bash
 docker build -t my-agent .
 docker run --rm -it -e ANTHROPIC_API_KEY -v my-agent-data:/weft/data my-agent
+# 或以多用户常驻模式启动 ./channels/ 中配置的 IM/HTTP 渠道：
+docker run --rm -e ANTHROPIC_API_KEY -e FEISHU_APP_SECRET -v my-agent-data:/weft/data my-agent serve
 ```
 
 ## 详细文档

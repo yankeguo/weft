@@ -403,3 +403,35 @@ func TestBashEnvPassSecurityAndNilIsolationScrubbing(t *testing.T) {
 		t.Fatalf("expected SAFE_CUSTOM=ok to pass through WEFT_BASH_ENV_PASS")
 	}
 }
+
+func TestWriteInboundFileConfinementAndDedup(t *testing.T) {
+	ws := t.TempDir()
+	sb, err := OpenFS(ws, nil, Credential{})
+	if err != nil {
+		t.Fatalf("OpenFS: %v", err)
+	}
+	defer sb.Close()
+
+	p1, err := sb.WriteInboundFile("inbox", "../../etc/report.pdf", []byte("v1"))
+	if err != nil {
+		t.Fatalf("WriteInboundFile 1: %v", err)
+	}
+	if p1 != "inbox/report.pdf" {
+		t.Fatalf("p1 = %q, want inbox/report.pdf", p1)
+	}
+	p2, err := sb.WriteInboundFile("../escape", "report.pdf", []byte("v2"))
+	if err != nil {
+		t.Fatalf("WriteInboundFile 2: %v", err)
+	}
+	if p2 != "inbox/report-2.pdf" {
+		t.Fatalf("p2 = %q, want inbox/report-2.pdf", p2)
+	}
+	d1, err := sb.ReadFile(p1, 1024)
+	if err != nil || string(d1) != "v1" {
+		t.Fatalf("ReadFile(p1) = (%q, %v)", string(d1), err)
+	}
+	d2, err := sb.ReadFile(p2, 1024)
+	if err != nil || string(d2) != "v2" {
+		t.Fatalf("ReadFile(p2) = (%q, %v)", string(d2), err)
+	}
+}

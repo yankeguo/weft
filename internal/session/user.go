@@ -1,6 +1,8 @@
 package session
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -41,6 +43,72 @@ func ValidateUser(user string) error {
 // ValidateSessionID ensures a session ID is safe to use as a single directory component.
 func ValidateSessionID(id string) error {
 	return validateDirKey("session id", id)
+}
+
+// SanitizeUserKey deterministically converts arbitrary channel/scope/external ID
+// segments into a valid ValidateUser-compliant directory key (<= 128 chars, [a-zA-Z0-9._-]).
+// Whenever normalization or truncation occurs, a short SHA-256 suffix is appended
+// to guarantee collision resistance across distinct external identities.
+func SanitizeUserKey(parts ...string) string {
+	var nonEmpty []string
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			nonEmpty = append(nonEmpty, t)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return DefaultUser
+	}
+	raw := strings.Join(nonEmpty, "_")
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	changed := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.'
+		if ok {
+			sb.WriteByte(c)
+		} else {
+			sb.WriteByte('_')
+			changed = true
+		}
+	}
+	s := sb.String()
+	for strings.HasPrefix(s, ".") {
+		s = "u_" + strings.TrimLeft(s, ".")
+		changed = true
+	}
+	if strings.Contains(s, "..") {
+		s = strings.ReplaceAll(s, "..", "_")
+		changed = true
+	}
+	if s == "" {
+		s = "u"
+		changed = true
+	}
+
+	const maxKeyLen = 128
+	if !changed && len(s) <= maxKeyLen && ValidateUser(s) == nil {
+		return s
+	}
+
+	sum := sha256.Sum256([]byte(strings.Join(nonEmpty, "\x00")))
+	suffix := "_" + hex.EncodeToString(sum[:6]) // 13 chars
+	prefixLimit := maxKeyLen - len(suffix)
+	if len(s) > prefixLimit {
+		s = strings.TrimRight(s[:prefixLimit], "._-")
+		if s == "" {
+			s = "u"
+		}
+	}
+	candidate := s + suffix
+	if ValidateUser(candidate) != nil {
+		return "u" + suffix
+	}
+	return candidate
 }
 
 func validateDirKey(label, key string) error {

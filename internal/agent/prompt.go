@@ -16,8 +16,15 @@ import (
 // 4. <available_skills> catalog (progressive disclosure)
 // 5. <available_agents> catalog (if subagents are permitted)
 // 6. <mcp_servers> usage guidance (if active MCP servers provide instructions)
+// 7. <channel_context> channel capabilities & guidelines (if active in a channel)
 func ComposeSystemPrompt(reg *config.Registry, ag *config.AgentConfig, model *config.ModelConfig, workDir, user string) string {
-	return ComposeSystemPromptWithMCP(reg, ag, model, workDir, user, nil)
+	return ComposeSystemPromptWithOptions(reg, ag, model, workDir, user, PromptOptions{})
+}
+
+// PromptOptions supplies optional runtime sections for system prompt assembly.
+type PromptOptions struct {
+	ServerInstructions map[string]string
+	ChannelContext     string
 }
 
 // ComposeSystemPromptWithMCP builds the system prompt including optional runtime
@@ -29,6 +36,20 @@ func ComposeSystemPromptWithMCP(
 	workDir, user string,
 	serverInstructions map[string]string,
 ) string {
+	return ComposeSystemPromptWithOptions(reg, ag, model, workDir, user, PromptOptions{
+		ServerInstructions: serverInstructions,
+	})
+}
+
+// ComposeSystemPromptWithOptions builds the system prompt with optional MCP and channel context.
+func ComposeSystemPromptWithOptions(
+	reg *config.Registry,
+	ag *config.AgentConfig,
+	model *config.ModelConfig,
+	workDir, user string,
+	opts PromptOptions,
+) string {
+	serverInstructions := opts.ServerInstructions
 	var sections []string
 
 	// 1. Minimal runtime context
@@ -120,6 +141,11 @@ func ComposeSystemPromptWithMCP(
 		if len(mcpNotes) > 0 {
 			sections = append(sections, "<mcp_servers>\n"+strings.Join(mcpNotes, "\n\n")+"\n</mcp_servers>")
 		}
+	}
+
+	// 7. Stable channel capabilities and formatting guidelines (cache-friendly)
+	if chCtx := strings.TrimSpace(opts.ChannelContext); chCtx != "" {
+		sections = append(sections, "<channel_context>\n"+chCtx+"\n</channel_context>")
 	}
 
 	return strings.Join(sections, "\n\n")

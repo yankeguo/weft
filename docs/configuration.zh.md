@@ -87,7 +87,7 @@ subagents:                       # 允许通过 delegate_agent 委派的子智�
 ### 解析与权限规则
 
 - **默认 Agent 解析顺序**：命令行显式 `--agent <name>` → 标记 `default: true` 的 Agent → `./agents/default.md` → 内置兜底默认 Agent。
-- **工具名与通配符**（可用于 `tools` / `disallowed_tools`）：内置工具 `read_file`、`write_file`、`edit_file`、`glob`、`grep`、`bash`、`load_skill`、`delegate_agent`、`*`，以及匹配 MCP 工具的通配符（格式为 `mcp__<server>__<tool>`，如 `mcp__github__*`）。
+- **工具名与通配符**（可用于 `tools` / `disallowed_tools`）：内置工具 `read_file`、`write_file`、`edit_file`、`glob`、`grep`、`bash`、`load_skill`、`delegate_agent`、`*`，以及匹配 MCP 工具（`mcp__<server>__<tool>`，如 `mcp__github__*`）与渠道工具（`channel__*`，如 `channel__send_file`、`channel__feishu_*`）的通配符。
 - **`disallowed_tools`** 优先级始终高于 `tools`。
 - **`mcp_servers`**：省略该字段或设为 `["*"]` 时自动连接 `./mcp_servers/` 中所有已启用的服务器；显式设为 `mcp_servers: []` 时该 Agent 不连接任何 MCP 服务器。
 - **`subagents`** 默认为空（禁止委派）；设为 `["*"]` 时允许委派给除自身以外的所有 Agent。
@@ -207,7 +207,86 @@ tools:
 
 ---
 
-## 5. 环境变量文件（`./.env`）
+## 5. 渠道定义（`./channels/<name>.md`）
+
+`./channels/` 下去掉 `.md` 后缀的相对路径即渠道名称（支持子目录分组），通过 `weft serve` 启动常驻多用户服务，通过 `weft channels [list|show <name>]` 查看配置。
+
+每个渠道驱动按平台真实能力动态注入对应的 `channel__*` 工具，并将格式规范与可选 Markdown 正文注入系统提示词的 `<channel_context>` 段落：
+
+### 示例 1：飞书 / Lark（`type: feishu`，WebSocket 长连接）
+
+```markdown
+---
+type: feishu                     # feishu（别名 lark）
+enabled: true
+description: 飞书内部办公助手
+mode: websocket                  # websocket（默认，免公网域名）| webhook
+domain: feishu                   # feishu（默认）| lark | 自定义 http(s)://...
+app_id: ${FEISHU_APP_ID}
+app_secret: ${FEISHU_APP_SECRET}
+agent: default                   # 默认 Agent；可选用 dm_agent / group_agent 区分私聊与群聊
+dm_agent: assistant
+group_agent: group-assistant
+approval: ask                    # ask（交互审批按钮卡片）| auto | readonly
+group_approval: ask
+group_policy: mention            # mention（默认，群聊仅响应@）| all | disabled
+session_scope: thread            # thread（默认，群聊按话题隔离）| chat
+allow_users: ["*"]
+allow_chats: ["*"]
+approval_users: []               # 可选群聊审批人白名单（默认仅发起人可点）
+streaming: true                  # CardKit v1 流式打字机卡片（无权限时自动降级经典卡片）
+---
+当前对话位于飞书客户端，请保持回复简洁清晰，优先使用短段落与分点列表。
+```
+
+- **动态暴露工具**：`channel__send_file`、`channel__send_image`、`channel__read_history`、`channel__react`、`channel__feishu_send_card`，以及群聊场景下的 `channel__feishu_list_members`。
+- **多用户隔离**：私聊映射到 `<channel>_<open_id>`（1 人 1 UID/工作区）；群聊映射到 `<channel>_chat_<chat_id>`（群共享会话与工作区）。
+
+### 示例 2：企业微信自建应用（`type: wecom`，Webhook 回调）
+
+```markdown
+---
+type: wecom                      # wecom（别名 wxwork / qiwei）
+enabled: true
+description: 企业微信自建应用助手
+corp_id: ${WECOM_CORP_ID}
+corp_secret: ${WECOM_CORP_SECRET}
+agent_id: ${WECOM_AGENT_ID}
+token: ${WECOM_TOKEN}
+encoding_aes_key: ${WECOM_ENCODING_AES_KEY}
+webhook_path: /channels/wecom/webhook
+msg_format: markdown             # markdown（默认）| text
+agent: assistant
+approval: ask                    # ask（按钮交互型 template_card）| auto | readonly
+allow_users: ["*"]
+---
+当前对话位于企业微信客户端，请精炼回答并仅使用基础 Markdown 语法。
+```
+
+- **动态暴露工具**：`channel__send_file`、`channel__send_image`、`channel__wecom_send_card`（自动省略企微不支持的 `channel__read_history` 与 `channel__react`）。
+- **平台说明**：企业微信自建应用回调仅支持单聊消息与 `template_card_event` 按钮回调（不推送普通群聊消息）；超长回复自动按 UTF-8 与换行边界分段（单条 ≤ 2000 字节）。
+
+### 示例 3：通用 HTTP / SSE 渠道（`type: http`）
+
+```markdown
+---
+type: http                       # http（别名 sse / api）
+enabled: true
+description: 通用 HTTP/SSE 渠道入口
+path_prefix: /channels/api
+auth_token: ${WEFT_HTTP_TOKEN}
+agent: default
+approval: ask
+streaming: true
+---
+```
+
+- **端点**：`POST <prefix>/turns`（SSE 流式或 JSON）、`POST <prefix>/runs/{run_id}/approvals/{approval_id}`、`DELETE <prefix>/runs/{run_id}`、`POST/GET <prefix>/files`、`POST <prefix>/threads/reset`，以及共享探针 `GET /healthz`。
+- **动态暴露工具**：`channel__send_file`、`channel__send_image`（触发 `file_delivered` SSE 事件）。
+
+---
+
+## 6. 环境变量文件（`./.env`）
 
 `./.env` 使用标准 `KEY=VALUE` 格式保存本地开发密钥（支持 `#` 注释、`export KEY=VALUE`、单/双引号以及双引号内的 `\n`/`\r`/`\t` 转义）。
 
@@ -223,12 +302,12 @@ GEMINI_API_KEY=AIza...
 
 ---
 
-## 6. 配置校验（`weft check`）
+## 7. 配置校验（`weft check`）
 
 运行 `weft check`（或在 `weft setup` 中输入 `/check`）会自动检查：
 
-- YAML Front Matter 语法、受支持的 `provider` 协议、合法的 HTTP(S) `url`，以及 MCP 的 `transport` / `approval` / `scope` / `command` / `url` 合法性。
-- `./models/*.md`（`api_key`/`headers`）与 `./mcp_servers/*.md`（`env`/`headers`/`args`）中未设置的 `${VAR}` 环境变量引用及疑似硬编码密钥。
+- YAML Front Matter 语法、受支持的 `provider` 协议、合法的 HTTP(S) `url`，MCP 的 `transport` / `approval` / `scope` / `command` / `url`，以及渠道的 `type` / `mode` / `approval` / `group_policy` 与 HTTP 路由冲突。
+- `./models/*.md`、`./mcp_servers/*.md` 与 `./channels/*.md` 中未设置的 `${VAR}` 环境变量引用及疑似硬编码密钥。
 - `timeout` 为正时长、`context_window`/`max_tokens`/`max_turns`/`budget_tokens` 非负、`temperature`/`top_p` 范围合法，以及 Anthropic `max_tokens > budget_tokens`。
 - Agent 未指定 `model:` 且缺少 `default: true` 默认模型、多个 `default: true` 声明、`tools`/`disallowed_tools` 通配符语法，以及无效的 `model`、`tools`、`skills`、`mcp_servers`、`subagents` 引用。
 - Skill 缺失 `description` 字段或存在重名 Skill。

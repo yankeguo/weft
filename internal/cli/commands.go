@@ -18,6 +18,10 @@ import (
 	"golang.org/x/term"
 
 	"github.com/yankeguo/weft/internal/agent"
+	"github.com/yankeguo/weft/internal/channel"
+	"github.com/yankeguo/weft/internal/channel/feishu"
+	"github.com/yankeguo/weft/internal/channel/httpchan"
+	"github.com/yankeguo/weft/internal/channel/wecom"
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
 	"github.com/yankeguo/weft/internal/mcp"
@@ -63,7 +67,7 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 	fs.SetOutput(a.Stderr)
 	base.bindBase(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(a.Stderr, "Usage: weft check [flags]\n\nValidate ./models, ./agents, ./skills, ./mcp_servers, and environment variable references.")
+		fmt.Fprintln(a.Stderr, "Usage: weft check [flags]\n\nValidate ./models, ./agents, ./skills, ./mcp_servers, ./channels, and environment variable references.")
 		fs.PrintDefaults()
 	}
 	if err := parseFlags(fs, args); err != nil {
@@ -102,7 +106,8 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 				sandbox.EnvBashPass, spec)
 		}
 	}
-	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s), %d mcp server(s)\n", len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers))
+	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s), %d mcp server(s), %d channel(s)\n",
+		len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers), len(reg.Channels))
 
 	diags := reg.Validate()
 	if isoMode == sandbox.ModeStrict && !isoStatus.UIDActive {
@@ -640,6 +645,229 @@ func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
 	if srv.Instructions != "" {
 		fmt.Fprintf(a.Stdout, "\nInstructions:\n%s\n", srv.Instructions)
 	}
+}
+
+func (a *App) cmdChannels(base commonFlags, args []string) error {
+	fs := flag.NewFlagSet("channels", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	base.bindBase(fs)
+	fs.Usage = func() {
+		fmt.Fprintln(a.Stderr, "Usage: weft channels [list | show <name>]\n\nList configured channels in ./channels/ or inspect a single channel definition.")
+		fs.PrintDefaults()
+	}
+	if err := parseFlags(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	reg, err := a.loadRootConfig()
+	if err != nil {
+		return err
+	}
+
+	action := "list"
+	if fs.NArg() > 0 {
+		action = fs.Arg(0)
+	}
+	switch action {
+	case "list":
+		names := reg.ChannelNames()
+		if len(names) == 0 {
+			fmt.Fprintln(a.Stdout, "No channels found in ./channels/. Add ./channels/<name>.md to configure one.")
+			return nil
+		}
+		rows := make([][]string, 0, len(names))
+		for _, n := range names {
+			ch := reg.Channels[n]
+			agentLabel := ch.EffectiveAgent(false)
+			if agentLabel == "" {
+				agentLabel = "(default)"
+			}
+			rows = append(rows, []string{
+				ch.Name,
+				ch.Type,
+				fmt.Sprintf("%v", ch.Enabled),
+				agentLabel,
+				ch.EffectiveApproval(false),
+				ch.TargetSummary(),
+				config.RelDisplayPath(reg.RootDir, ch.SourcePath),
+			})
+		}
+		a.renderCLITable([]string{"NAME", "TYPE", "ENABLED", "AGENT", "APPROVAL", "TARGET", "SOURCE"}, rows)
+		return nil
+
+	case "show":
+		if fs.NArg() < 2 {
+			return errors.New("usage: weft channels show <name>")
+		}
+		ch, ok := reg.Channels[fs.Arg(1)]
+		if !ok {
+			return fmt.Errorf("channel %q not found", fs.Arg(1))
+		}
+		a.printChannelDetail(ch)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown channels action %q (expected list|show <name>)", action)
+	}
+}
+
+func (a *App) printChannelDetail(ch *config.ChannelConfig) {
+	fmt.Fprintf(a.Stdout, "Name:          %s\n", ch.Name)
+	fmt.Fprintf(a.Stdout, "Enabled:       %v\n", ch.Enabled)
+	fmt.Fprintf(a.Stdout, "Type:          %s\n", ch.Type)
+	fmt.Fprintf(a.Stdout, "Source:        %s\n", ch.SourcePath)
+	if ch.Description != "" {
+		fmt.Fprintf(a.Stdout, "Description:   %s\n", ch.Description)
+	}
+	fmt.Fprintf(a.Stdout, "Agent:         dm=%s group=%s\n", emptyOrDefault(ch.EffectiveAgent(false), "(default)"), emptyOrDefault(ch.EffectiveAgent(true), "(default)"))
+	fmt.Fprintf(a.Stdout, "Approval:      dm=%s group=%s (timeout=%s)\n", ch.EffectiveApproval(false), ch.EffectiveApproval(true), ch.EffectiveApprovalTimeout())
+	fmt.Fprintf(a.Stdout, "Group Policy:  %s (session_scope=%s)\n", ch.EffectiveGroupPolicy(), ch.EffectiveSessionScope())
+	fmt.Fprintf(a.Stdout, "Streaming:     %v\n", ch.Streaming)
+	if len(ch.AllowUsers) > 0 {
+		fmt.Fprintf(a.Stdout, "Allow Users:   %v\n", ch.AllowUsers)
+	}
+	if len(ch.AllowChats) > 0 {
+		fmt.Fprintf(a.Stdout, "Allow Chats:   %v\n", ch.AllowChats)
+	}
+	if len(ch.ApprovalUsers) > 0 {
+		fmt.Fprintf(a.Stdout, "Approvers:     %v\n", ch.ApprovalUsers)
+	}
+	switch ch.Type {
+	case config.ChannelTypeFeishu:
+		fmt.Fprintf(a.Stdout, "Mode:          %s (domain=%s)\n", ch.EffectiveMode(), ch.EffectiveFeishuBaseURL())
+		fmt.Fprintf(a.Stdout, "App ID:        %s\n", maskSensitiveKV("app_id", ch.RawAppID, ch.AppID, ch.MissingEnvVars))
+		fmt.Fprintf(a.Stdout, "App Secret:    %s\n", maskSensitiveKV("app_secret", ch.RawAppSecret, ch.AppSecret, ch.MissingEnvVars))
+		if ch.EffectiveMode() == config.ChannelModeWebhook {
+			fmt.Fprintf(a.Stdout, "Webhook Path:  %s\n", ch.EffectiveWebhookPath())
+		}
+	case config.ChannelTypeWeCom:
+		fmt.Fprintf(a.Stdout, "Corp ID:       %s\n", maskSensitiveKV("corp_id", ch.RawCorpID, ch.CorpID, ch.MissingEnvVars))
+		fmt.Fprintf(a.Stdout, "Agent ID:      %d\n", ch.AgentID)
+		fmt.Fprintf(a.Stdout, "Corp Secret:   %s\n", maskSensitiveKV("corp_secret", ch.RawCorpSecret, ch.CorpSecret, ch.MissingEnvVars))
+		fmt.Fprintf(a.Stdout, "Webhook Path:  %s (format=%s)\n", ch.EffectiveWebhookPath(), ch.EffectiveWeComFormat())
+	case config.ChannelTypeHTTP:
+		fmt.Fprintf(a.Stdout, "Path Prefix:   %s\n", ch.EffectivePathPrefix())
+		if ch.RawAuthToken != "" || ch.AuthToken != "" {
+			fmt.Fprintf(a.Stdout, "Auth Token:    %s\n", maskSensitiveKV("auth_token", ch.RawAuthToken, ch.AuthToken, ch.MissingEnvVars))
+		}
+	}
+	if len(ch.MissingEnvVars) > 0 {
+		fmt.Fprintf(a.Stdout, "Missing Env:   %s\n", strings.Join(ch.MissingEnvVars, ", "))
+	}
+	if ch.Instructions != "" {
+		fmt.Fprintf(a.Stdout, "\nChannel Guidelines:\n%s\n", ch.Instructions)
+	}
+}
+
+func emptyOrDefault(v, def string) string {
+	if strings.TrimSpace(v) == "" {
+		return def
+	}
+	return v
+}
+
+func (a *App) cmdServe(ctx context.Context, base commonFlags, args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	base.bindBase(fs)
+
+	listenAddr := os.Getenv("WEFT_LISTEN")
+	var onlyChannels stringSliceFlag
+	fs.StringVar(&listenAddr, "listen", listenAddr, "HTTP listen address for webhook/HTTP channels (env: WEFT_LISTEN, default :8080 when HTTP routes exist)")
+	fs.Var(&onlyChannels, "channel", "Run only the named channel from ./channels/ (repeatable)")
+	fs.Usage = func() {
+		fmt.Fprintln(a.Stderr, "Usage: weft serve [flags]\n\nRun configured IM and HTTP channels from ./channels/ as a multi-user daemon.")
+		fs.PrintDefaults()
+	}
+	if err := parseFlags(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	reg, err := a.loadRootConfig()
+	if err != nil {
+		return err
+	}
+	if diags := reg.Validate(); config.HasErrors(diags) {
+		var msgs []string
+		for _, d := range diags {
+			if d.Severity == "error" {
+				msgs = append(msgs, d.RelativeString(reg.RootDir))
+			}
+		}
+		return fmt.Errorf("configuration has %d error(s) (run `weft check` for details):\n  %s", len(msgs), strings.Join(msgs, "\n  "))
+	}
+
+	isoMode, err := base.effectiveIsolation()
+	if err != nil {
+		return err
+	}
+
+	var selected []*config.ChannelConfig
+	if len(onlyChannels) > 0 {
+		for _, name := range onlyChannels {
+			ch, ok := reg.Channels[name]
+			if !ok {
+				return fmt.Errorf("channel %q not found in ./channels/ (available: %s)", name, strings.Join(reg.ChannelNames(), ", "))
+			}
+			selected = append(selected, ch)
+		}
+	} else {
+		for _, name := range reg.ChannelNames() {
+			ch := reg.Channels[name]
+			if ch != nil && ch.Enabled {
+				selected = append(selected, ch)
+			}
+		}
+	}
+	if len(selected) == 0 {
+		return errors.New("no enabled channels found in ./channels/; add ./channels/<name>.md or pass --channel <name>")
+	}
+
+	var (
+		drivers     []channel.Driver
+		httpDrivers []*httpchan.Driver
+	)
+	for _, ch := range selected {
+		switch ch.Type {
+		case config.ChannelTypeFeishu:
+			drivers = append(drivers, feishu.New(ch, a.HTTPClient))
+		case config.ChannelTypeWeCom:
+			drivers = append(drivers, wecom.New(ch, a.HTTPClient))
+		case config.ChannelTypeHTTP:
+			hd := httpchan.New(ch)
+			drivers = append(drivers, hd)
+			httpDrivers = append(httpDrivers, hd)
+		default:
+			return fmt.Errorf("unsupported channel type %q for channel %q", ch.Type, ch.Name)
+		}
+	}
+
+	rt, err := channel.NewRuntime(channel.RuntimeOptions{
+		Registry:      reg,
+		Drivers:       drivers,
+		HTTPClient:    a.HTTPClient,
+		IsolationMode: isoMode,
+		ListenAddr:    listenAddr,
+		Version:       a.version(),
+		Log:           a.Stderr,
+	})
+	if err != nil {
+		return err
+	}
+	for _, hd := range httpDrivers {
+		hd.AttachRuntime(rt)
+	}
+
+	runCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
+	fmt.Fprintf(a.Stderr, "weft %s serving %d channel(s) from %s (isolation=%s)\n", a.version(), len(drivers), reg.RootDir, isoMode)
+	return rt.Start(runCtx)
 }
 
 func formatMCPServersField(list []string) string {

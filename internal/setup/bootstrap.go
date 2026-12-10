@@ -97,6 +97,7 @@ COPY models/ ./models/
 COPY agents/ ./agents/
 COPY skills/ ./skills/
 COPY mcp_servers/ ./mcp_servers/
+COPY channels/ ./channels/
 
 VOLUME ["/weft/data"]
 
@@ -139,16 +140,16 @@ type BootstrapResult struct {
 	PopulatedPlaceholders bool
 }
 
-// BootstrapRoot ensures models/, agents/, skills/, and mcp_servers/ directories exist in rootDir.
+// BootstrapRoot ensures models/, agents/, skills/, mcp_servers/, and channels/ directories exist in rootDir.
 // If all config directories are empty, it populates starter placeholders
-// everywhere EXCEPT ./models/, ./skills/, and ./mcp_servers/.
+// everywhere EXCEPT ./models/, ./skills/, ./mcp_servers/, and ./channels/.
 func BootstrapRoot(rootDir string) (*BootstrapResult, error) {
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create root dir: %w", err)
 	}
 
 	res := &BootstrapResult{}
-	requiredDirs := []string{"models", "agents", "skills", "mcp_servers"}
+	requiredDirs := []string{"models", "agents", "skills", "mcp_servers", "channels"}
 	for _, d := range requiredDirs {
 		full := filepath.Join(rootDir, d)
 		if _, err := os.Stat(full); errors.Is(err, os.ErrNotExist) {
@@ -181,7 +182,7 @@ func BootstrapRoot(rootDir string) (*BootstrapResult, error) {
 }
 
 func isAllEmpty(rootDir string) bool {
-	for _, d := range []string{"models", "agents", "skills", "mcp_servers"} {
+	for _, d := range []string{"models", "agents", "skills", "mcp_servers", "channels"} {
 		if !isDirEmpty(filepath.Join(rootDir, d)) {
 			return false
 		}

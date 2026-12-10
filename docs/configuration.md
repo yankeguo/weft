@@ -87,7 +87,7 @@ You are a pragmatic engineering assistant.
 ### Resolution & Permission Rules
 
 - **Default agent resolution order**: explicit `--agent <name>` → agent with `default: true` → `./agents/default.md` → built-in fallback agent.
-- **Built-in tool names** valid for `tools` / `disallowed_tools`: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`, `delegate_agent`, `*`, plus glob patterns matching MCP tools (`mcp__<server>__<tool>`, e.g. `mcp__github__*`).
+- **Built-in tool names** valid for `tools` / `disallowed_tools`: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`, `delegate_agent`, `*`, plus glob patterns matching MCP tools (`mcp__<server>__<tool>`, e.g. `mcp__github__*`) and channel tools (`channel__*`, e.g. `channel__send_file`, `channel__feishu_*`).
 - **`disallowed_tools`** always overrides `tools`.
 - **`mcp_servers`**: omitting the field or specifying `["*"]` connects all enabled servers from `./mcp_servers/`; specifying an empty list (`mcp_servers: []`) disables all MCP servers for this agent.
 - **`subagents`** defaults to empty (no delegation). Setting `["*"]` permits delegating to any agent except itself.
@@ -207,7 +207,86 @@ Use GitHub MCP tools for repository, issue, and pull-request lookups.
 
 ---
 
-## 5. Environment File (`./.env`)
+## 5. Channels (`./channels/<name>.md`)
+
+The relative file path under `./channels/` without `.md` becomes the channel name. Configured channels are served by `weft serve` and inspected with `weft channels [list|show <name>]`.
+
+Each channel driver exposes only the capabilities and dynamic `channel__*` tools its platform natively supports, while injecting its formatting rules and the optional Markdown body into `<channel_context>`:
+
+### Example 1: Feishu / Lark (`type: feishu`, WebSocket Long Connection)
+
+```markdown
+---
+type: feishu                     # feishu (alias: lark)
+enabled: true
+description: Feishu office assistant
+mode: websocket                  # websocket (default, no public domain needed) | webhook
+domain: feishu                   # feishu (default) | lark | custom http(s)://...
+app_id: ${FEISHU_APP_ID}
+app_secret: ${FEISHU_APP_SECRET}
+agent: default                   # Default agent; optionally override with dm_agent / group_agent
+dm_agent: assistant
+group_agent: group-assistant
+approval: ask                    # ask (interactive approval card) | auto | readonly
+group_approval: ask
+group_policy: mention            # mention (default) | all | disabled
+session_scope: thread            # thread (default) | chat
+allow_users: ["*"]
+allow_chats: ["*"]
+approval_users: []               # Optional group approver allowlist (defaults to requester)
+streaming: true                  # CardKit v1 streaming card (falls back to PATCH card if needed)
+---
+Keep replies concise for Feishu mobile and desktop cards.
+```
+
+- **Dynamic tools exposed**: `channel__send_file`, `channel__send_image`, `channel__read_history`, `channel__react`, `channel__feishu_send_card`, and (in group chats) `channel__feishu_list_members`.
+- **Identity isolation**: DMs map to `<channel>_<open_id>` (1 user = 1 UID/workspace); group chats map to `<channel>_chat_<chat_id>`.
+
+### Example 2: WeCom Self-Built App (`type: wecom`, Webhook)
+
+```markdown
+---
+type: wecom                      # wecom (aliases: wxwork, qiwei)
+enabled: true
+description: WeCom self-built app assistant
+corp_id: ${WECOM_CORP_ID}
+corp_secret: ${WECOM_CORP_SECRET}
+agent_id: ${WECOM_AGENT_ID}
+token: ${WECOM_TOKEN}
+encoding_aes_key: ${WECOM_ENCODING_AES_KEY}
+webhook_path: /channels/wecom/webhook
+msg_format: markdown             # markdown (default) | text
+agent: assistant
+approval: ask                    # ask (button_interaction template_card) | auto | readonly
+allow_users: ["*"]
+---
+Keep replies concise and stick to WeCom's supported Markdown subset.
+```
+
+- **Dynamic tools exposed**: `channel__send_file`, `channel__send_image`, `channel__wecom_send_card` (`channel__read_history` and `channel__react` are intentionally omitted).
+- **Platform note**: WeCom self-built app webhooks only deliver 1-on-1 direct messages and `template_card_event` callbacks (not regular group chat messages).
+
+### Example 3: Generic HTTP / SSE (`type: http`)
+
+```markdown
+---
+type: http                       # http (aliases: sse, api)
+enabled: true
+description: Headless HTTP + SSE API channel
+path_prefix: /channels/api
+auth_token: ${WEFT_HTTP_TOKEN}
+agent: default
+approval: ask
+streaming: true
+---
+```
+
+- **Endpoints**: `POST <prefix>/turns` (SSE or JSON), `POST <prefix>/runs/{run_id}/approvals/{approval_id}`, `DELETE <prefix>/runs/{run_id}`, `POST/GET <prefix>/files`, `POST <prefix>/threads/reset`, plus shared `GET /healthz`.
+- **Dynamic tools exposed**: `channel__send_file`, `channel__send_image` (emits `file_delivered` SSE events).
+
+---
+
+## 6. Environment File (`./.env`)
 
 `./.env` stores local development secrets in standard `KEY=VALUE` format (supports `#` comments, `export KEY=VALUE`, single/double quotes, and `\n`/`\r`/`\t` escapes inside double quotes).
 
@@ -223,12 +302,12 @@ GEMINI_API_KEY=AIza...
 
 ---
 
-## 6. Configuration Validation (`weft check`)
+## 7. Configuration Validation (`weft check`)
 
 Run `weft check` (or `/check` inside `weft setup`) to validate:
 
-- YAML front matter syntax, supported `provider` values, valid HTTP(S) `url`, and valid MCP `transport` / `approval` / `scope` / `command` / `url` fields.
-- Unresolved `${VAR}` references and likely hardcoded API keys or secrets (in `./models/*.md` api_key/headers and `./mcp_servers/*.md` env/headers/args).
+- YAML front matter syntax, supported `provider` values, valid HTTP(S) `url`, MCP `transport` / `approval` / `scope` / `command` / `url`, and channel `type` / `mode` / `approval` / `group_policy` / route uniqueness.
+- Unresolved `${VAR}` references and likely hardcoded API keys or secrets (in `./models/*.md`, `./mcp_servers/*.md`, and `./channels/*.md`).
 - Positive `timeout`, non-negative `context_window` / `max_tokens` / `max_turns` / `budget_tokens`, valid `temperature` / `top_p` ranges, and Anthropic `max_tokens > budget_tokens`.
 - Missing default model when agents omit `model:`, multiple `default: true` declarations, valid glob syntax in `tools` / `disallowed_tools`, and unknown `model`, `tools`, `skills`, `mcp_servers`, or `subagents` cross-references.
 - Missing skill `description` fields and duplicate skill names.

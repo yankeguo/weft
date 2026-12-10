@@ -395,6 +395,67 @@ func (s *FS) WriteFileAtomic(rawPath string, data []byte, perm os.FileMode) erro
 	return nil
 }
 
+// WriteInboundFile safely writes an inbound channel attachment into workspace/<subdir>/
+// using os.OpenRoot confinement, sanitizing the filename to a single path component and
+// avoiding overwrites by appending a numeric suffix if needed. Returns the workspace-relative
+// slash path (e.g. "inbox/report.pdf" or "inbox/report-2.pdf").
+func (s *FS) WriteInboundFile(subdir, filename string, data []byte) (string, error) {
+	cleanSub := strings.Trim(path.Clean(strings.ReplaceAll(strings.TrimSpace(subdir), "\\", "/")), "/")
+	if cleanSub == "" || cleanSub == "." || strings.HasPrefix(cleanSub, "..") || strings.Contains(cleanSub, "/../") {
+		cleanSub = "inbox"
+	}
+	base := sanitizeInboundFilename(filename)
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	if stem == "" {
+		stem = "file"
+	}
+
+	rel := path.Join(cleanSub, base)
+	for i := 2; i <= 1000; i++ {
+		if _, err := s.Stat("read", filepath.FromSlash(rel)); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		rel = path.Join(cleanSub, fmt.Sprintf("%s-%d%s", stem, i, ext))
+	}
+	if err := s.WriteFileAtomic(filepath.FromSlash(rel), data, 0o644); err != nil {
+		return "", err
+	}
+	return rel, nil
+}
+
+func sanitizeInboundFilename(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	s = path.Base(s)
+	if s == "" || s == "." || s == ".." || s == "/" {
+		return "attachment.bin"
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' || r == 0 {
+			sb.WriteByte('_')
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	out := strings.TrimSpace(sb.String())
+	for strings.HasPrefix(out, ".") {
+		out = strings.TrimPrefix(out, ".")
+	}
+	if out == "" {
+		return "attachment.bin"
+	}
+	if len(out) > 180 {
+		ext := path.Ext(out)
+		if len(ext) > 20 {
+			ext = ""
+		}
+		out = out[:180-len(ext)] + ext
+	}
+	return out
+}
+
 func (s *FS) mkdirAllOwned(root *os.Root, relDir string) error {
 	parts := strings.Split(filepath.ToSlash(filepath.Clean(relDir)), "/")
 	cur := ""

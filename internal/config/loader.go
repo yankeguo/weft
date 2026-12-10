@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,12 +16,13 @@ import (
 )
 
 // IsWeftRoot reports whether dir looks like a weft root directory
-// (containing at least one of ./models, ./agents, ./skills, or ./mcp_servers).
+// (containing at least one of ./models, ./agents, ./skills, ./mcp_servers, or ./channels).
 func IsWeftRoot(dir string) bool {
 	return dirExists(filepath.Join(dir, "models")) ||
 		dirExists(filepath.Join(dir, "agents")) ||
 		dirExists(filepath.Join(dir, "skills")) ||
-		dirExists(filepath.Join(dir, "mcp_servers"))
+		dirExists(filepath.Join(dir, "mcp_servers")) ||
+		dirExists(filepath.Join(dir, "channels"))
 }
 
 // Load discovers and parses all filesystem configurations from rootDir (defaulting to os.Getwd()).
@@ -43,6 +45,7 @@ func Load(rootDir string) (*Registry, error) {
 		Agents:     make(map[string]*AgentConfig),
 		Skills:     make(map[string]*SkillConfig),
 		MCPServers: make(map[string]*MCPServerConfig),
+		Channels:   make(map[string]*ChannelConfig),
 	}
 
 	// Load optional .env in rootDir (isolated from os.Environ).
@@ -61,6 +64,7 @@ func Load(rootDir string) (*Registry, error) {
 	loadAgentsDir(reg, filepath.Join(absRoot, "agents"))
 	loadSkillsDir(reg, filepath.Join(absRoot, "skills"))
 	loadMCPServersDir(reg, filepath.Join(absRoot, "mcp_servers"), lookup)
+	loadChannelsDir(reg, filepath.Join(absRoot, "channels"), lookup)
 
 	return reg, nil
 }
@@ -533,6 +537,211 @@ func loadMCPServersDir(reg *Registry, dir string, lookup func(string) (string, b
 			DisallowedTools: fm.DisallowedTools,
 			Approval:        strings.ToLower(strings.TrimSpace(fm.Approval)),
 			Scope:           strings.ToLower(strings.TrimSpace(fm.Scope)),
+			MissingEnvVars:  dedupeStrings(missing),
+			Instructions:    strings.TrimSpace(body),
+		}
+		return nil
+	})
+}
+
+type rawChannelFrontMatter struct {
+	Type            string   `yaml:"type"`
+	Provider        string   `yaml:"provider"`
+	Enabled         *bool    `yaml:"enabled"`
+	Description     string   `yaml:"description"`
+	Agent           string   `yaml:"agent"`
+	DMAgent         string   `yaml:"dm_agent"`
+	GroupAgent      string   `yaml:"group_agent"`
+	Approval        string   `yaml:"approval"`
+	DMApproval      string   `yaml:"dm_approval"`
+	GroupApproval   string   `yaml:"group_approval"`
+	GroupPolicy     string   `yaml:"group_policy"`
+	SessionScope    string   `yaml:"session_scope"`
+	AllowUsers      []string `yaml:"allow_users"`
+	AllowChats      []string `yaml:"allow_chats"`
+	ApprovalUsers   []string `yaml:"approval_users"`
+	Streaming       *bool    `yaml:"streaming"`
+	ApprovalTimeout string   `yaml:"approval_timeout"`
+
+	// Feishu
+	Mode        string `yaml:"mode"`
+	Domain      string `yaml:"domain"`
+	AppID       string `yaml:"app_id"`
+	AppSecret   string `yaml:"app_secret"`
+	EncryptKey  string `yaml:"encrypt_key"`
+	VerifyToken string `yaml:"verify_token"`
+
+	// WeCom
+	BaseURL        string `yaml:"base_url"`
+	CorpID         string `yaml:"corp_id"`
+	CorpSecret     string `yaml:"corp_secret"`
+	AgentID        string `yaml:"agent_id"`
+	Token          string `yaml:"token"`
+	EncodingAESKey string `yaml:"encoding_aes_key"`
+	MsgFormat      string `yaml:"msg_format"`
+
+	// HTTP / Webhook
+	WebhookPath string `yaml:"webhook_path"`
+	PathPrefix  string `yaml:"path_prefix"`
+	AuthToken   string `yaml:"auth_token"`
+}
+
+func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, bool)) {
+	if !dirExists(dir) {
+		return
+	}
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
+			return nil
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".") && path != dir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".") || !strings.EqualFold(filepath.Ext(d.Name()), ".md") {
+			return nil
+		}
+
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return nil
+		}
+		name := strings.TrimSuffix(filepath.ToSlash(rel), filepath.Ext(rel))
+
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
+			return nil
+		}
+		fm, body, hasFM, err := frontmatter.Decode[rawChannelFrontMatter](raw)
+		if err != nil {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
+			return nil
+		}
+		if !hasFM {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: "channel file is missing YAML front matter"})
+			return nil
+		}
+
+		rawType := strings.TrimSpace(fm.Type)
+		if rawType == "" {
+			rawType = strings.TrimSpace(fm.Provider)
+		}
+		chType := NormalizeChannelType(rawType)
+
+		enabled := true
+		if fm.Enabled != nil {
+			enabled = *fm.Enabled
+		}
+		streaming := true
+		if fm.Streaming != nil {
+			streaming = *fm.Streaming
+		}
+
+		var approvalTimeout time.Duration
+		if strings.TrimSpace(fm.ApprovalTimeout) != "" {
+			d, err := time.ParseDuration(strings.TrimSpace(fm.ApprovalTimeout))
+			if err != nil || d <= 0 {
+				msg := fmt.Sprintf("invalid approval_timeout %q: must be a positive duration", fm.ApprovalTimeout)
+				if err != nil {
+					msg = fmt.Sprintf("invalid approval_timeout %q: %v", fm.ApprovalTimeout, err)
+				}
+				reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
+					Severity: "error",
+					File:     path,
+					Message:  msg,
+				})
+			} else {
+				approvalTimeout = d
+			}
+		}
+
+		var missing []string
+		expand := func(v string) (string, string) {
+			rawVal := strings.TrimSpace(v)
+			exp, m := dotenv.Expand(rawVal, lookup)
+			missing = append(missing, m...)
+			return strings.TrimSpace(exp), rawVal
+		}
+
+		domainExp, _ := expand(fm.Domain)
+		appIDExp, rawAppID := expand(fm.AppID)
+		appSecretExp, rawAppSecret := expand(fm.AppSecret)
+		encryptKeyExp, rawEncryptKey := expand(fm.EncryptKey)
+		verifyTokenExp, rawVerifyToken := expand(fm.VerifyToken)
+
+		baseURLExp, _ := expand(fm.BaseURL)
+		corpIDExp, rawCorpID := expand(fm.CorpID)
+		corpSecretExp, rawCorpSecret := expand(fm.CorpSecret)
+		agentIDExp, _ := expand(fm.AgentID)
+		tokenExp, rawToken := expand(fm.Token)
+		aesExp, rawAES := expand(fm.EncodingAESKey)
+
+		webhookPathExp, _ := expand(fm.WebhookPath)
+		pathPrefixExp, _ := expand(fm.PathPrefix)
+		authTokenExp, rawAuthToken := expand(fm.AuthToken)
+
+		var agentID int64
+		if agentIDExp != "" {
+			parsed, err := strconv.ParseInt(agentIDExp, 10, 64)
+			if err != nil {
+				reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
+					Severity: "error",
+					File:     path,
+					Message:  fmt.Sprintf("invalid agent_id %q: must be an integer", agentIDExp),
+				})
+			} else {
+				agentID = parsed
+			}
+		}
+
+		reg.Channels[name] = &ChannelConfig{
+			Name:            name,
+			SourcePath:      path,
+			Type:            chType,
+			Enabled:         enabled,
+			Description:     strings.TrimSpace(fm.Description),
+			Agent:           strings.TrimSpace(fm.Agent),
+			DMAgent:         strings.TrimSpace(fm.DMAgent),
+			GroupAgent:      strings.TrimSpace(fm.GroupAgent),
+			Approval:        strings.ToLower(strings.TrimSpace(fm.Approval)),
+			DMApproval:      strings.ToLower(strings.TrimSpace(fm.DMApproval)),
+			GroupApproval:   strings.ToLower(strings.TrimSpace(fm.GroupApproval)),
+			GroupPolicy:     strings.ToLower(strings.TrimSpace(fm.GroupPolicy)),
+			SessionScope:    strings.ToLower(strings.TrimSpace(fm.SessionScope)),
+			AllowUsers:      fm.AllowUsers,
+			AllowChats:      fm.AllowChats,
+			ApprovalUsers:   fm.ApprovalUsers,
+			Streaming:       streaming,
+			ApprovalTimeout: approvalTimeout,
+			Mode:            strings.TrimSpace(fm.Mode),
+			Domain:          domainExp,
+			AppID:           appIDExp,
+			RawAppID:        rawAppID,
+			AppSecret:       appSecretExp,
+			RawAppSecret:    rawAppSecret,
+			EncryptKey:      encryptKeyExp,
+			RawEncryptKey:   rawEncryptKey,
+			VerifyToken:     verifyTokenExp,
+			RawVerifyToken:  rawVerifyToken,
+			BaseURL:         baseURLExp,
+			CorpID:          corpIDExp,
+			RawCorpID:       rawCorpID,
+			CorpSecret:      corpSecretExp,
+			RawCorpSecret:   rawCorpSecret,
+			AgentID:         agentID,
+			Token:           tokenExp,
+			RawToken:        rawToken,
+			EncodingAESKey:  aesExp,
+			RawEncodingAES:  rawAES,
+			WeComMsgFormat:  strings.ToLower(strings.TrimSpace(fm.MsgFormat)),
+			WebhookPath:     webhookPathExp,
+			PathPrefix:      pathPrefixExp,
+			AuthToken:       authTokenExp,
+			RawAuthToken:    rawAuthToken,
 			MissingEnvVars:  dedupeStrings(missing),
 			Instructions:    strings.TrimSpace(body),
 		}

@@ -8,7 +8,7 @@ English | [简体中文](./architecture.zh.md) · [Back to README](../README.md)
 
 ## 1. Single-Root Contract & Containerization
 
-`weft` always starts from a **weft root directory** containing `./models/`, `./agents/`, `./skills/`, or `./mcp_servers/`.
+`weft` always starts from a **weft root directory** containing `./models/`, `./agents/`, `./skills/`, `./mcp_servers/`, or `./channels/`.
 
 ```text
 <weft-root>/                      # Startup directory (e.g. WORKDIR /weft)
@@ -24,6 +24,9 @@ English | [简体中文](./architecture.zh.md) · [Back to README](../README.md)
 │       └── SKILL.md
 ├── mcp_servers/                  # MCP server definitions (stdio, sse, streamable-http)
 │   └── github.md
+├── channels/                     # IM & HTTP channel definitions (feishu, wecom, http)
+│   ├── feishu.md
+│   └── api.md
 └── data/                         # All runtime persistent state (single Docker VOLUME)
     └── users/
         ├── cli/
@@ -42,6 +45,7 @@ English | [简体中文](./architecture.zh.md) · [Back to README](../README.md)
 - During normal CLI/TUI execution (`weft`, `weft chat`, `weft run`), `weft` loads configuration from the startup root, resolves `./data/users/<user>/workspace/`, and calls `os.Chdir` into that workspace directory so file tools and shell commands operate inside the user's sandboxed workspace by default.
 - The original startup root directory is retained in memory, so `/reload` always re-reads `./models/`, `./agents/`, `./skills/`, `./mcp_servers/`, and `./.env` from the weft root even after changing into the workspace (and cleanly resets cached MCP connections).
 - In `weft setup` mode, `weft` operates directly on the weft root directory so the setup assistant can inspect and edit configuration files in place without creating `./data/users/` sessions.
+- In `weft serve` daemon mode, `weft` serves multiple users concurrently without changing the process working directory; every turn runs with its own per-user/per-group `sandbox.FS` (`os.OpenRoot`), `UserIsolation`, hot MCP pool, and thread-to-session binding (`data/users/<user>/sessions/.threads.json`).
 
 ### Container Packaging
 
@@ -131,7 +135,7 @@ Every user principal (defaulting to `cli`, switchable via `--user <id>` or `WEFT
 2. **Linux Multi-UID OS Isolation (`--isolation auto | strict | off`, env `WEFT_ISOLATION`)**:
    - Automatically activates in `auto` mode when running on Linux as UID 0 (default in Docker containers); set `WEFT_ISOLATION=strict` to fail fast if UID isolation cannot be enforced.
    - Assigns each user a persistent, collision-free Linux UID/GID (`20000..60000`, stored in `data/users/.uidmap.json` with `flock` synchronization).
-   - Hardens directory permissions: `.env` (`0600`), `models/` & `agents/` & `mcp_servers/` & `sessions/` (`0700 root:root`), `data/` & `data/users/` & `skills/` (`0711 root:root` — traverse-only, no directory listing), `data/users/<user>/` (`0710 root:<user-gid>` — blocks cross-user traversal even if a user runs `chmod 777` inside their workspace), and `workspace/`/`home/`/`tmp/` (`0700 <uid>:<gid>`).
+   - Hardens directory permissions: `.env` (`0600`), `models/` & `agents/` & `mcp_servers/` & `channels/` & `sessions/` (`0700 root:root`), `data/` & `data/users/` & `skills/` (`0711 root:root` — traverse-only, no directory listing), `data/users/<user>/` (`0710 root:<user-gid>` — blocks cross-user traversal even if a user runs `chmod 777` inside their workspace), and `workspace/`/`home/`/`tmp/` (`0700 <uid>:<gid>`).
    - Spawns `bash` and `stdio` MCP servers via `syscall.Credential` under the user's non-root UID/GID with cleared supplementary groups (zero Linux capabilities), `umask 0077`, and a scrubbed allowlist environment (with `stdio` MCP servers receiving only their configured `env:` overrides on top). Files created via `write_file`/`edit_file` are `f.Chown`ed on the open descriptor to `<uid>:<gid>` so user `bash` processes own them cleanly.
 
 ### Key Storage Guarantees
@@ -156,6 +160,7 @@ System prompts are assembled in deterministic order:
 4. `<available_skills>` — Progressive-disclosure summary (`name`, `description`, path) of skills permitted by the agent (when `model.tools` and `load_skill` are enabled). Full instructions are loaded on demand via `load_skill`.
 5. `<available_agents>` — Summary of subagents permitted by the agent's `subagents:` field (when `model.tools` and `delegate_agent` are enabled), callable via `delegate_agent`.
 6. `<mcp_servers>` — Usage guidance from `./mcp_servers/<name>.md` Markdown bodies and server-advertised `initialize` instructions for active MCP servers (when `model.tools` is enabled).
+7. `<channel_context>` — When running inside a channel (`weft serve`), stable channel capabilities, formatting rules, exposed `channel__*` tools, and the Markdown body of `./channels/<name>.md` (per-message sender/quote/attachment metadata is attached to the user message to preserve prefix prompt caching).
 
 ---
 

@@ -399,6 +399,150 @@ func TestEffectiveThinkingValidationAndSecretSafeSummary(t *testing.T) {
 	}
 }
 
+func TestLoadChannelsAndValidate(t *testing.T) {
+	root := t.TempDir()
+	validAES := strings.Repeat("a", 43)
+	writeFile(t, filepath.Join(root, ".env"), strings.Join([]string{
+		"FS_APP_ID=cli_test_id",
+		"FS_APP_SECRET=fs_secret_val",
+		"WC_CORP_ID=ww123456",
+		"WC_CORP_SECRET=wc_secret_val",
+		"WC_AGENT_ID=1000002",
+		"WC_TOKEN=wc_tok",
+		"WC_AES=" + validAES,
+		"HTTP_TOK=http_tok_val",
+	}, "\n")+"\n")
+	writeFile(t, filepath.Join(root, "models", "m.md"), "---\nprovider: openai\nmodel: gpt-5\ndefault: true\n---\n")
+	writeFile(t, filepath.Join(root, "agents", "default.md"), `---
+default: true
+description: General
+tools:
+  - "*"
+  - channel__*
+---
+Hi
+`)
+	writeFile(t, filepath.Join(root, "agents", "group.md"), "---\ndescription: Group bot\n---\nGroup\n")
+
+	writeFile(t, filepath.Join(root, "channels", "feishu.md"), `---
+type: feishu
+description: Feishu office bot
+app_id: ${FS_APP_ID}
+app_secret: ${FS_APP_SECRET}
+agent: default
+group_agent: group
+approval: ask
+group_approval: readonly
+group_policy: mention
+allow_users: ["ou_1", "ou_2"]
+approval_users: ["ou_admin"]
+---
+Keep answers crisp for Feishu cards.
+`)
+	writeFile(t, filepath.Join(root, "channels", "corp", "wecom.md"), `---
+type: wecom
+corp_id: ${WC_CORP_ID}
+corp_secret: ${WC_CORP_SECRET}
+agent_id: ${WC_AGENT_ID}
+token: ${WC_TOKEN}
+encoding_aes_key: ${WC_AES}
+msg_format: text
+---
+Keep answers plain for WeCom.
+`)
+	writeFile(t, filepath.Join(root, "channels", "api.md"), `---
+type: http
+path_prefix: /api/v1
+auth_token: ${HTTP_TOK}
+---
+`)
+
+	if !IsWeftRoot(root) {
+		t.Fatalf("expected IsWeftRoot true")
+	}
+
+	reg, err := Load(root)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if len(reg.Channels) != 3 {
+		t.Fatalf("expected 3 channels, got %d (%v)", len(reg.Channels), reg.ChannelNames())
+	}
+
+	fs := reg.Channels["feishu"]
+	if fs == nil || fs.Type != ChannelTypeFeishu || fs.AppID != "cli_test_id" || fs.AppSecret != "fs_secret_val" {
+		t.Fatalf("unexpected feishu channel: %+v", fs)
+	}
+	if fs.EffectiveAgent(false) != "default" || fs.EffectiveAgent(true) != "group" {
+		t.Fatalf("unexpected effective agents: dm=%q group=%q", fs.EffectiveAgent(false), fs.EffectiveAgent(true))
+	}
+	if fs.EffectiveApproval(false) != ChannelApprovalAsk || fs.EffectiveApproval(true) != ChannelApprovalReadOnly {
+		t.Fatalf("unexpected approvals: dm=%q group=%q", fs.EffectiveApproval(false), fs.EffectiveApproval(true))
+	}
+	if !fs.AllowsUser("ou_1") || fs.AllowsUser("ou_other") {
+		t.Fatalf("unexpected AllowsUser behavior")
+	}
+	if !fs.AllowsApprover("ou_admin", "ou_1", true) || fs.AllowsApprover("ou_1", "ou_1", true) || !fs.AllowsApprover("ou_1", "ou_1", false) {
+		t.Fatalf("unexpected AllowsApprover behavior")
+	}
+	if fs.Instructions != "Keep answers crisp for Feishu cards." {
+		t.Fatalf("unexpected instructions: %q", fs.Instructions)
+	}
+
+	wc := reg.Channels["corp/wecom"]
+	if wc == nil || wc.Type != ChannelTypeWeCom || wc.AgentID != 1000002 || wc.EffectiveWeComFormat() != WeComFormatText {
+		t.Fatalf("unexpected wecom channel: %+v", wc)
+	}
+	if wc.EffectiveWebhookPath() != "/channels/corp/wecom/webhook" {
+		t.Fatalf("unexpected default webhook path: %q", wc.EffectiveWebhookPath())
+	}
+
+	diags := reg.Validate()
+	if len(diags) != 0 {
+		t.Fatalf("expected clean validation, got %v", diags)
+	}
+
+	// Test validation error & warning coverage (hardcoded secret, route conflict, unknown agent, bad AES len).
+	writeFile(t, filepath.Join(root, "channels", "bad1.md"), `---
+type: wecom
+corp_id: ww1
+corp_secret: literal_secret
+agent_id: 100
+token: literal_token
+encoding_aes_key: short
+webhook_path: /dup
+agent: nonexistent
+---
+`)
+	writeFile(t, filepath.Join(root, "channels", "bad2.md"), `---
+type: http
+path_prefix: /dup
+auth_token: literal_http_secret
+---
+`)
+	reg2, err := Load(root)
+	if err != nil {
+		t.Fatalf("Load2 failed: %v", err)
+	}
+	diags2 := reg2.Validate()
+	var lines []string
+	for _, d := range diags2 {
+		lines = append(lines, d.String())
+	}
+	joined := strings.Join(lines, "\n")
+	for _, want := range []string{
+		`references unknown agent "nonexistent"`,
+		`encoding_aes_key must be 43 characters`,
+		`corp_secret appears to contain a hardcoded secret`,
+		`auth_token appears to contain a hardcoded secret`,
+		`conflicts with channel "bad1"`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected diagnostic %q in:\n%s", want, joined)
+		}
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

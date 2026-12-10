@@ -6,18 +6,20 @@ English | [简体中文](./cli-and-tui.zh.md) · [Back to README](../README.md)
 
 ## 1. CLI Commands
 
-Run all commands from a weft root directory (containing `./models`, `./agents`, `./skills`, or `./mcp_servers`).
+Run all commands from a weft root directory (containing `./models`, `./agents`, `./skills`, `./mcp_servers`, or `./channels`).
 
 | Command | Description |
 | --- | --- |
 | `weft [chat] [flags]` | Start an interactive session (full-screen TUI on TTY; line REPL when piped). |
 | `weft run [flags] [prompt]` | Run a single turn (supports stdin pipe, `--image`, and `--output json`). |
+| `weft serve [flags]` | Run configured IM/HTTP channels in `./channels/` as a multi-user daemon (`--listen`, `--channel`, `--isolation`). |
 | `weft setup` | Initialize and interactively configure the current directory (takes no arguments). |
-| `weft check` (alias `doctor`) | Validate `./models`, `./agents`, `./skills`, `./mcp_servers`, and environment variable references. |
+| `weft check` (alias `doctor`) | Validate `./models`, `./agents`, `./skills`, `./mcp_servers`, `./channels`, and environment variable references. |
 | `weft models [show <name>]` | List configured models (`*` marks default) or inspect one model in detail. |
 | `weft agents [show <name>]` | List configured agents (`*` marks default) or inspect one agent in detail. |
 | `weft skills [show <name>]` | List discovered skills or print a skill's `SKILL.md` and companion files. |
 | `weft mcp [list\|show <name>\|tools <name>]` | List configured MCP servers in `./mcp_servers/`, inspect one (with secrets masked), or connect live and list discovered remote tools (`test` aliases `tools`). |
+| `weft channels [list\|show <name>]` | List configured IM/HTTP channels in `./channels/` or inspect one (with secrets masked). |
 | `weft sessions [list\|show <id>\|delete <id>]` | Manage persisted sessions under `./data/users/<user>/sessions/` (`--all-users` lists across all users; `rm` aliases `delete`). |
 | `weft version` / `-v` / `--version` | Print the `weft` version. |
 | `weft help` / `-h` / `--help` | Print CLI usage (pass `--help` after any subcommand for subcommand-specific help). |
@@ -32,6 +34,8 @@ Run all commands from a weft root directory (containing `./models`, `./agents`, 
 | `--thinking <effort>` | — | Override thinking effort (`none\|minimal\|low\|medium\|high\|xhigh\|max`). |
 | `--approval <mode>` | `WEFT_APPROVAL` | Mutating tool approval policy: `ask \| auto \| readonly`. |
 | `--isolation <mode>` | `WEFT_ISOLATION` | Linux multi-UID OS isolation mode: `auto` (default, activates automatically as Linux UID 0) \| `strict` (fail fast if unavailable) \| `off`. Can also appear before the subcommand. (`os.OpenRoot` workspace confinement and clean bash env always remain active.) |
+| `--listen <addr>` | `WEFT_LISTEN` | (`weft serve` only) HTTP listen address for webhook and HTTP/SSE channels (defaults to `:8080` when HTTP routes exist). |
+| `--channel <name>` | — | (`weft serve` only, repeatable) Run only the specified channel(s) from `./channels/`. |
 | — | `WEFT_BASH_ENV_PASS` | Optional comma-separated variable names or glob patterns (e.g. `GITHUB_TOKEN,JIRA_*`) explicitly passed to sandboxed `bash` commands (OS env > `./.env`; `WEFT_*`, sandbox-reserved keys, and loader/shell injection vars are always blocked). Useful for skills requiring external service credentials. |
 | `-y, --yes` | — | Auto-approve all mutating tool calls (alias for `--approval auto`). |
 | `--no-tui` | — | (`weft` / `weft chat` only) Force plain line-oriented REPL even when attached to a TTY. |

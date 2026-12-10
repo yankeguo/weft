@@ -65,6 +65,12 @@ type TurnRequest struct {
 	Model            *config.ModelConfig
 	ThinkingOverride *config.ThinkingConfig
 	UserParts        []llm.ContentPart
+	ExtraTools       []tools.Tool           // Optional per-turn channel-provided tools
+	ChannelContext   string                 // Optional stable <channel_context> section for system prompt
+	Observer         Observer               // Optional per-turn observer override (defaults to Runner.Observer)
+	Approver         tools.Approver         // Optional per-turn approver override (defaults to Runner.Approver)
+	ApprovalMode     tools.ApprovalMode     // Optional per-turn approval mode override (defaults to Runner.ApprovalMode)
+	Isolation        *sandbox.UserIsolation // Optional per-turn user isolation (defaults to Runner.Isolation)
 }
 
 // TurnResult summarizes the completed user turn.
@@ -164,7 +170,22 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 		return nil, fmt.Errorf("persist user message: %w", err)
 	}
 
-	obs := r.observer()
+	obs := req.Observer
+	if obs == nil {
+		obs = r.observer()
+	}
+	iso := req.Isolation
+	if iso == nil {
+		iso = r.Isolation
+	}
+	approver := req.Approver
+	if approver == nil {
+		approver = r.Approver
+	}
+	approvalMode := req.ApprovalMode
+	if approvalMode == "" {
+		approvalMode = r.ApprovalMode
+	}
 	return r.runLoop(ctx, loopParams{
 		user:             req.UserContext.User,
 		sessionID:        req.Session.Meta.ID,
@@ -174,7 +195,11 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 		provider:         provider,
 		thinkingOverride: req.ThinkingOverride,
 		sess:             req.Session,
-		isolation:        r.Isolation,
+		isolation:        iso,
+		extraTools:       req.ExtraTools,
+		channelContext:   req.ChannelContext,
+		approver:         approver,
+		approvalMode:     approvalMode,
 		depth:            0,
 		observer:         obs,
 	})
@@ -189,9 +214,13 @@ type loopParams struct {
 	provider             llm.Provider // optional prebuilt provider
 	thinkingOverride     *config.ThinkingConfig
 	systemPromptOverride string
+	channelContext       string
+	extraTools           []tools.Tool
 	sess                 *session.Session // nil for isolated in-memory loops
 	messages             []llm.Message    // used when sess == nil
 	isolation            *sandbox.UserIsolation
+	approver             tools.Approver
+	approvalMode         tools.ApprovalMode
 	depth                int
 	observer             Observer
 }
@@ -209,6 +238,16 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 	toolReg := r.Tools
 	if toolReg == nil {
 		toolReg = tools.DefaultRegistry()
+	}
+	clonedToolReg := false
+	if p.model.Tools && len(p.extraTools) > 0 {
+		toolReg = toolReg.Clone()
+		clonedToolReg = true
+		for _, et := range p.extraTools {
+			if et != nil {
+				toolReg.Register(et)
+			}
+		}
 	}
 
 	allowedSkills := PermittedSkills(r.Registry, p.agent)
@@ -239,7 +278,10 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 			}
 			mcpServerInstructions = serverIns
 			if len(mcpTools) > 0 {
-				toolReg = toolReg.Clone()
+				if !clonedToolReg {
+					toolReg = toolReg.Clone()
+					clonedToolReg = true
+				}
 				for _, mt := range mcpTools {
 					toolReg.Register(mt)
 				}
@@ -265,7 +307,10 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 	maxTurns := p.agent.EffectiveMaxTurns()
 	systemPrompt := p.systemPromptOverride
 	if systemPrompt == "" {
-		systemPrompt = ComposeSystemPromptWithMCP(r.Registry, p.agent, p.model, p.workDir, p.user, mcpServerInstructions)
+		systemPrompt = ComposeSystemPromptWithOptions(r.Registry, p.agent, p.model, p.workDir, p.user, PromptOptions{
+			ServerInstructions: mcpServerInstructions,
+			ChannelContext:     p.channelContext,
+		})
 	}
 
 	var totalUsage llm.Usage
@@ -286,13 +331,25 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		defer sbFS.Close()
 	}
 
+	turnApprover := p.approver
+	if turnApprover == nil {
+		turnApprover = r.Approver
+	}
+	turnApprovalMode := p.approvalMode
+	if turnApprovalMode == "" {
+		turnApprovalMode = r.ApprovalMode
+	}
+
 	subRunner := &subagentAdapter{
-		runner:    r,
-		user:      p.user,
-		sessionID: p.sessionID,
-		workDir:   p.workDir,
-		isolation: p.isolation,
-		confined:  sbFS != nil,
+		runner:       r,
+		user:         p.user,
+		sessionID:    p.sessionID,
+		workDir:      p.workDir,
+		isolation:    p.isolation,
+		approver:     turnApprover,
+		approvalMode: turnApprovalMode,
+		observer:     p.observer,
+		confined:     sbFS != nil,
 		onUsage: func(u llm.Usage) {
 			if !hasUsage(u) {
 				return
@@ -383,7 +440,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 			Agent:          p.agent,
 			Skills:         skillMap,
 			Subagents:      subMap,
-			Approver:       r.Approver,
+			Approver:       turnApprover,
 			PathPolicy:     r.PathPolicy,
 			Sandbox:        sbFS,
 			Isolation:      p.isolation,
@@ -405,7 +462,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 				}
 				break
 			}
-			res, err := r.executeOneTool(ctx, toolReg, ectx, tc, p.observer)
+			res, err := r.executeOneTool(ctx, toolReg, ectx, tc, p.observer, turnApprovalMode, turnApprover)
 			if err != nil {
 				execErr = err
 				// Persist synthetic error tool results for the interrupted call and any remaining calls
@@ -459,7 +516,15 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		fmt.Errorf("reached max_turns limit (%d) without a final response", maxTurns)
 }
 
-func (r *Runner) executeOneTool(ctx context.Context, toolReg *tools.Registry, ectx *tools.ExecContext, tc llm.ContentPart, obs Observer) (tools.Result, error) {
+func (r *Runner) executeOneTool(
+	ctx context.Context,
+	toolReg *tools.Registry,
+	ectx *tools.ExecContext,
+	tc llm.ContentPart,
+	obs Observer,
+	approvalMode tools.ApprovalMode,
+	approver tools.Approver,
+) (tools.Result, error) {
 	if ectx.Model != nil && !ectx.Model.Tools {
 		res := tools.ErrorResult(fmt.Sprintf("tool %q cannot run because model %q has tools disabled", tc.ToolName, ectx.Model.Name))
 		obs.OnToolCallStart(tc.ToolCallID, tc.ToolName, tc.ToolName)
@@ -487,7 +552,7 @@ func (r *Runner) executeOneTool(ctx context.Context, toolReg *tools.Registry, ec
 	obs.OnToolCallStart(tc.ToolCallID, tc.ToolName, summary)
 
 	if t.Mutating() {
-		allowed, err := r.authorize(ctx, tools.ApprovalRequest{
+		allowed, err := authorizeWith(ctx, approvalMode, approver, tools.ApprovalRequest{
 			ToolName: tc.ToolName,
 			Summary:  summary,
 			Detail:   detail,
@@ -523,8 +588,7 @@ func hasUsage(u llm.Usage) bool {
 	return u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadTokens > 0 || u.CacheWriteTokens > 0 || u.ThinkingTokens > 0
 }
 
-func (r *Runner) authorize(ctx context.Context, req tools.ApprovalRequest) (bool, error) {
-	mode := r.ApprovalMode
+func authorizeWith(ctx context.Context, mode tools.ApprovalMode, approver tools.Approver, req tools.ApprovalRequest) (bool, error) {
 	if mode == "" {
 		mode = tools.ApprovalAsk
 	}
@@ -534,10 +598,10 @@ func (r *Runner) authorize(ctx context.Context, req tools.ApprovalRequest) (bool
 	case tools.ApprovalReadOnly:
 		return false, nil
 	case tools.ApprovalAsk:
-		if r.Approver == nil {
+		if approver == nil {
 			return false, nil
 		}
-		return r.Approver.Approve(ctx, req)
+		return approver.Approve(ctx, req)
 	default:
 		return false, fmt.Errorf("unknown approval mode %q", mode)
 	}
@@ -558,13 +622,16 @@ func (r *Runner) observer() Observer {
 }
 
 type subagentAdapter struct {
-	runner    *Runner
-	user      string
-	sessionID string
-	workDir   string
-	isolation *sandbox.UserIsolation
-	confined  bool
-	onUsage   func(llm.Usage)
+	runner       *Runner
+	user         string
+	sessionID    string
+	workDir      string
+	isolation    *sandbox.UserIsolation
+	approver     tools.Approver
+	approvalMode tools.ApprovalMode
+	observer     Observer
+	confined     bool
+	onUsage      func(llm.Usage)
 }
 
 func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task string, depth int) (string, error) {
@@ -590,18 +657,23 @@ func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task str
 		}
 	}
 
-	obs := a.runner.observer()
+	obs := a.observer
+	if obs == nil {
+		obs = a.runner.observer()
+	}
 	obs.OnSubagentStart(targetAgent, task, depth)
 	res, err := a.runner.runLoop(ctx, loopParams{
-		user:      a.user,
-		sessionID: a.sessionID,
-		workDir:   a.workDir,
-		agent:     ag,
-		model:     model,
-		messages:  []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart(task)}}},
-		isolation: iso,
-		depth:     depth,
-		observer:  NopObserver{},
+		user:         a.user,
+		sessionID:    a.sessionID,
+		workDir:      a.workDir,
+		agent:        ag,
+		model:        model,
+		messages:     []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart(task)}}},
+		isolation:    iso,
+		approver:     a.approver,
+		approvalMode: a.approvalMode,
+		depth:        depth,
+		observer:     NopObserver{},
 	})
 	if res != nil && a.onUsage != nil && hasUsage(res.Usage) {
 		a.onUsage(res.Usage)

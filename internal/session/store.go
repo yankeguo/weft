@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	sessionLogFile = "session.jsonl"
-	assetsDirName  = "assets"
+	sessionLogFile  = "session.jsonl"
+	assetsDirName   = "assets"
+	threadIndexFile = ".threads.json"
 
 	// MaxAssetBytes limits the size of a single stored session asset (20 MiB).
 	MaxAssetBytes = 20 * 1024 * 1024
@@ -698,6 +699,158 @@ func (st *Store) ListUsers() ([]string, error) {
 	}
 	slices.Sort(users)
 	return users, nil
+}
+
+// ResolveOrCreateThread resolves the active session bound to (channel, threadKey)
+// for uctx, creating and binding a new session when none exists or the previous session
+// was deleted. It returns (session, created, error).
+func (st *Store) ResolveOrCreateThread(uctx *UserContext, channel, threadKey, agentName, modelName string) (*Session, bool, error) {
+	if uctx == nil {
+		return nil, false, errors.New("user context is nil")
+	}
+	unlock := st.lockThreadIndex(uctx.User)
+	defer unlock()
+
+	key := threadBindingKey(channel, threadKey)
+	idx, err := st.loadThreadIndex(uctx.SessionsDir)
+	if err != nil {
+		return nil, false, err
+	}
+	if sessID, ok := idx[key]; ok && sessID != "" {
+		if sess, err := st.Load(uctx.User, sessID); err == nil {
+			return sess, false, nil
+		}
+	}
+
+	sess, err := st.Create(uctx, Meta{
+		Channel:   channel,
+		ThreadKey: threadKey,
+		Agent:     agentName,
+		Model:     modelName,
+		WorkDir:   uctx.WorkDir,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	idx[key] = sess.Meta.ID
+	if err := st.saveThreadIndex(uctx.SessionsDir, idx); err != nil {
+		return nil, false, err
+	}
+	return sess, true, nil
+}
+
+// ResetThread creates a fresh session for (channel, threadKey) and updates the thread
+// binding while preserving any previously persisted session directories on disk.
+func (st *Store) ResetThread(uctx *UserContext, channel, threadKey, agentName, modelName string) (*Session, error) {
+	if uctx == nil {
+		return nil, errors.New("user context is nil")
+	}
+	unlock := st.lockThreadIndex(uctx.User)
+	defer unlock()
+
+	idx, err := st.loadThreadIndex(uctx.SessionsDir)
+	if err != nil {
+		return nil, err
+	}
+	sess, err := st.Create(uctx, Meta{
+		Channel:   channel,
+		ThreadKey: threadKey,
+		Agent:     agentName,
+		Model:     modelName,
+		WorkDir:   uctx.WorkDir,
+	})
+	if err != nil {
+		return nil, err
+	}
+	idx[threadBindingKey(channel, threadKey)] = sess.Meta.ID
+	if err := st.saveThreadIndex(uctx.SessionsDir, idx); err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+// LookupThreadSessionID returns the currently bound session ID for (channel, threadKey), if any.
+func (st *Store) LookupThreadSessionID(uctx *UserContext, channel, threadKey string) (string, bool) {
+	if uctx == nil {
+		return "", false
+	}
+	unlock := st.lockThreadIndex(uctx.User)
+	defer unlock()
+
+	idx, err := st.loadThreadIndex(uctx.SessionsDir)
+	if err != nil {
+		return "", false
+	}
+	id, ok := idx[threadBindingKey(channel, threadKey)]
+	return id, ok && id != ""
+}
+
+func threadBindingKey(channel, threadKey string) string {
+	return strings.TrimSpace(channel) + "\x00" + strings.TrimSpace(threadKey)
+}
+
+func (st *Store) lockThreadIndex(user string) func() {
+	return st.Lock(user, "__threads__")
+}
+
+func (st *Store) loadThreadIndex(sessionsDir string) (map[string]string, error) {
+	idx := make(map[string]string)
+	p := filepath.Join(sessionsDir, threadIndexFile)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return idx, nil
+		}
+		return nil, fmt.Errorf("read thread index: %w", err)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return idx, nil
+	}
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return nil, fmt.Errorf("parse thread index: %w", err)
+	}
+	return idx, nil
+}
+
+func (st *Store) saveThreadIndex(sessionsDir string, idx map[string]string) error {
+	if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
+		return fmt.Errorf("create sessions dir: %w", err)
+	}
+	raw, err := json.MarshalIndent(idx, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal thread index: %w", err)
+	}
+	raw = append(raw, '\n')
+	tmp, err := os.CreateTemp(sessionsDir, ".threads-*")
+	if err != nil {
+		return fmt.Errorf("create temp thread index: %w", err)
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	target := filepath.Join(sessionsDir, threadIndexFile)
+	if err := os.Rename(tmpName, target); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("commit thread index: %w", err)
+	}
+	return nil
 }
 
 // Delete removes an entire session directory including session.jsonl and assets/.

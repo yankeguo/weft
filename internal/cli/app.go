@@ -117,7 +117,7 @@ func (a *App) loadRootConfig() (*config.Registry, error) {
 		return nil, err
 	}
 	if !config.IsWeftRoot(rootDir) {
-		return nil, fmt.Errorf("current directory %s is not a weft root (expected ./models, ./agents, ./skills, or ./mcp_servers); run from your weft root directory or run `weft setup`", rootDir)
+		return nil, fmt.Errorf("current directory %s is not a weft root (expected ./models, ./agents, ./skills, ./mcp_servers, or ./channels); run from your weft root directory or run `weft setup`", rootDir)
 	}
 	return config.Load(rootDir)
 }
@@ -191,6 +191,10 @@ func (a *App) Run(ctx context.Context, args []string) error {
 		return a.cmdSkills(base, rest)
 	case "mcp", "mcp-servers", "mcp_servers":
 		return a.cmdMCP(ctx, base, rest)
+	case "channels", "channel":
+		return a.cmdChannels(base, rest)
+	case "serve":
+		return a.cmdServe(ctx, base, rest)
 	case "sessions":
 		return a.cmdSessions(base, rest)
 	case "run":
@@ -244,18 +248,20 @@ func (a *App) version() string {
 func (a *App) printUsage() {
 	fmt.Fprintf(a.Stdout, `weft %s — filesystem-configured AI agent in Go
 
-Must be invoked from a weft root directory containing ./models, ./agents, ./skills, or ./mcp_servers.
+Must be invoked from a weft root directory containing ./models, ./agents, ./skills, ./mcp_servers, or ./channels.
 At startup, working directory automatically switches to ./data/users/<user>/workspace/.
 
 Usage:
   weft [chat] [flags]               Start an interactive terminal session
   weft run [flags] [prompt]         Run a single turn (supports stdin pipe & --image)
+  weft serve [flags]                Run configured IM/HTTP channels in ./channels/ as a daemon
   weft setup                        Initialize & interactively configure the current weft directory
   weft check [flags]                Validate all filesystem configs and env variables
   weft models [show <name>]         List or inspect models in ./models/
   weft agents [show <name>]         List or inspect agents in ./agents/
   weft skills [show <name>]         List or inspect skills in ./skills/
   weft mcp [list|show|tools]        List, inspect, or test MCP servers in ./mcp_servers/
+  weft channels [list|show <name>]  List or inspect configured channels in ./channels/
   weft sessions [list|show|delete]  Manage persisted sessions under ./data/users/<user>/sessions/
 
 Common Flags:
@@ -272,6 +278,7 @@ Environment Variables:
   WEFT_USER                 Default user identity (default: cli)
   WEFT_APPROVAL             Default tool approval policy (ask | auto | readonly)
   WEFT_ISOLATION            Linux multi-UID isolation mode (auto | strict | off)
+  WEFT_LISTEN               Default HTTP listen address for 'weft serve' (default: :8080)
   WEFT_BASH_ENV_PASS        Comma-separated env var names or glob patterns (e.g. GITHUB_TOKEN,JIRA_*)
                             explicitly passed to user bash commands (OS env > ./.env)
 `, a.version())

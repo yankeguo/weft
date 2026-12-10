@@ -427,8 +427,8 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		} else {
 			warnings = append(warnings, fmt.Sprintf("bound model could not be resolved: %v", err))
 		}
-		fmt.Fprintf(st.app.Stdout, "Reloaded configs from %s: %d model(s), %d agent(s), %d skill(s), %d mcp server(s).\n",
-			st.rootDir, len(st.reg.Models), len(st.reg.Agents), len(st.reg.Skills), len(st.reg.MCPServers))
+		fmt.Fprintf(st.app.Stdout, "Reloaded configs from %s: %d model(s), %d agent(s), %d skill(s), %d mcp server(s), %d channel(s).\n",
+			st.rootDir, len(st.reg.Models), len(st.reg.Agents), len(st.reg.Skills), len(st.reg.MCPServers), len(st.reg.Channels))
 		for _, w := range warnings {
 			fmt.Fprintf(st.app.Stdout, "  warning: %s\n", w)
 		}
