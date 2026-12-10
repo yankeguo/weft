@@ -13,7 +13,10 @@ import (
 	"github.com/yankeguo/weft/internal/session"
 )
 
-const maxRuntimeMCPInstructionsBytes = 8 * 1024
+const (
+	maxRuntimeMCPInstructionsBytes = 8 * 1024
+	maxMCPFailureReasonBytes       = 300
+)
 
 // ComposeSystemPrompt builds the complete system prompt in deterministic order:
 // 1. Runtime environment metadata
@@ -31,6 +34,7 @@ func ComposeSystemPrompt(reg *config.Registry, ag *config.AgentConfig, model *co
 type PromptOptions struct {
 	ServerInstructions map[string]string
 	UnavailableMCP     map[string][]config.UserEnvSpec
+	FailedMCP          map[string]error
 	ChannelContext     string
 }
 
@@ -158,6 +162,21 @@ func ComposeSystemPromptWithOptions(
 					}
 				}
 				sb.WriteString("If the user's request depends on this MCP server, share the hint(s) above and ask the user to run `/set <KEY> <value>` (in a direct message — never ask users to paste personal secrets in a group chat; CLI users can also run `weft env set <KEY>`) and then retry.")
+				mcpNotes = append(mcpNotes, sb.String())
+				continue
+			}
+			if ferr := opts.FailedMCP[srv.Name]; ferr != nil {
+				var sb strings.Builder
+				reason := formatMCPFailureReason(ferr)
+				fmt.Fprintf(&sb, "## MCP Server: %s (unavailable — connection failed: %s)\n", srv.Name, reason)
+				if srv.Description != "" {
+					fmt.Fprintf(&sb, "Description: %s\n", singleLineText(srv.Description))
+				}
+				if len(srv.UserEnv) > 0 {
+					sb.WriteString("This MCP server failed to connect and its tools are currently unavailable. If the user's request depends on it, inform them of the failure and suggest checking their `/env` credentials (or updating them in a direct message via `/set`) before retrying.")
+				} else {
+					sb.WriteString("This MCP server failed to connect and its tools are currently unavailable. If the user's request depends on it, inform them clearly instead of attempting to call its tools.")
+				}
 				mcpNotes = append(mcpNotes, sb.String())
 				continue
 			}
@@ -443,6 +462,43 @@ func sanitizeMCPPromptBlock(s string) string {
 		i++
 	}
 	return out.String()
+}
+
+func formatMCPFailureReason(err error) string {
+	if err == nil {
+		return "unknown error"
+	}
+	msg := singleLineText(err.Error())
+	msg = redactAuthTokens(msg)
+	msg = sanitizeMCPPromptBlock(msg)
+	msg = truncatePromptUTF8(msg, maxMCPFailureReasonBytes)
+	if msg == "" {
+		return "unknown error"
+	}
+	return msg
+}
+
+func redactAuthTokens(s string) string {
+	for _, scheme := range []string{"Bearer ", "Basic ", "bearer ", "basic "} {
+		for {
+			idx := strings.Index(s, scheme)
+			if idx < 0 {
+				break
+			}
+			valStart := idx + len(scheme)
+			if strings.HasPrefix(s[valStart:], "[REDACTED]") {
+				// Already redacted; avoid infinite loop by scanning past this token.
+				rest := redactAuthTokens(s[valStart+len("[REDACTED]"):])
+				return s[:valStart+len("[REDACTED]")] + rest
+			}
+			valEnd := valStart
+			for valEnd < len(s) && s[valEnd] != ' ' && s[valEnd] != '\t' && s[valEnd] != '"' && s[valEnd] != '\'' && s[valEnd] != ',' && s[valEnd] != ';' && s[valEnd] != ')' {
+				valEnd++
+			}
+			s = s[:valStart] + "[REDACTED]" + s[valEnd:]
+		}
+	}
+	return s
 }
 
 // PermittedSubagents returns all agents from reg that ag is allowed to delegate to, sorted by name.

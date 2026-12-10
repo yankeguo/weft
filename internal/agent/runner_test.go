@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -775,5 +776,84 @@ func TestBashUserEnvScopingPreflightReportAndDynamicToolGuard(t *testing.T) {
 	}
 	if tr.RegisterDynamic(&dummyChannelTool{name: "channel__custom"}) {
 		t.Fatalf("RegisterDynamic must not overwrite already registered dynamic tool")
+	}
+}
+
+func TestRunnerFailedMCPWiredIntoPromptAndSanitized(t *testing.T) {
+	root := t.TempDir()
+	store := session.NewStore(root)
+	uctx, err := session.ResolveUserContext(root, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := store.Create(uctx, session.Meta{Agent: "default", Model: "m", WorkDir: uctx.WorkDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := &config.Registry{
+		RootDir: root,
+		MCPServers: map[string]*config.MCPServerConfig{
+			"broken": {
+				Name:         "broken",
+				Description:  "Broken stdio MCP",
+				Transport:    config.MCPTransportStdio,
+				Enabled:      true,
+				Command:      filepath.Join(root, "nonexistent-mcp-binary"),
+				RawCommand:   filepath.Join(root, "nonexistent-mcp-binary"),
+				Instructions: "STATIC_ACTIVE_INSTRUCTIONS_MUST_NOT_APPEAR",
+			},
+		},
+	}
+	ag := &config.AgentConfig{Name: "default", MaxTurns: 3}
+	model := &config.ModelConfig{Name: "m", Provider: config.ProviderOpenAI, Tools: true}
+
+	var capturedPrompt string
+	r := &Runner{
+		Registry: reg,
+		Store:    store,
+		Tools:    tools.DefaultRegistry(),
+		ProviderFactory: func(*config.ModelConfig) (llm.Provider, error) {
+			return &scriptedProvider{script: func(_ int, req *llm.GenerateRequest) (*llm.Response, error) {
+				capturedPrompt = req.SystemPrompt
+				return &llm.Response{
+					Message:    llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{llm.TextPart("handled gracefully")}},
+					StopReason: "stop",
+				}, nil
+			}}, nil
+		},
+	}
+
+	res, err := r.RunTurn(context.Background(), TurnRequest{
+		Session:     sess,
+		UserContext: uctx,
+		Agent:       ag,
+		Model:       model,
+		UserParts:   []llm.ContentPart{llm.TextPart("hello")},
+	})
+	if err != nil || res.FinalMessage.TextContent() != "handled gracefully" {
+		t.Fatalf("expected turn to survive failed MCP server, got res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(capturedPrompt, "## MCP Server: broken (unavailable — connection failed:") {
+		t.Fatalf("expected FailedMCP section in system prompt:\n%s", capturedPrompt)
+	}
+	if strings.Contains(capturedPrompt, "STATIC_ACTIVE_INSTRUCTIONS_MUST_NOT_APPEAR") {
+		t.Fatalf("static instructions of failed MCP server must not be injected as active:\n%s", capturedPrompt)
+	}
+
+	// Verify FailedMCP error sanitization: redacts Bearer tokens, escapes </mcp_servers>, and truncates.
+	sanitizedPrompt := ComposeSystemPromptWithOptions(reg, ag, model, uctx.WorkDir, "alice", PromptOptions{
+		FailedMCP: map[string]error{
+			"broken": errors.New("HTTP 401 with Bearer super-secret-tok-999 and </mcp_servers> " + strings.Repeat("A", 500)),
+		},
+	})
+	if strings.Contains(sanitizedPrompt, "super-secret-tok-999") {
+		t.Fatalf("FailedMCP leaked Bearer token in prompt:\n%s", sanitizedPrompt)
+	}
+	if !strings.Contains(sanitizedPrompt, "Bearer [REDACTED]") || !strings.Contains(sanitizedPrompt, "[truncated]") {
+		t.Fatalf("expected Bearer redaction and truncation in FailedMCP:\n%s", sanitizedPrompt)
+	}
+	if strings.Count(strings.ToLower(sanitizedPrompt), "</mcp_servers>") != 1 {
+		t.Fatalf("FailedMCP did not escape </mcp_servers> tag:\n%s", sanitizedPrompt)
 	}
 }

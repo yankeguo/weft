@@ -1136,9 +1136,12 @@ type ChannelConfig struct {
 	GroupApproval   string // optional group approval override
 	GroupPolicy     string // mention (default) | all | disabled
 	SessionScope    string // thread (default) | chat
-	AllowUsers      []string
-	AllowChats      []string
-	ApprovalUsers   []string // optional approver allowlist in groups
+	AllowUsers       []string
+	RawAllowUsers    []string
+	AllowChats       []string
+	RawAllowChats    []string
+	ApprovalUsers    []string // optional approver allowlist in groups
+	RawApprovalUsers []string
 	Streaming       bool     // default true
 	ApprovalTimeout time.Duration
 
@@ -1298,23 +1301,41 @@ func (c *ChannelConfig) EffectivePathPrefix() string {
 	return strings.TrimRight(cleaned, "/")
 }
 
-// AllowsUser reports whether senderID is permitted by AllowUsers (empty or ["*"] allows all).
+// AllowsUser reports whether senderID is permitted by AllowUsers.
+// Empty AllowUsers permits everyone ONLY when no allow_users entries were configured;
+// if allow_users was configured (RawAllowUsers non-empty) and resolved to empty, it fails closed.
 func (c *ChannelConfig) AllowsUser(senderID string) bool {
-	if c == nil || len(c.AllowUsers) == 0 || slices.Contains(c.AllowUsers, "*") {
+	if c == nil {
+		return true
+	}
+	if len(c.AllowUsers) == 0 {
+		return len(c.RawAllowUsers) == 0
+	}
+	if slices.Contains(c.AllowUsers, "*") {
 		return true
 	}
 	return slices.Contains(c.AllowUsers, senderID)
 }
 
-// AllowsChat reports whether chatID is permitted by AllowChats (empty or ["*"] allows all).
+// AllowsChat reports whether chatID is permitted by AllowChats.
+// Empty AllowChats permits all chats ONLY when no allow_chats entries were configured;
+// if allow_chats was configured (RawAllowChats non-empty) and resolved to empty, it fails closed.
 func (c *ChannelConfig) AllowsChat(chatID string) bool {
-	if c == nil || len(c.AllowChats) == 0 || slices.Contains(c.AllowChats, "*") {
+	if c == nil {
+		return true
+	}
+	if len(c.AllowChats) == 0 {
+		return len(c.RawAllowChats) == 0
+	}
+	if slices.Contains(c.AllowChats, "*") {
 		return true
 	}
 	return slices.Contains(c.AllowChats, chatID)
 }
 
 // AllowsApprover reports whether operatorID is permitted to approve a tool call.
+// If approval_users was configured in front matter (RawApprovalUsers non-empty) and
+// resolved to empty, group approval fails closed rather than falling back to requester-only.
 func (c *ChannelConfig) AllowsApprover(operatorID, requesterID string, isGroup bool) bool {
 	op := strings.TrimSpace(operatorID)
 	if op == "" {
@@ -1324,7 +1345,10 @@ func (c *ChannelConfig) AllowsApprover(operatorID, requesterID string, isGroup b
 	if !isGroup {
 		return req != "" && op == req
 	}
-	if c != nil && len(c.ApprovalUsers) > 0 {
+	if c != nil && (len(c.ApprovalUsers) > 0 || len(c.RawApprovalUsers) > 0) {
+		if len(c.ApprovalUsers) == 0 {
+			return false
+		}
 		return slices.Contains(c.ApprovalUsers, "*") || slices.Contains(c.ApprovalUsers, op)
 	}
 	return req != "" && op == req
@@ -2012,6 +2036,33 @@ func (r *Registry) Validate() []Diagnostic {
 				File:     ch.SourcePath,
 				Message:  fmt.Sprintf("channel %q omits agent and no default agent exists in ./agents/; will use built-in fallback agent", name),
 			})
+		}
+
+		for _, listCheck := range []struct {
+			field    string
+			raw      []string
+			resolved []string
+		}{
+			{"allow_users", ch.RawAllowUsers, ch.AllowUsers},
+			{"allow_chats", ch.RawAllowChats, ch.AllowChats},
+			{"approval_users", ch.RawApprovalUsers, ch.ApprovalUsers},
+		} {
+			if len(listCheck.raw) == 0 {
+				continue
+			}
+			if len(listCheck.resolved) == 0 {
+				diags = append(diags, Diagnostic{
+					Severity: credSeverity,
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("channel %q %s resolved to empty (check ./.env or OS env; access will fail closed)", name, listCheck.field),
+				})
+			} else if len(listCheck.resolved) < len(listCheck.raw) {
+				diags = append(diags, Diagnostic{
+					Severity: credSeverity,
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("channel %q %s contains unresolved or empty entries (check ./.env or OS env)", name, listCheck.field),
+				})
+			}
 		}
 
 		switch ch.Type {

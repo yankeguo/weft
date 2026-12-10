@@ -907,6 +907,108 @@ user_env:
 	}
 }
 
+func TestChannelAllowlistsFailClosedWhenUnresolved(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "models", "m1.md"), "---\nprovider: openai\ndefault: true\n---\n")
+	writeFile(t, filepath.Join(root, "channels", "enabled-acl.md"), `---
+type: http
+path_prefix: /acl
+auth_token: ${ACL_TOK}
+allow_users:
+  - "${UNSET_ADMIN}"
+allow_chats:
+  - "${UNSET_CHAT}"
+approval_users:
+  - "${UNSET_APPROVER}"
+---
+`)
+	writeFile(t, filepath.Join(root, "channels", "partial-acl.md"), `---
+type: http
+path_prefix: /partial
+auth_token: ${ACL_TOK}
+allow_users:
+  - "ou_valid"
+  - "${UNSET_OTHER}"
+---
+`)
+	writeFile(t, filepath.Join(root, "channels", "disabled-acl.md"), `---
+type: http
+enabled: false
+path_prefix: /disabled
+allow_users:
+  - "${UNSET_ADMIN}"
+---
+`)
+	writeFile(t, filepath.Join(root, "channels", "open-acl.md"), `---
+type: http
+path_prefix: /open
+auth_token: ${ACL_TOK}
+allow_users: []
+---
+`)
+	t.Setenv("ACL_TOK", "tok-1234567890")
+
+	reg, err := Load(root)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	en := reg.Channels["enabled-acl"]
+	if en.AllowsUser("anyone") || en.AllowsUser("") {
+		t.Fatalf("enabled-acl with unresolved allow_users must fail closed")
+	}
+	if en.AllowsChat("anychat") || en.AllowsChat("") {
+		t.Fatalf("enabled-acl with unresolved allow_chats must fail closed")
+	}
+	if en.AllowsApprover("alice", "alice", true) {
+		t.Fatalf("enabled-acl with unresolved approval_users must fail closed in groups")
+	}
+
+	part := reg.Channels["partial-acl"]
+	if !part.AllowsUser("ou_valid") || part.AllowsUser("intruder") {
+		t.Fatalf("partial-acl unexpected AllowsUser behavior")
+	}
+
+	dis := reg.Channels["disabled-acl"]
+	if dis.AllowsUser("anyone") {
+		t.Fatalf("disabled-acl with unresolved allow_users must still fail closed")
+	}
+
+	open := reg.Channels["open-acl"]
+	if !open.AllowsUser("anyone") || !open.AllowsChat("anychat") {
+		t.Fatalf("open-acl with explicit empty allow_users should allow all")
+	}
+
+	diags := reg.Validate()
+	var errMsgs, warnMsgs []string
+	for _, d := range diags {
+		if d.Severity == "error" {
+			errMsgs = append(errMsgs, d.String())
+		} else {
+			warnMsgs = append(warnMsgs, d.String())
+		}
+	}
+	errsJoined := strings.Join(errMsgs, "\n")
+	warnsJoined := strings.Join(warnMsgs, "\n")
+
+	for _, wantErr := range []string{
+		`channel "enabled-acl" allow_users resolved to empty`,
+		`channel "enabled-acl" allow_chats resolved to empty`,
+		`channel "enabled-acl" approval_users resolved to empty`,
+		`channel "partial-acl" allow_users contains unresolved or empty entries`,
+	} {
+		if !strings.Contains(errsJoined, wantErr) {
+			t.Fatalf("expected error %q in:\n%s", wantErr, errsJoined)
+		}
+	}
+	if strings.Contains(errsJoined, "disabled-acl") {
+		t.Fatalf("disabled-acl should only warn, not error:\n%s", errsJoined)
+	}
+	if !strings.Contains(warnsJoined, `channel "disabled-acl" allow_users resolved to empty`) {
+		t.Fatalf("expected warning for disabled-acl in:\n%s", warnsJoined)
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

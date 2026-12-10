@@ -719,18 +719,20 @@ func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, boo
 			return strings.TrimSpace(exp), rawVal
 		}
 
-		expandList := func(items []string) []string {
+		expandList := func(items []string) (resolved, rawOut []string) {
 			if len(items) == 0 {
-				return nil
+				return nil, nil
 			}
-			out := make([]string, 0, len(items))
 			for _, it := range items {
-				ev, _ := expand(it)
+				ev, rawVal := expand(it)
+				if rawVal != "" {
+					rawOut = append(rawOut, rawVal)
+				}
 				if ev != "" {
-					out = append(out, ev)
+					resolved = append(resolved, ev)
 				}
 			}
-			return out
+			return resolved, rawOut
 		}
 
 		domainExp, _ := expand(fm.Domain)
@@ -747,25 +749,28 @@ func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, boo
 		pathPrefixExp, _ := expand(fm.PathPrefix)
 		authTokenExp, rawAuthToken := expand(fm.AuthToken)
 
-		allowUsersExp := expandList(fm.AllowUsers)
-		allowChatsExp := expandList(fm.AllowChats)
-		approvalUsersExp := expandList(fm.ApprovalUsers)
+		allowUsersExp, rawAllowUsers := expandList(fm.AllowUsers)
+		allowChatsExp, rawAllowChats := expandList(fm.AllowChats)
+		approvalUsersExp, rawApprovalUsers := expandList(fm.ApprovalUsers)
 
 		reg.Channels[name] = &ChannelConfig{
-			Name:            name,
-			SourcePath:      path,
-			Type:            chType,
-			Enabled:         enabled,
-			Description:     strings.TrimSpace(fm.Description),
-			Agent:           strings.TrimSpace(fm.Agent),
-			Approval:        strings.ToLower(strings.TrimSpace(fm.Approval)),
-			DMApproval:      strings.ToLower(strings.TrimSpace(fm.DMApproval)),
-			GroupApproval:   strings.ToLower(strings.TrimSpace(fm.GroupApproval)),
-			GroupPolicy:     strings.ToLower(strings.TrimSpace(fm.GroupPolicy)),
-			SessionScope:    strings.ToLower(strings.TrimSpace(fm.SessionScope)),
-			AllowUsers:      allowUsersExp,
-			AllowChats:      allowChatsExp,
-			ApprovalUsers:   approvalUsersExp,
+			Name:             name,
+			SourcePath:       path,
+			Type:             chType,
+			Enabled:          enabled,
+			Description:      strings.TrimSpace(fm.Description),
+			Agent:            strings.TrimSpace(fm.Agent),
+			Approval:         strings.ToLower(strings.TrimSpace(fm.Approval)),
+			DMApproval:       strings.ToLower(strings.TrimSpace(fm.DMApproval)),
+			GroupApproval:    strings.ToLower(strings.TrimSpace(fm.GroupApproval)),
+			GroupPolicy:      strings.ToLower(strings.TrimSpace(fm.GroupPolicy)),
+			SessionScope:     strings.ToLower(strings.TrimSpace(fm.SessionScope)),
+			AllowUsers:       allowUsersExp,
+			RawAllowUsers:    rawAllowUsers,
+			AllowChats:       allowChatsExp,
+			RawAllowChats:    rawAllowChats,
+			ApprovalUsers:    approvalUsersExp,
+			RawApprovalUsers: rawApprovalUsers,
 			Streaming:       streaming,
 			ApprovalTimeout: approvalTimeout,
 			Mode:            strings.TrimSpace(fm.Mode),

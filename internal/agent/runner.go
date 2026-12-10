@@ -318,6 +318,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 	var (
 		mcpServerInstructions map[string]string
 		unavailableMCP        map[string][]config.UserEnvSpec
+		failedMCP             map[string]error
 	)
 	if p.model.Tools && (p.sess != nil || p.isolation != nil) {
 		allowedMCP := PermittedMCPServers(r.Registry, p.agent)
@@ -339,6 +340,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 			if prep != nil {
 				mcpServerInstructions = prep.Instructions
 				unavailableMCP = prep.UnavailableMCP
+				failedMCP = prep.Failed
 				if len(prep.Tools) > 0 {
 					if !clonedToolReg {
 						toolReg = toolReg.Clone()
@@ -373,6 +375,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		systemPrompt = ComposeSystemPromptWithOptions(r.Registry, p.agent, p.model, p.workDir, p.user, PromptOptions{
 			ServerInstructions: mcpServerInstructions,
 			UnavailableMCP:     unavailableMCP,
+			FailedMCP:          failedMCP,
 			ChannelContext:     p.channelContext,
 		})
 	}
