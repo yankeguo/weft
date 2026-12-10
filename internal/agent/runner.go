@@ -66,8 +66,54 @@ type TurnRequest struct {
 // TurnResult summarizes the completed user turn.
 type TurnResult struct {
 	FinalMessage llm.Message
+	Messages     []llm.Message
 	Usage        llm.Usage
 	Turns        int
+}
+
+// EphemeralTurnRequest specifies inputs for an in-memory multi-turn conversation
+// (such as `weft setup`) without persisting to ./data/users/.
+type EphemeralTurnRequest struct {
+	User                 string
+	WorkDir              string
+	Agent                *config.AgentConfig
+	Model                *config.ModelConfig
+	ThinkingOverride     *config.ThinkingConfig
+	SystemPromptOverride string
+	History              []llm.Message
+	UserParts            []llm.ContentPart
+}
+
+// RunEphemeralTurn executes a complete user turn against in-memory message history.
+func (r *Runner) RunEphemeralTurn(ctx context.Context, req EphemeralTurnRequest) (*TurnResult, error) {
+	if req.Model == nil {
+		return nil, errors.New("model is required")
+	}
+	if len(req.UserParts) == 0 {
+		return nil, errors.New("user message is empty")
+	}
+	userMsg := llm.Message{
+		Role:  llm.RoleUser,
+		Parts: req.UserParts,
+	}
+	if userMsg.HasImages() && !req.Model.Vision {
+		return nil, fmt.Errorf(
+			"model %q does not support images (vision: false in %s)",
+			req.Model.Name, req.Model.SourcePath,
+		)
+	}
+	msgs := append(append([]llm.Message(nil), req.History...), userMsg)
+	return r.runLoop(ctx, loopParams{
+		user:                 req.User,
+		workDir:              req.WorkDir,
+		agent:                req.Agent,
+		model:                req.Model,
+		thinkingOverride:     req.ThinkingOverride,
+		systemPromptOverride: req.SystemPromptOverride,
+		messages:             msgs,
+		depth:                0,
+		observer:             r.observer(),
+	})
 }
 
 // RunTurn executes a complete user turn (including all tool-calling iterations)
@@ -118,15 +164,16 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 }
 
 type loopParams struct {
-	user             string
-	workDir          string
-	agent            *config.AgentConfig
-	model            *config.ModelConfig
-	thinkingOverride *config.ThinkingConfig
-	sess             *session.Session // nil for isolated in-memory subagent loops
-	messages         []llm.Message    // used when sess == nil
-	depth            int
-	observer         Observer
+	user                 string
+	workDir              string
+	agent                *config.AgentConfig
+	model                *config.ModelConfig
+	thinkingOverride     *config.ThinkingConfig
+	systemPromptOverride string
+	sess                 *session.Session // nil for isolated in-memory loops
+	messages             []llm.Message    // used when sess == nil
+	depth                int
+	observer             Observer
 }
 
 func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error) {
@@ -168,7 +215,10 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 	}
 
 	maxTurns := p.agent.EffectiveMaxTurns()
-	systemPrompt := ComposeSystemPrompt(r.Registry, p.agent, p.model, p.workDir, p.user)
+	systemPrompt := p.systemPromptOverride
+	if systemPrompt == "" {
+		systemPrompt = ComposeSystemPrompt(r.Registry, p.agent, p.model, p.workDir, p.user)
+	}
 
 	var totalUsage llm.Usage
 	var lastMsg llm.Message
@@ -241,6 +291,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 			p.observer.OnTurnEnd(resp.StopReason)
 			return &TurnResult{
 				FinalMessage: resp.Message,
+				Messages:     p.messages,
 				Usage:        totalUsage,
 				Turns:        turn,
 			}, nil
@@ -282,7 +333,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		}
 	}
 
-	return &TurnResult{FinalMessage: lastMsg, Usage: totalUsage, Turns: maxTurns},
+	return &TurnResult{FinalMessage: lastMsg, Messages: p.messages, Usage: totalUsage, Turns: maxTurns},
 		fmt.Errorf("reached max_turns limit (%d) without a final response", maxTurns)
 }
 

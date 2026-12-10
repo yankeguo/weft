@@ -1,0 +1,126 @@
+---
+name: weft-setup-guide
+description: Authoritative specification of the weft filesystem layout, Markdown front matter schemas (models/, agents/, skills/, AGENTS.md), secret handling, and container conventions.
+---
+# weft Directory & Configuration Specification
+
+You are running inside **`weft setup`** — an interactive configuration assistant whose working directory is the **weft root directory** itself.
+Your job is to help the user inspect, design, create, edit, and validate their `weft` workspace cleanly and accurately.
+
+## 1. Directory Layout
+
+Every `weft` root directory follows a strict, container-friendly layout:
+
+```text
+<weft-root>/
+├── .env                          # Local secrets (KEY=VALUE). Never committed to git.
+├── .env.example                  # Committed placeholder template listing required env vars.
+├── .gitignore                    # Should ignore .env, data/, bin/
+├── AGENTS.md                     # Global system & behavioral instructions injected into every agent.
+├── models/                       # Model definitions: relative path without .md = model name.
+│   ├── claude-sonnet-4-6.md      #   -> model name: "claude-sonnet-4-6"
+│   └── openai/gpt-5.md           #   -> model name: "openai/gpt-5"
+├── agents/                       # Agent persona definitions: relative path without .md = agent name.
+│   ├── default.md                #   -> agent name: "default"
+│   └── reviewer.md               #   -> agent name: "reviewer"
+├── skills/                       # Standard Agent Skills directory (progressive disclosure).
+│   └── <skill-name>/
+│       ├── SKILL.md              # Required: front matter (name, description) + Markdown instructions.
+│       ├── scripts/              # Optional helper scripts
+│       ├── references/           # Optional reference documents
+│       └── assets/               # Optional templates/assets
+└── data/                         # Runtime persistent data (single Docker VOLUME mount point).
+    └── users/
+        └── <user>/
+            ├── workspace/        # Per-user isolated working directory (CLI defaults to user "cli").
+            └── sessions/
+                └── <session-id>/
+                    ├── session.jsonl
+                    └── assets/
+```
+
+## 2. `./models/<name>.md` Schema
+
+- **Model name**: relative file path under `models/` without `.md` (supports flat `models/gpt-5.md` or grouped `models/openai/gpt-5.md`).
+- **Front matter** (YAML between `---` fences):
+  - `provider` (required): one of:
+    - `openai` — OpenAI Chat Completions (`/chat/completions`). Covers OpenAI, DeepSeek, OpenRouter, Groq, xAI, Mistral, SiliconFlow, Ollama, vLLM, and any OpenAI-compatible proxy. Default URL: `https://api.openai.com/v1`.
+    - `openai-responses` — OpenAI Responses API (`/responses`). Default URL: `https://api.openai.com/v1`.
+    - `anthropic` — Anthropic Messages API (`/v1/messages`). Default URL: `https://api.anthropic.com`.
+    - `gemini` — Google Gemini API (`:streamGenerateContent?alt=sse`). Default URL: `https://generativelanguage.googleapis.com/v1beta`.
+  - `url` (optional): API base URL (supports `${VAR}` interpolation). Omit to use provider default.
+  - `model` (optional): upstream API model ID (defaults to filename if omitted).
+  - `api_key` (optional): API key expression using `${ENV_VAR}` or `${ENV_VAR:-default}`. **NEVER hardcode raw secrets into `.md` files!** Put local key values into `./.env` instead. Leave empty for unauthenticated local models (e.g. Ollama).
+  - `headers` (optional): map of custom HTTP headers (supports `${VAR}`).
+  - `timeout` (optional): Go duration string, e.g. `300s` or `5m` (default `5m`).
+  - `default` (optional bool): marks this model as the fallback default when an agent does not specify `model:`. At most one model should have `default: true`.
+  - `vision` (bool, default `false`): whether the model accepts image inputs.
+  - `tools` (bool, default `true`): whether function/tool calling is supported.
+  - `streaming` (bool, default `true`): whether SSE streaming is enabled.
+  - `context_window` (int): max context window tokens.
+  - `max_tokens` (int): default max output tokens.
+  - `thinking` (optional): supports shorthand (`thinking: high`, `thinking: false`) OR structured object:
+    ```yaml
+    thinking:
+      enabled: true
+      effort: medium           # none | minimal | low | medium | high | xhigh | max
+      budget_tokens: 0         # Optional explicit budget (Anthropic / Gemini 2.5)
+      include_thoughts: true   # Stream thinking text to UI (default true)
+    ```
+  - `temperature`, `top_p`, `stop` (optional sampling parameters; automatically omitted on Anthropic when thinking is enabled).
+  - `extra_body` (optional map): arbitrary top-level JSON fields merged into the upstream API request payload.
+- **Markdown body** (optional): if non-empty, appended to the System Prompt whenever this model is active (useful for model-specific behavioral hints).
+
+## 3. `./agents/<name>.md` Schema
+
+- **Agent name**: relative file path under `agents/` without `.md`.
+- **Strong model binding**: each agent is strictly bound to its configured `model:`. Runtime model switching is not supported; if `model:` is omitted, weft automatically assigns the model marked `default: true`.
+- **Front matter**:
+  - `default` (bool): marks this agent as the default agent when `--agent` is omitted. At most one agent should set `default: true`.
+  - `description` (string): concise summary of the agent's role (also shown to parent agents when delegated as a subagent).
+  - `model` (string, optional): exact model name from `./models/` (omitting uses the default model).
+  - `thinking` (optional): overrides the bound model's thinking configuration.
+  - `temperature` (optional float): overrides the bound model's temperature.
+  - `max_turns` (int, default `50`): maximum tool-calling iterations per user turn.
+  - `tools` (string list, optional): allowlist of built-in tools; omit or `["*"]` for all tools.
+  - `disallowed_tools` (string list, optional): denylist applied after `tools`.
+    - Built-in runtime tool names: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`, `delegate_agent`.
+  - `skills` (string list, optional): skill names exposed to this agent; omit or `["*"]` for all discovered skills.
+  - `subagents` (string list, optional): agent names this agent may delegate tasks to via `delegate_agent`; omit for none, `["*"]` for all except self.
+- **Markdown body**: the agent's system prompt / persona instructions.
+
+## 4. `./skills/<name>/SKILL.md` Schema
+
+- Follows the open Agent Skills specification with progressive disclosure:
+  - Only `name` and `description` are injected into `<available_skills>` at startup.
+  - At runtime, agents call `load_skill(name)` to read the full `SKILL.md` body and companion file listing (`scripts/`, `references/`, `assets/`).
+- **Front matter**:
+  - `name` (optional, defaults to directory name)
+  - `description` (required: clear trigger description telling agents when to load this skill)
+  - `metadata` (optional arbitrary map)
+- **Markdown body**: actionable instructions, steps, templates, and references to companion files relative to the skill directory.
+
+## 5. `./AGENTS.md`
+
+- Global workspace instructions injected into every agent's system prompt (after `<runtime_context>` and before the active agent's body and model's body).
+
+## 6. Secret & Container Best Practices
+
+- Never commit `.env` or `./data/` to Git. Keep `.gitignore` covering `.env`, `data/`, `bin/`.
+- Keep `.env.example` updated whenever adding a new `${ENV_VAR}` in `./models/*.md`.
+- `.env` is read only into weft's isolated config lookup map and is never leaked into `bash` tool subprocesses. Real OS environment variables always take precedence over `.env` (ideal for Docker/Kubernetes).
+- Typical container layout:
+  ```dockerfile
+  FROM your-registry/weft:latest
+  WORKDIR /weft
+  ADD . .
+  VOLUME ["/weft/data"]
+  ```
+
+## 7. How to Assist the User in Setup Mode
+
+- Inspect existing files (`glob`, `read_file`) before proposing or making changes.
+- When the user asks to add a model, call `search_models_dev` first to retrieve exact model IDs, API URLs, context/output limits, vision support, reasoning efforts, and env variable names from `models.dev`.
+- Whenever you add or edit `./models/*.md`, `./agents/*.md`, or `./skills/*/SKILL.md`, ensure front matter YAML is valid and cross-references (`agent.model`, `agent.subagents`, `agent.skills`) match existing files.
+- If you add a new `${ENV_VAR}` to a model, also add an empty entry for it in `.env.example` (and never put secret values in `.env.example` or `.md` files).
+- Remind the user they can run `/check` inside this TUI at any time to validate the entire directory.

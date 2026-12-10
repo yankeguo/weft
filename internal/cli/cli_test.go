@@ -11,9 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/yankeguo/weft/internal/setup"
 )
 
-func TestCLIEndToEndRootInitCheckAndRun(t *testing.T) {
+func TestCLIEndToEndSetupCheckAndRun(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Hello from mock!\"}}]}\n\n")
@@ -38,27 +40,28 @@ func TestCLIEndToEndRootInitCheckAndRun(t *testing.T) {
 		return out.String(), errBuf.String(), err
 	}
 
-	// 0. Running outside a weft root must fail clearly
+	// 0. Running check outside a weft root must fail clearly; `weft setup` rejects CLI args; `init` is removed
 	_, _, err := runCLI(root, "", "check")
 	if err == nil || !strings.Contains(err.Error(), "not a weft root") {
 		t.Fatalf("expected not-a-weft-root error, got %v", err)
 	}
-
-	// 1. weft init
-	stdout, _, err := runCLI(root, "", "init")
-	if err != nil {
-		t.Fatalf("weft init failed: %v", err)
+	if _, _, err := runCLI(root, "", "setup", "extra-arg"); err == nil {
+		t.Fatalf("expected `weft setup` to reject command-line arguments")
 	}
-	if !strings.Contains(stdout, "AGENTS.md") || !strings.Contains(stdout, "models/claude-sonnet.md") {
-		t.Fatalf("unexpected init output: %s", stdout)
+	if _, _, err := runCLI(root, "", "init"); err == nil {
+		t.Fatalf("expected removed `weft init` to fail")
 	}
 
-	// Add a local mock model and an agent strongly bound to it
+	// 1. Bootstrap root via setup.BootstrapRoot and add a local default mock model
+	if _, err := setup.BootstrapRoot(root); err != nil {
+		t.Fatalf("BootstrapRoot failed: %v", err)
+	}
 	mockModel := fmt.Sprintf(`---
 provider: openai
 url: %s
 model: mock-gpt
 api_key: ${MOCK_KEY:-test-default-key}
+default: true
 vision: false
 tools: true
 streaming: true
@@ -68,14 +71,14 @@ Always be concise.
 	if err := os.WriteFile(filepath.Join(root, "models", "mock.md"), []byte(mockModel), 0o644); err != nil {
 		t.Fatalf("write mock model: %v", err)
 	}
-	mockAgent := `---
-description: Mock test agent
-model: mock
----
-You are a mock test agent.
-`
-	if err := os.WriteFile(filepath.Join(root, "agents", "mock-agent.md"), []byte(mockAgent), 0o644); err != nil {
-		t.Fatalf("write mock agent: %v", err)
+
+	// Verify `weft setup` enters Setup TUI directly when default model exists
+	stdout, _, err := runCLI(root, "/check\n/exit\n", "setup")
+	if err != nil {
+		t.Fatalf("weft setup failed: %v", err)
+	}
+	if !strings.Contains(stdout, "setup mode") || !strings.Contains(stdout, "weft-setup-guide") {
+		t.Fatalf("unexpected setup output:\n%s", stdout)
 	}
 
 	// 2. weft check
@@ -83,8 +86,8 @@ You are a mock test agent.
 	if err != nil {
 		t.Fatalf("weft check failed: %v\n%s", err, stdout)
 	}
-	if !strings.Contains(stdout, "5 model(s)") {
-		t.Fatalf("expected 5 models in check output:\n%s", stdout)
+	if !strings.Contains(stdout, "1 model(s)") {
+		t.Fatalf("expected 1 model in check output:\n%s", stdout)
 	}
 
 	// 3. weft models show mock
@@ -96,8 +99,8 @@ You are a mock test agent.
 		t.Fatalf("expected masked key & model body in show output:\n%s", stdout)
 	}
 
-	// 4. weft run (default cli user, via bound agent) creates data/users/cli/workspace
-	stdout, _, err = runCLI(root, "", "run", "--agent", "mock-agent", "--output", "json", "hi cli")
+	// 4. weft run (default cli user, default agent inherits default model) creates data/users/cli/workspace
+	stdout, _, err = runCLI(root, "", "run", "--output", "json", "hi cli")
 	if err != nil {
 		t.Fatalf("weft run cli failed: %v", err)
 	}
@@ -105,8 +108,8 @@ You are a mock test agent.
 		t.Fatalf("expected data/users/cli/workspace dir: %v", err)
 	}
 
-	// 5. weft run --user feishu_ou_123 --agent mock-agent --output json "hi"
-	stdout, _, err = runCLI(root, "", "run", "--user", "feishu_ou_123", "--agent", "mock-agent", "--output", "json", "hi")
+	// 5. weft run --user feishu_ou_123 --output json "hi"
+	stdout, _, err = runCLI(root, "", "run", "--user", "feishu_ou_123", "--output", "json", "hi")
 	if err != nil {
 		t.Fatalf("weft run feishu failed: %v", err)
 	}
@@ -146,23 +149,20 @@ func TestCLIAutoChdirToCLIWorkspace(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
 	root := t.TempDir()
-	// Resolve symlinks (macOS /var -> /private/var) for exact comparison with os.Getwd()
 	rootResolved, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		t.Fatalf("eval symlinks: %v", err)
 	}
+	if _, err := setup.BootstrapRoot(rootResolved); err != nil {
+		t.Fatalf("BootstrapRoot failed: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(rootResolved, "models", "m.md"), []byte("---\nprovider: openai\nmodel: gpt-5\ndefault: true\n---\n"), 0o644)
+
 	if err := os.Chdir(rootResolved); err != nil {
 		t.Fatalf("chdir root: %v", err)
 	}
 
 	var out, errBuf bytes.Buffer
-	initApp := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}
-	if err := initApp.Run(context.Background(), []string{"init"}); err != nil {
-		t.Fatalf("init failed: %v", err)
-	}
-
-	out.Reset()
-	errBuf.Reset()
 	chatApp := &App{
 		Stdin:  strings.NewReader("/reload\n/user\n/exit\n"),
 		Stdout: &out,

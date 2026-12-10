@@ -17,46 +17,37 @@ import (
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
 	"github.com/yankeguo/weft/internal/session"
+	"github.com/yankeguo/weft/internal/setup"
 	"github.com/yankeguo/weft/internal/tools"
 	"github.com/yankeguo/weft/internal/ui"
 )
 
-func (a *App) cmdInit(args []string) error {
-	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	fs.SetOutput(a.Stderr)
-	if err := parseFlags(fs, args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
+func (a *App) cmdSetup(ctx context.Context) error {
+	rootDir, err := a.resolveRootDir()
+	if err != nil {
+		return err
+	}
+	approvalMode := tools.ApprovalAsk
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("WEFT_APPROVAL"))); raw != "" {
+		switch tools.ApprovalMode(raw) {
+		case tools.ApprovalAsk, tools.ApprovalAuto, tools.ApprovalReadOnly:
+			approvalMode = tools.ApprovalMode(raw)
+		default:
+			return fmt.Errorf("invalid WEFT_APPROVAL %q (expected ask|auto|readonly)", raw)
 		}
-		return err
+	} else if !a.isStdinTTY() {
+		approvalMode = tools.ApprovalReadOnly
 	}
-	target := "."
-	if fs.NArg() > 0 {
-		target = fs.Arg(0)
-	} else if strings.TrimSpace(a.RootDir) != "" {
-		target = a.RootDir
-	}
-	absTarget, err := filepath.Abs(target)
-	if err != nil {
-		return err
-	}
-	created, err := config.InitWorkspace(absTarget)
-	if err != nil {
-		return err
-	}
-	if len(created) == 0 {
-		fmt.Fprintf(a.Stdout, "Directory %s is already initialized (no files overwritten).\n", absTarget)
-		return nil
-	}
-	fmt.Fprintf(a.Stdout, "Initialized weft root in %s:\n", absTarget)
-	for _, f := range created {
-		fmt.Fprintf(a.Stdout, "  + %s\n", f)
-	}
-	fmt.Fprintln(a.Stdout, "\nNext steps:")
-	fmt.Fprintln(a.Stdout, "  1. Copy .env.example to .env and add your API key(s) (or export env vars)")
-	fmt.Fprintln(a.Stdout, "  2. Run `weft check` from this root directory")
-	fmt.Fprintln(a.Stdout, "  3. Run `weft` to start an interactive session (cwd switches to ./data/users/cli/workspace)")
-	return nil
+	return setup.Run(ctx, setup.Options{
+		RootDir:      rootDir,
+		Stdin:        a.Stdin,
+		Stdout:       a.Stdout,
+		Stderr:       a.Stderr,
+		IsTTY:        a.isStdinTTY(),
+		HTTPClient:   a.HTTPClient,
+		ApprovalMode: approvalMode,
+		Version:      a.version(),
+	})
 }
 
 func (a *App) cmdCheck(base commonFlags, args []string) error {
@@ -123,7 +114,7 @@ func (a *App) cmdModels(base commonFlags, args []string) error {
 
 	names := reg.ModelNames()
 	if len(names) == 0 {
-		fmt.Fprintln(a.Stdout, "No models found in ./models/. Run `weft init` or add ./models/<name>.md.")
+		fmt.Fprintln(a.Stdout, "No models found in ./models/. Run `weft setup` or add ./models/<name>.md.")
 		return nil
 	}
 	defName := reg.DefaultModelName()

@@ -155,43 +155,6 @@ Follow these steps.
 	}
 }
 
-func TestInitWorkspace(t *testing.T) {
-	dir := t.TempDir()
-	created, err := InitWorkspace(dir)
-	if err != nil {
-		t.Fatalf("InitWorkspace failed: %v", err)
-	}
-	if len(created) == 0 {
-		t.Fatalf("expected created files")
-	}
-	if !slices.Contains(created, "AGENTS.md") {
-		t.Fatalf("expected AGENTS.md in starter templates, got %v", created)
-	}
-
-	// Running a second time should be idempotent (create 0 files)
-	created2, err := InitWorkspace(dir)
-	if err != nil {
-		t.Fatalf("second InitWorkspace failed: %v", err)
-	}
-	if len(created2) != 0 {
-		t.Fatalf("expected idempotent init, got %v", created2)
-	}
-
-	reg, err := Load(dir)
-	if err != nil {
-		t.Fatalf("Load scaffolded workspace failed: %v", err)
-	}
-	if HasErrors(reg.Validate()) {
-		t.Fatalf("scaffolded workspace has validation errors: %v", reg.Validate())
-	}
-	if len(reg.Models) != 4 || len(reg.Agents) != 2 || len(reg.Skills) != 1 {
-		t.Fatalf("unexpected counts: models=%d agents=%d skills=%d", len(reg.Models), len(reg.Agents), len(reg.Skills))
-	}
-	if reg.DefaultModelName() != "claude-sonnet" || reg.DefaultAgentName() != "default" {
-		t.Fatalf("defaults: model=%q agent=%q", reg.DefaultModelName(), reg.DefaultAgentName())
-	}
-}
-
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

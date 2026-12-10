@@ -108,7 +108,7 @@ func (a *App) loadRootConfig() (*config.Registry, error) {
 		return nil, err
 	}
 	if !config.IsWeftRoot(rootDir) {
-		return nil, fmt.Errorf("current directory %s is not a weft root (expected ./models, ./agents, ./skills, or ./AGENTS.md); run from your weft root directory or run `weft init`", rootDir)
+		return nil, fmt.Errorf("current directory %s is not a weft root (expected ./models, ./agents, ./skills, or ./AGENTS.md); run from your weft root directory or run `weft setup`", rootDir)
 	}
 	return config.Load(rootDir)
 }
@@ -163,8 +163,15 @@ func (a *App) Run(ctx context.Context, args []string) error {
 	case "version":
 		fmt.Fprintf(a.Stdout, "weft %s\n", a.version())
 		return nil
-	case "init":
-		return a.cmdInit(rest)
+	case "setup":
+		if cmdIdx > 0 || len(rest) > 0 {
+			if len(rest) == 1 && (rest[0] == "-h" || rest[0] == "--help") {
+				fmt.Fprintln(a.Stdout, "Usage: weft setup\n\nInitializes and interactively configures the weft root in the current working directory. Takes no arguments.")
+				return nil
+			}
+			return errors.New("`weft setup` does not accept command-line arguments; run it directly in your target weft directory")
+		}
+		return a.cmdSetup(ctx)
 	case "check", "doctor":
 		return a.cmdCheck(base, rest)
 	case "models":
@@ -222,7 +229,7 @@ At startup, working directory automatically switches to ./data/users/<user>/work
 Usage:
   weft [chat] [flags]               Start an interactive terminal session
   weft run [flags] [prompt]         Run a single turn (supports stdin pipe & --image)
-  weft init [dir]                   Scaffold starter AGENTS.md, models/, agents/, skills/
+  weft setup                        Initialize & interactively configure the current weft directory
   weft check [flags]                Validate all filesystem configs and env variables
   weft models [show <name>]         List or inspect models in ./models/
   weft agents [show <name>]         List or inspect agents in ./agents/

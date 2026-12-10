@@ -21,6 +21,11 @@
 - **统一的多用户目录与会话资产隔离**
   - 默认 CLI 交互用户为 `cli`（支持 `--user <id>` / `WEFT_USER` 切换），启动后自动将进程 `cwd` 切至 `./data/users/<user>/workspace/`（热重载 `/reload` 仍从启动根目录重新读取配置）。
   - 每个会话独立目录 `./data/users/<user>/sessions/<session-id>/{session.jsonl, assets/}`：图片按 SHA-256 会话内去重存盘、按需懒加载、JSONL 不存 Base64、删除会话即原子清理。
+- **引导式 `weft setup` 配置模式**
+  - 在目标根目录直接执行 `weft setup`（无命令行参数），自动初始化 `models/`、`agents/`、`skills/` 目录（全空时填充 `AGENTS.md`、示例 Agent 与示例 Skill，`models/` 留空）。
+  - 当 `models/` 为空时，启动基于 `models.dev` 实时目录的交互式 TUI 向导，逐步选择 Provider、模型、协议/URL、思考强度与 API Key（写入 `.env`），自动生成首个默认模型文件。
+  - 若 `models/` 已有 `default: true` 模型则直接使用；若已有模型但未标记默认，则弹出选择器指定本次使用的模型。
+  - 进入 Setup TUI 后直接在 `weft` 根目录工作，仅加载内置 `weft-setup-guide` 规范 Skill（与 `search_models_dev` 检索工具），可通过对话交互式编排与校验整个 `weft` 目录。
 - **内置工具与多模态保护**
   - `read_file`（文本切片 + 图片识别，自动校验模型 `vision` 能力）、`write_file`、`edit_file`、`glob`（支持 `**`）、`grep`、`bash`（独立进程组超时清理）、`load_skill`、`delegate_agent`。
   - 交互模式默认对有副作用工具（`write_file`、`edit_file`、`bash`）弹出确认，支持 `--yes` / `--approval` / `WEFT_APPROVAL`（`ask | auto | readonly`）。
@@ -63,14 +68,16 @@
 go build -o ./bin/weft ./cmd/weft
 ```
 
-### 2. 初始化根目录并运行
+### 2. 初始化并交互式配置根目录
 
 ```bash
-weft init ./my-agent
-cd ./my-agent
-cp .env.example .env
-# 在 .env 中填入 OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY（或直接 export）
+mkdir my-agent && cd my-agent
+weft setup                 # 引导配置首个默认模型并进入 Setup TUI 编排目录
+```
 
+配置完成后即可校验并进入日常对话：
+
+```bash
 weft check                 # 校验 models/ agents/ skills/ 与环境变量
 weft models                # 查看所有模型（* 标记默认模型）
 weft agents                # 查看所有 Agent（* 标记默认 Agent）

@@ -391,14 +391,22 @@ func (r *Registry) SkillNames() []string {
 	return names
 }
 
-// DefaultModelName returns the name of the model marked default: true, or the first model if none marked.
-func (r *Registry) DefaultModelName() string {
-	names := r.ModelNames()
-	for _, n := range names {
+// ExplicitDefaultModel returns the model explicitly marked default: true in front matter, if any.
+func (r *Registry) ExplicitDefaultModel() (*ModelConfig, bool) {
+	for _, n := range r.ModelNames() {
 		if r.Models[n].Default {
-			return n
+			return r.Models[n], true
 		}
 	}
+	return nil, false
+}
+
+// DefaultModelName returns the name of the model marked default: true, or the first model if none marked.
+func (r *Registry) DefaultModelName() string {
+	if m, ok := r.ExplicitDefaultModel(); ok {
+		return m.Name
+	}
+	names := r.ModelNames()
 	if len(names) > 0 {
 		return names[0]
 	}
@@ -443,7 +451,7 @@ func (r *Registry) ResolveAgent(name string) (*AgentConfig, error) {
 // otherwise the default model (default: true, or first sorted model) is assigned automatically.
 func (r *Registry) ResolveModel(agent *AgentConfig) (*ModelConfig, error) {
 	if len(r.Models) == 0 {
-		return nil, fmt.Errorf("no models found in ./models; run `weft init` or create ./models/<name>.md")
+		return nil, fmt.Errorf("no models found in ./models; run `weft setup` or create ./models/<name>.md")
 	}
 	if agent != nil && agent.Model != "" {
 		m, ok := r.Models[agent.Model]
