@@ -479,23 +479,24 @@ func formatMCPFailureReason(err error) string {
 }
 
 func redactAuthTokens(s string) string {
-	for _, scheme := range []string{"Bearer ", "Basic ", "bearer ", "basic "} {
-		for {
-			idx := strings.Index(s, scheme)
-			if idx < 0 {
+	for _, scheme := range []string{"Bearer ", "Basic ", "bearer ", "basic ", "BEARER ", "BASIC "} {
+		pos := 0
+		for pos < len(s) {
+			rel := strings.Index(s[pos:], scheme)
+			if rel < 0 {
 				break
 			}
-			valStart := idx + len(scheme)
+			valStart := pos + rel + len(scheme)
 			if strings.HasPrefix(s[valStart:], "[REDACTED]") {
-				// Already redacted; avoid infinite loop by scanning past this token.
-				rest := redactAuthTokens(s[valStart+len("[REDACTED]"):])
-				return s[:valStart+len("[REDACTED]")] + rest
+				pos = valStart + len("[REDACTED]")
+				continue
 			}
 			valEnd := valStart
 			for valEnd < len(s) && s[valEnd] != ' ' && s[valEnd] != '\t' && s[valEnd] != '"' && s[valEnd] != '\'' && s[valEnd] != ',' && s[valEnd] != ';' && s[valEnd] != ')' {
 				valEnd++
 			}
 			s = s[:valStart] + "[REDACTED]" + s[valEnd:]
+			pos = valStart + len("[REDACTED]")
 		}
 	}
 	return s

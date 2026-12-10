@@ -856,4 +856,16 @@ func TestRunnerFailedMCPWiredIntoPromptAndSanitized(t *testing.T) {
 	if strings.Count(strings.ToLower(sanitizedPrompt), "</mcp_servers>") != 1 {
 		t.Fatalf("FailedMCP did not escape </mcp_servers> tag:\n%s", sanitizedPrompt)
 	}
+
+	// Verify mixed schemes: Basic <secret> before Bearer [REDACTED] (and another Bearer) are all redacted.
+	mixedErr := errors.New("proxy Basic dXNlcjpwYXNz failed, upstream Bearer [REDACTED] and Bearer tok-second-999")
+	mixedPrompt := ComposeSystemPromptWithOptions(reg, ag, model, uctx.WorkDir, "alice", PromptOptions{
+		FailedMCP: map[string]error{"broken": mixedErr},
+	})
+	if strings.Contains(mixedPrompt, "dXNlcjpwYXNz") || strings.Contains(mixedPrompt, "tok-second-999") {
+		t.Fatalf("mixed auth schemes leaked secret in FailedMCP:\n%s", mixedPrompt)
+	}
+	if !strings.Contains(mixedPrompt, "Basic [REDACTED]") || strings.Count(mixedPrompt, "Bearer [REDACTED]") != 2 {
+		t.Fatalf("expected Basic and both Bearer tokens redacted:\n%s", mixedPrompt)
+	}
 }
