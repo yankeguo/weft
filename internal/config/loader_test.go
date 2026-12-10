@@ -401,15 +401,11 @@ func TestEffectiveThinkingValidationAndSecretSafeSummary(t *testing.T) {
 
 func TestLoadChannelsAndValidate(t *testing.T) {
 	root := t.TempDir()
-	validAES := strings.Repeat("a", 43)
 	writeFile(t, filepath.Join(root, ".env"), strings.Join([]string{
 		"FS_APP_ID=cli_test_id",
 		"FS_APP_SECRET=fs_secret_val",
-		"WC_CORP_ID=ww123456",
-		"WC_CORP_SECRET=wc_secret_val",
-		"WC_AGENT_ID=1000002",
-		"WC_TOKEN=wc_tok",
-		"WC_AES=" + validAES,
+		"WC_BOT_ID=aibot_123456",
+		"WC_BOT_SECRET=wc_secret_val",
 		"HTTP_TOK=http_tok_val",
 	}, "\n")+"\n")
 	writeFile(t, filepath.Join(root, "models", "m.md"), "---\nprovider: openai\nmodel: gpt-5\ndefault: true\n---\n")
@@ -449,15 +445,12 @@ Second Feishu bot bound to group agent.
 `)
 	writeFile(t, filepath.Join(root, "channels", "corp", "wecom.md"), `---
 type: wecom
-corp_id: ${WC_CORP_ID}
-corp_secret: ${WC_CORP_SECRET}
-agent_id: ${WC_AGENT_ID}
-token: ${WC_TOKEN}
-encoding_aes_key: ${WC_AES}
+bot_id: ${WC_BOT_ID}
+secret: ${WC_BOT_SECRET}
 agent: default
-msg_format: text
+welcome_message: 你好，我是企微智能助手
 ---
-Keep answers plain for WeCom.
+Keep answers concise for WeCom AI Bot.
 `)
 	writeFile(t, filepath.Join(root, "channels", "api.md"), `---
 type: http
@@ -499,11 +492,11 @@ auth_token: ${HTTP_TOK}
 	}
 
 	wc := reg.Channels["corp/wecom"]
-	if wc == nil || wc.Type != ChannelTypeWeCom || wc.AgentID != 1000002 || wc.EffectiveWeComFormat() != WeComFormatText {
+	if wc == nil || wc.Type != ChannelTypeWeCom || wc.BotID != "aibot_123456" || wc.Secret != "wc_secret_val" || wc.WelcomeMessage != "你好，我是企微智能助手" {
 		t.Fatalf("unexpected wecom channel: %+v", wc)
 	}
-	if wc.EffectiveWebhookPath() != "/channels/corp/wecom/webhook" {
-		t.Fatalf("unexpected default webhook path: %q", wc.EffectiveWebhookPath())
+	if wc.EffectiveWeComWSURL() != "wss://openws.work.weixin.qq.com" {
+		t.Fatalf("unexpected default ws_url: %q", wc.EffectiveWeComWSURL())
 	}
 
 	diags := reg.Validate()
@@ -511,21 +504,18 @@ auth_token: ${HTTP_TOK}
 		t.Fatalf("expected clean validation, got %v", diags)
 	}
 
-	// Test validation error & warning coverage (hardcoded secret, route conflict, unknown agent, bad AES len).
+	// Test validation error & warning coverage (hardcoded secret, route conflict, duplicate bot_id, unknown agent, invalid ws_url).
 	writeFile(t, filepath.Join(root, "channels", "bad1.md"), `---
 type: wecom
-corp_id: ww1
-corp_secret: literal_secret
-agent_id: 100
-token: literal_token
-encoding_aes_key: short
-webhook_path: /dup
+ws_url: ftp://invalid
+bot_id: aibot_123456
+secret: literal_secret
 agent: nonexistent
 ---
 `)
 	writeFile(t, filepath.Join(root, "channels", "bad2.md"), `---
 type: http
-path_prefix: /dup
+path_prefix: /api/v1
 auth_token: literal_http_secret
 ---
 `)
@@ -541,10 +531,11 @@ auth_token: literal_http_secret
 	joined := strings.Join(lines, "\n")
 	for _, want := range []string{
 		`references unknown agent "nonexistent"`,
-		`encoding_aes_key must be 43 characters`,
-		`corp_secret appears to contain a hardcoded secret`,
+		`invalid ws_url`,
+		`secret appears to contain a hardcoded secret`,
+		`shares the same bot_id`,
 		`auth_token appears to contain a hardcoded secret`,
-		`conflicts with channel "bad1"`,
+		`conflicts with channel "api"`,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected diagnostic %q in:\n%s", want, joined)

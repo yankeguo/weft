@@ -34,7 +34,7 @@ Every `weft` root directory follows a strict, container-friendly layout:
 │   └── github.md                 #   -> server name: "github" (transport: streamable-http or sse)
 ├── channels/                     # IM & HTTP channel definitions for `weft serve` (feishu, wecom, http).
 │   ├── feishu.md                 #   -> Feishu WebSocket long-connection bot + CardKit streaming
-│   ├── wecom.md                  #   -> WeCom self-built app Webhook bot
+│   ├── wecom.md                  #   -> WeCom AI Bot WebSocket long-connection bot
 │   └── api.md                    #   -> Generic HTTP/SSE channel endpoint
 ├── data/                         # Runtime persistent data (single Docker VOLUME mount point).
 │   ├── channels/                 # Per-channel persistent state (0700 root:root):
@@ -160,9 +160,9 @@ Every `weft` root directory follows a strict, container-friendly layout:
     - `domain`: `feishu` (default) | `lark` | custom `http(s)://...`.
     - `app_id`, `app_secret` (required; use `${VAR}` in `./.env`).
     - Exposes dynamic tools: `channel__send_file`, `channel__send_image`, `channel__read_history`, `channel__react`, `channel__feishu_send_card`, and (in groups) `channel__feishu_list_members`.
-  - **For `type: wecom`** (self-built app Webhook, 1-on-1 DM):
-    - `corp_id`, `corp_secret`, `agent_id`, `token`, `encoding_aes_key` (43 chars; use `${VAR}` in `./.env`).
-    - `webhook_path` (default `/channels/<name>/webhook`), `msg_format` (`markdown` | `text`, default `markdown`).
+  - **For `type: wecom`** (AI Bot WebSocket long connection, DM & group chats, no public domain required):
+    - `bot_id`, `secret` (required; use `${VAR}` in `./.env`).
+    - `ws_url` (optional, default `wss://openws.work.weixin.qq.com`), `welcome_message` (optional reply on `enter_chat`).
     - Exposes dynamic tools: `channel__send_file`, `channel__send_image`, `channel__wecom_send_card`.
   - **For `type: http`** (generic HTTP + SSE):
     - `path_prefix` (default `/channels/<name>`), optional `auth_token` (`${VAR}`).

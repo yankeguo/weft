@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -569,14 +568,11 @@ type rawChannelFrontMatter struct {
 	EncryptKey  string `yaml:"encrypt_key"`
 	VerifyToken string `yaml:"verify_token"`
 
-	// WeCom
-	BaseURL        string `yaml:"base_url"`
-	CorpID         string `yaml:"corp_id"`
-	CorpSecret     string `yaml:"corp_secret"`
-	AgentID        string `yaml:"agent_id"`
-	Token          string `yaml:"token"`
-	EncodingAESKey string `yaml:"encoding_aes_key"`
-	MsgFormat      string `yaml:"msg_format"`
+	// WeCom AI Bot (WebSocket long connection)
+	WSURL          string `yaml:"ws_url"`
+	BotID          string `yaml:"bot_id"`
+	Secret         string `yaml:"secret"`
+	WelcomeMessage string `yaml:"welcome_message"`
 
 	// HTTP / Webhook
 	WebhookPath string `yaml:"webhook_path"`
@@ -671,30 +667,13 @@ func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, boo
 		encryptKeyExp, rawEncryptKey := expand(fm.EncryptKey)
 		verifyTokenExp, rawVerifyToken := expand(fm.VerifyToken)
 
-		baseURLExp, _ := expand(fm.BaseURL)
-		corpIDExp, rawCorpID := expand(fm.CorpID)
-		corpSecretExp, rawCorpSecret := expand(fm.CorpSecret)
-		agentIDExp, _ := expand(fm.AgentID)
-		tokenExp, rawToken := expand(fm.Token)
-		aesExp, rawAES := expand(fm.EncodingAESKey)
+		wsURLExp, _ := expand(fm.WSURL)
+		botIDExp, rawBotID := expand(fm.BotID)
+		secretExp, rawSecret := expand(fm.Secret)
 
 		webhookPathExp, _ := expand(fm.WebhookPath)
 		pathPrefixExp, _ := expand(fm.PathPrefix)
 		authTokenExp, rawAuthToken := expand(fm.AuthToken)
-
-		var agentID int64
-		if agentIDExp != "" {
-			parsed, err := strconv.ParseInt(agentIDExp, 10, 64)
-			if err != nil {
-				reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
-					Severity: "error",
-					File:     path,
-					Message:  fmt.Sprintf("invalid agent_id %q: must be an integer", agentIDExp),
-				})
-			} else {
-				agentID = parsed
-			}
-		}
 
 		reg.Channels[name] = &ChannelConfig{
 			Name:            name,
@@ -723,17 +702,12 @@ func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, boo
 			RawEncryptKey:   rawEncryptKey,
 			VerifyToken:     verifyTokenExp,
 			RawVerifyToken:  rawVerifyToken,
-			BaseURL:         baseURLExp,
-			CorpID:          corpIDExp,
-			RawCorpID:       rawCorpID,
-			CorpSecret:      corpSecretExp,
-			RawCorpSecret:   rawCorpSecret,
-			AgentID:         agentID,
-			Token:           tokenExp,
-			RawToken:        rawToken,
-			EncodingAESKey:  aesExp,
-			RawEncodingAES:  rawAES,
-			WeComMsgFormat:  strings.ToLower(strings.TrimSpace(fm.MsgFormat)),
+			WSURL:           wsURLExp,
+			BotID:           botIDExp,
+			RawBotID:        rawBotID,
+			Secret:          secretExp,
+			RawSecret:       rawSecret,
+			WelcomeMessage:  strings.TrimSpace(fm.WelcomeMessage),
 			WebhookPath:     webhookPathExp,
 			PathPrefix:      pathPrefixExp,
 			AuthToken:       authTokenExp,

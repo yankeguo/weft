@@ -92,11 +92,6 @@ const (
 	ChannelSessionScopeChat   = "chat"
 )
 
-const (
-	WeComFormatMarkdown = "markdown"
-	WeComFormatText     = "text"
-)
-
 // NormalizeChannelType normalizes common channel type aliases into canonical form.
 func NormalizeChannelType(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
@@ -162,16 +157,6 @@ func IsValidGroupPolicy(policy string) bool {
 func IsValidChannelSessionScope(scope string) bool {
 	switch strings.ToLower(strings.TrimSpace(scope)) {
 	case "", ChannelSessionScopeThread, ChannelSessionScopeChat:
-		return true
-	default:
-		return false
-	}
-}
-
-// IsValidWeComFormat reports whether format is a supported WeCom outbound message format.
-func IsValidWeComFormat(format string) bool {
-	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "", WeComFormatMarkdown, WeComFormatText:
 		return true
 	default:
 		return false
@@ -768,18 +753,13 @@ type ChannelConfig struct {
 	VerifyToken    string
 	RawVerifyToken string
 
-	// WeCom settings
-	BaseURL        string // optional override (default https://qyapi.weixin.qq.com)
-	CorpID         string
-	RawCorpID      string
-	CorpSecret     string
-	RawCorpSecret  string
-	AgentID        int64
-	Token          string
-	RawToken       string
-	EncodingAESKey string
-	RawEncodingAES string
-	WeComMsgFormat string // markdown (default) | text
+	// WeCom AI Bot WebSocket long-connection settings
+	WSURL          string // optional override (default wss://openws.work.weixin.qq.com)
+	BotID          string
+	RawBotID       string
+	Secret         string
+	RawSecret      string
+	WelcomeMessage string // optional welcome text on enter_chat event
 
 	// HTTP / Webhook settings
 	WebhookPath  string // e.g. /channels/<name>/webhook
@@ -875,20 +855,12 @@ func (c *ChannelConfig) EffectiveFeishuBaseURL() string {
 	}
 }
 
-// EffectiveWeComBaseURL returns the WeCom API base URL without trailing slash.
-func (c *ChannelConfig) EffectiveWeComBaseURL() string {
-	if c != nil && strings.TrimSpace(c.BaseURL) != "" {
-		return strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+// EffectiveWeComWSURL returns the WeCom AI Bot WebSocket endpoint URL.
+func (c *ChannelConfig) EffectiveWeComWSURL() string {
+	if c != nil && strings.TrimSpace(c.WSURL) != "" {
+		return strings.TrimSpace(c.WSURL)
 	}
-	return "https://qyapi.weixin.qq.com"
-}
-
-// EffectiveWeComFormat returns the WeCom outbound message format (default "markdown").
-func (c *ChannelConfig) EffectiveWeComFormat() string {
-	if c != nil && strings.ToLower(strings.TrimSpace(c.WeComMsgFormat)) == WeComFormatText {
-		return WeComFormatText
-	}
-	return WeComFormatMarkdown
+	return "wss://openws.work.weixin.qq.com"
 }
 
 // EffectiveWebhookPath returns the normalized HTTP webhook route path.
@@ -969,7 +941,11 @@ func (c *ChannelConfig) TargetSummary() string {
 		}
 		return fmt.Sprintf("websocket (%s)", dom)
 	case ChannelTypeWeCom:
-		return fmt.Sprintf("webhook %s (agent %d)", c.EffectiveWebhookPath(), c.AgentID)
+		ws := strings.TrimSpace(c.WSURL)
+		if ws == "" {
+			return "websocket (wecom aibot)"
+		}
+		return fmt.Sprintf("websocket (%s)", RedactURL(ws))
 	case ChannelTypeHTTP:
 		p := c.EffectivePathPrefix()
 		if p == "" {
@@ -1498,9 +1474,9 @@ func (r *Registry) Validate() []Diagnostic {
 	}
 
 	// Validate channels and detect conflicting HTTP routes or duplicate bot credentials among enabled channels.
-	httpRoutes := make(map[string]string)   // route -> channel name
-	feishuApps := make(map[string]string)   // app_id -> channel name
-	wecomApps := make(map[string]string)    // corp_id:agent_id -> channel name
+	httpRoutes := make(map[string]string) // route -> channel name
+	feishuApps := make(map[string]string) // app_id -> channel name
+	wecomBots := make(map[string]string)  // bot_id -> channel name
 	for _, name := range r.ChannelNames() {
 		ch := r.Channels[name]
 		if !IsValidChannelType(ch.Type) {
@@ -1620,98 +1596,45 @@ func (r *Registry) Validate() []Diagnostic {
 			}
 
 		case ChannelTypeWeCom:
-			if !IsValidWeComFormat(ch.WeComMsgFormat) {
-				diags = append(diags, Diagnostic{
-					Severity: "error",
-					File:     ch.SourcePath,
-					Message:  fmt.Sprintf("wecom channel %q has invalid msg_format %q (expected markdown|text)", name, ch.WeComMsgFormat),
-				})
-			}
-			if bu := strings.TrimSpace(ch.BaseURL); bu != "" {
-				if u, err := url.Parse(bu); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			if ws := strings.TrimSpace(ch.WSURL); ws != "" {
+				if u, err := url.Parse(ws); err != nil || (u.Scheme != "ws" && u.Scheme != "wss") || u.Host == "" {
 					diags = append(diags, Diagnostic{
 						Severity: "error",
 						File:     ch.SourcePath,
-						Message:  fmt.Sprintf("wecom channel %q has invalid base_url %q (expected http(s) URL)", name, RedactURL(bu)),
+						Message:  fmt.Sprintf("wecom channel %q has invalid ws_url %q (expected ws(s) URL)", name, RedactURL(ws)),
 					})
 				}
 			}
-			if strings.TrimSpace(ch.CorpID) == "" && strings.TrimSpace(ch.RawCorpID) == "" {
+			if strings.TrimSpace(ch.BotID) == "" && strings.TrimSpace(ch.RawBotID) == "" {
 				diags = append(diags, Diagnostic{
 					Severity: "error",
 					File:     ch.SourcePath,
-					Message:  fmt.Sprintf("wecom channel %q requires corp_id", name),
+					Message:  fmt.Sprintf("wecom channel %q requires bot_id", name),
 				})
 			}
-			if strings.TrimSpace(ch.CorpSecret) == "" && strings.TrimSpace(ch.RawCorpSecret) == "" {
+			if strings.TrimSpace(ch.Secret) == "" && strings.TrimSpace(ch.RawSecret) == "" {
 				diags = append(diags, Diagnostic{
 					Severity: "error",
 					File:     ch.SourcePath,
-					Message:  fmt.Sprintf("wecom channel %q requires corp_secret", name),
+					Message:  fmt.Sprintf("wecom channel %q requires secret", name),
 				})
 			}
-			if ch.AgentID <= 0 {
+			if looksLikeChannelSecret(ch.RawSecret) {
 				diags = append(diags, Diagnostic{
-					Severity: "error",
+					Severity: "warning",
 					File:     ch.SourcePath,
-					Message:  fmt.Sprintf("wecom channel %q requires a positive agent_id", name),
+					Message:  fmt.Sprintf("channel %q secret appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name),
 				})
 			}
-			if strings.TrimSpace(ch.Token) == "" && strings.TrimSpace(ch.RawToken) == "" {
-				diags = append(diags, Diagnostic{
-					Severity: "error",
-					File:     ch.SourcePath,
-					Message:  fmt.Sprintf("wecom channel %q requires callback token", name),
-				})
-			}
-			if strings.TrimSpace(ch.EncodingAESKey) == "" && strings.TrimSpace(ch.RawEncodingAES) == "" {
-				diags = append(diags, Diagnostic{
-					Severity: "error",
-					File:     ch.SourcePath,
-					Message:  fmt.Sprintf("wecom channel %q requires encoding_aes_key", name),
-				})
-			} else if aes := strings.TrimSpace(ch.EncodingAESKey); aes != "" && len(aes) != 43 {
-				diags = append(diags, Diagnostic{
-					Severity: "error",
-					File:     ch.SourcePath,
-					Message:  fmt.Sprintf("wecom channel %q encoding_aes_key must be 43 characters (got %d)", name, len(aes)),
-				})
-			}
-			for _, sec := range []struct{ field, raw string }{
-				{"corp_secret", ch.RawCorpSecret},
-				{"token", ch.RawToken},
-				{"encoding_aes_key", ch.RawEncodingAES},
-			} {
-				if looksLikeChannelSecret(sec.raw) {
+			if ch.Enabled && ch.BotID != "" {
+				if prev, exists := wecomBots[ch.BotID]; exists {
 					diags = append(diags, Diagnostic{
 						Severity: "warning",
 						File:     ch.SourcePath,
-						Message:  fmt.Sprintf("channel %q %s appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name, sec.field),
-					})
-				}
-			}
-			if ch.Enabled && ch.CorpID != "" && ch.AgentID > 0 {
-				wcKey := fmt.Sprintf("%s:%d", ch.CorpID, ch.AgentID)
-				if prev, exists := wecomApps[wcKey]; exists {
-					diags = append(diags, Diagnostic{
-						Severity: "warning",
-						File:     ch.SourcePath,
-						Message:  fmt.Sprintf("wecom channel %q shares the same corp_id and agent_id as channel %q", name, prev),
+						Message:  fmt.Sprintf("wecom channel %q shares the same bot_id as channel %q", name, prev),
 					})
 				} else {
-					wecomApps[wcKey] = name
-				}
-			}
-			if ch.Enabled {
-				route := ch.EffectiveWebhookPath()
-				if prev, exists := httpRoutes[route]; exists {
-					diags = append(diags, Diagnostic{
-						Severity: "error",
-						File:     ch.SourcePath,
-						Message:  fmt.Sprintf("channel %q webhook_path %q conflicts with channel %q", name, route, prev),
-					})
-				} else {
-					httpRoutes[route] = name
+					wecomBots[ch.BotID] = name
 				}
 			}
 
@@ -1722,18 +1645,6 @@ func (r *Registry) Validate() []Diagnostic {
 					File:     ch.SourcePath,
 					Message:  fmt.Sprintf("channel %q auth_token appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name),
 				})
-			}
-			if ch.Enabled && ch.CorpID != "" && ch.AgentID > 0 {
-				wcKey := fmt.Sprintf("%s:%d", ch.CorpID, ch.AgentID)
-				if prev, exists := wecomApps[wcKey]; exists {
-					diags = append(diags, Diagnostic{
-						Severity: "warning",
-						File:     ch.SourcePath,
-						Message:  fmt.Sprintf("wecom channel %q shares the same corp_id and agent_id as channel %q", name, prev),
-					})
-				} else {
-					wecomApps[wcKey] = name
-				}
 			}
 			if ch.Enabled {
 				prefix := ch.EffectivePathPrefix()

@@ -746,10 +746,12 @@ func (a *App) printChannelDetail(rootDir string, ch *config.ChannelConfig) {
 			fmt.Fprintf(a.Stdout, "Webhook Path:  %s\n", ch.EffectiveWebhookPath())
 		}
 	case config.ChannelTypeWeCom:
-		fmt.Fprintf(a.Stdout, "Corp ID:       %s\n", maskSensitiveKV("corp_id", ch.RawCorpID, ch.CorpID, ch.MissingEnvVars))
-		fmt.Fprintf(a.Stdout, "Agent ID:      %d\n", ch.AgentID)
-		fmt.Fprintf(a.Stdout, "Corp Secret:   %s\n", maskSensitiveKV("corp_secret", ch.RawCorpSecret, ch.CorpSecret, ch.MissingEnvVars))
-		fmt.Fprintf(a.Stdout, "Webhook Path:  %s (format=%s)\n", ch.EffectiveWebhookPath(), ch.EffectiveWeComFormat())
+		fmt.Fprintf(a.Stdout, "WS URL:        %s\n", ch.EffectiveWeComWSURL())
+		fmt.Fprintf(a.Stdout, "Bot ID:        %s\n", maskSensitiveKV("bot_id", ch.RawBotID, ch.BotID, ch.MissingEnvVars))
+		fmt.Fprintf(a.Stdout, "Secret:        %s\n", maskSensitiveKV("secret", ch.RawSecret, ch.Secret, ch.MissingEnvVars))
+		if ch.WelcomeMessage != "" {
+			fmt.Fprintf(a.Stdout, "Welcome Msg:   %s\n", ch.WelcomeMessage)
+		}
 	case config.ChannelTypeHTTP:
 		fmt.Fprintf(a.Stdout, "Path Prefix:   %s\n", ch.EffectivePathPrefix())
 		if ch.RawAuthToken != "" || ch.AuthToken != "" {

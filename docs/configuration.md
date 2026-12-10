@@ -240,29 +240,30 @@ Keep replies concise for Feishu mobile and desktop cards.
 - **Dynamic tools exposed**: `channel__send_file`, `channel__send_image`, `channel__read_history`, `channel__react`, `channel__feishu_send_card`, and (in group chats) `channel__feishu_list_members`.
 - **Identity isolation**: DMs map to `<channel>_<open_id>` (1 user = 1 UID/workspace); group chats map to `<channel>_chat_<chat_id>`.
 
-### Example 2: WeCom Self-Built App (`type: wecom`, Webhook)
+### Example 2: WeCom AI Bot (`type: wecom`, WebSocket Long Connection)
 
 ```markdown
 ---
 type: wecom                      # wecom (aliases: wxwork, qiwei)
 enabled: true
-description: WeCom self-built app assistant
-corp_id: ${WECOM_CORP_ID}
-corp_secret: ${WECOM_CORP_SECRET}
-agent_id: ${WECOM_AGENT_ID}
-token: ${WECOM_TOKEN}
-encoding_aes_key: ${WECOM_ENCODING_AES_KEY}
-webhook_path: /channels/wecom/webhook
-msg_format: markdown             # markdown (default) | text
+description: WeCom AI Bot assistant
+ws_url: wss://openws.work.weixin.qq.com # Optional; defaults to official AI Bot WS endpoint
+bot_id: ${WECOM_BOT_ID}
+secret: ${WECOM_BOT_SECRET}
 agent: assistant
 approval: ask                    # ask (button_interaction template_card) | auto | readonly
+group_approval: ask              # Optional separate approval policy for group chats
+group_policy: mention            # mention (default) | all | disabled
 allow_users: ["*"]
+allow_chats: ["*"]
+streaming: true                  # Native WeCom AI Bot streaming replies (msgtype: stream)
+welcome_message: "Hello! How can I help you today?" # Optional reply for enter_chat event
 ---
 Keep replies concise and stick to WeCom's supported Markdown subset.
 ```
 
 - **Dynamic tools exposed**: `channel__send_file`, `channel__send_image`, `channel__wecom_send_card` (`channel__read_history` and `channel__react` are intentionally omitted).
-- **Platform note**: WeCom self-built app webhooks only deliver 1-on-1 direct messages and `template_card_event` callbacks (not regular group chat messages).
+- **Platform notes**: Uses outbound WebSocket long connection (`aibot_subscribe` + 30s heartbeat)—no public domain or inbound Webhook URL needed. Supports 1-on-1 DMs and group `@` mentions, native streaming (`aibot_respond_msg`), AES-256-CBC inbound media decryption, chunked WebSocket media upload, and `template_card_event` approval callbacks. Each `bot_id` supports a single active WebSocket connection at a time.
 
 ### Example 3: Generic HTTP / SSE (`type: http`)
 

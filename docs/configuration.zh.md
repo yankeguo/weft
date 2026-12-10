@@ -240,29 +240,30 @@ streaming: true                  # CardKit v1 流式打字机卡片（无权限�
 - **动态暴露工具**：`channel__send_file`、`channel__send_image`、`channel__read_history`、`channel__react`、`channel__feishu_send_card`，以及群聊场景下的 `channel__feishu_list_members`。
 - **多用户隔离**：私聊映射到 `<channel>_<open_id>`（1 人 1 UID/工作区）；群聊映射到 `<channel>_chat_<chat_id>`（群共享会话与工作区）。
 
-### 示例 2：企业微信自建应用（`type: wecom`，Webhook 回调）
+### 示例 2：企业微信智能机器人（`type: wecom`，WebSocket 长连接）
 
 ```markdown
 ---
 type: wecom                      # wecom（别名 wxwork / qiwei）
 enabled: true
-description: 企业微信自建应用助手
-corp_id: ${WECOM_CORP_ID}
-corp_secret: ${WECOM_CORP_SECRET}
-agent_id: ${WECOM_AGENT_ID}
-token: ${WECOM_TOKEN}
-encoding_aes_key: ${WECOM_ENCODING_AES_KEY}
-webhook_path: /channels/wecom/webhook
-msg_format: markdown             # markdown（默认）| text
+description: 企业微信智能机器人助手
+ws_url: wss://openws.work.weixin.qq.com # 可选，默认官方智能机器人长连接地址
+bot_id: ${WECOM_BOT_ID}
+secret: ${WECOM_BOT_SECRET}
 agent: assistant
 approval: ask                    # ask（按钮交互型 template_card）| auto | readonly
+group_approval: ask              # 可选：群聊独立的审批策略
+group_policy: mention            # mention（默认，群聊仅响应@）| all | disabled
 allow_users: ["*"]
+allow_chats: ["*"]
+streaming: true                  # 原生企微智能机器人流式回复（msgtype: stream）
+welcome_message: "你好，我是企业微信智能助手，请问有什么可以帮你？" # 可选：enter_chat 欢迎语
 ---
-当前对话位于企业微信客户端，请精炼回答并仅使用基础 Markdown 语法。
+当前对话位于企业微信客户端，请精炼回答并仅使用企业微信支持的 Markdown 子集。
 ```
 
 - **动态暴露工具**：`channel__send_file`、`channel__send_image`、`channel__wecom_send_card`（自动省略企微不支持的 `channel__read_history` 与 `channel__react`）。
-- **平台说明**：企业微信自建应用回调仅支持单聊消息与 `template_card_event` 按钮回调（不推送普通群聊消息）；超长回复自动按 UTF-8 与换行边界分段（单条 ≤ 2000 字节）。
+- **平台说明**：采用出向 WebSocket 长连接（`aibot_subscribe` + 30s 心跳），无需公网域名与 Webhook 回调配置；原生支持单聊与群聊 `@` 提及、流式回复（`aibot_respond_msg`）、入站图片/文件 AES-256-CBC 自动解密、WebSocket 分片媒体上传与 `template_card_event` 审批交互。同一 `bot_id` 同时仅允许保持一条长连接。
 
 ### 示例 3：通用 HTTP / SSE 渠道（`type: http`）
 

@@ -179,7 +179,7 @@ func (rt *Runtime) Start(ctx context.Context) error {
 	for _, name := range rt.driverOrder {
 		d := rt.drivers[name]
 		cfg := d.Config()
-		if cfg != nil && (cfg.Type == config.ChannelTypeHTTP || cfg.Type == config.ChannelTypeWeCom || (cfg.Type == config.ChannelTypeFeishu && cfg.EffectiveMode() == config.ChannelModeWebhook)) {
+		if cfg != nil && (cfg.Type == config.ChannelTypeHTTP || (cfg.Type == config.ChannelTypeFeishu && cfg.EffectiveMode() == config.ChannelModeWebhook)) {
 			needsHTTP = true
 		}
 		d.RegisterHTTP(mux)
