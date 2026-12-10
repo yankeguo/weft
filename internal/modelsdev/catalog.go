@@ -96,15 +96,32 @@ func (p Provider) EffectiveBaseURL() string {
 	return config.DefaultBaseURL(p.WeftProtocol())
 }
 
+// EnvVars returns the deduplicated, non-empty environment variable names declared
+// by this provider in models.dev (with GEMINI_API_KEY prioritized when present).
+func (p Provider) EnvVars() []string {
+	var out []string
+	seen := make(map[string]struct{}, len(p.Env))
+	for _, raw := range p.Env {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	if idx := slices.Index(out, "GEMINI_API_KEY"); idx > 0 {
+		out = append([]string{"GEMINI_API_KEY"}, append(out[:idx], out[idx+1:]...)...)
+	}
+	return out
+}
+
 // PreferredEnvVar picks the cleanest environment variable name for this provider.
 func (p Provider) PreferredEnvVar() string {
-	if slices.Contains(p.Env, "GEMINI_API_KEY") {
-		return "GEMINI_API_KEY"
-	}
-	for _, e := range p.Env {
-		if s := strings.TrimSpace(e); s != "" {
-			return s
-		}
+	if envs := p.EnvVars(); len(envs) > 0 {
+		return envs[0]
 	}
 	var b strings.Builder
 	for _, r := range strings.ToUpper(p.ID) {
@@ -118,6 +135,19 @@ func (p Provider) PreferredEnvVar() string {
 		return "API_KEY"
 	}
 	return b.String() + "_API_KEY"
+}
+
+// ResolveEnvVar selects the first declared environment variable that already has
+// a non-empty value according to lookup, falling back to PreferredEnvVar() when none are set.
+func (p Provider) ResolveEnvVar(lookup func(string) (string, bool)) (envVar string, found bool) {
+	if lookup != nil {
+		for _, k := range p.EnvVars() {
+			if v, ok := lookup(k); ok && strings.TrimSpace(v) != "" {
+				return k, true
+			}
+		}
+	}
+	return p.PreferredEnvVar(), false
 }
 
 // SupportsVision reports whether the model accepts image input.
@@ -319,7 +349,12 @@ func (c *Catalog) FilterProviders(query string) []Provider {
 		if len(p.Models) == 0 {
 			continue
 		}
-		if q == "" || strings.Contains(strings.ToLower(p.ID), q) || strings.Contains(strings.ToLower(p.Name), q) {
+		if q == "" ||
+			strings.Contains(strings.ToLower(p.ID), q) ||
+			strings.Contains(strings.ToLower(p.Name), q) ||
+			slices.ContainsFunc(p.Env, func(e string) bool {
+				return strings.Contains(strings.ToLower(e), q)
+			}) {
 			out = append(out, p)
 		}
 	}

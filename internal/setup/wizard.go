@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -149,12 +150,26 @@ type catalogLoadedMsg struct {
 	err     error
 }
 
+type envInfo struct {
+	Key        string
+	InOS       bool
+	OSValue    string
+	InDotEnv   bool
+	DotEnvVal  string
+	Effective  string
+	HasValue   bool // strings.TrimSpace(Effective) != ""
+	FromOS     bool // InOS is true (takes precedence over ./.env per dotenv.Lookup)
+	FromDotEnv bool // !InOS && InDotEnv
+}
+
 type modelWizard struct {
 	ctx                context.Context
 	client             *http.Client
 	apiURL             string
 	rootDir            string
-	envCheck           func(string) (string, bool)
+	dotenvMap          map[string]string
+	dotenvErr          string
+	osLookupEnv        func(string) (string, bool)
 	existingModels     []*config.ModelConfig
 	hasExistingDefault bool
 
@@ -204,9 +219,10 @@ type modelWizard struct {
 	toolsOK        bool
 
 	// Step 4: Credentials & confirm
-	credFocus   int // 0:EnvVar, 1:APIKeyValue, 2:Save
-	envVarInput textinput.Model
-	apiKeyInput textinput.Model
+	credFocus       int // 0:EnvVar, 1:APIKeyValue (when shown), 2:Save
+	envVarInput     textinput.Model
+	apiKeyInput     textinput.Model
+	credOverrideKey bool
 }
 
 func makeWizardInput(placeholder string, width int, password bool, styles textinput.Styles) textinput.Model {
@@ -239,7 +255,12 @@ func newModelWizard(ctx context.Context, rootDir string, existing []*config.Mode
 }
 
 func newModelWizardWithTheme(ctx context.Context, rootDir string, existing []*config.ModelConfig, client *http.Client, apiURL string, isDark bool) *modelWizard {
-	envMap, _ := dotenv.LoadFile(filepath.Join(rootDir, ".env"))
+	envMap, envErr := dotenv.LoadFile(filepath.Join(rootDir, ".env"))
+	dotenvErrMsg := ""
+	if envErr != nil {
+		dotenvErrMsg = envErr.Error()
+		envMap = map[string]string{}
+	}
 	hasDef := false
 	for _, m := range existing {
 		if m.Default {
@@ -256,7 +277,9 @@ func newModelWizardWithTheme(ctx context.Context, rootDir string, existing []*co
 		client:             client,
 		apiURL:             apiURL,
 		rootDir:            rootDir,
-		envCheck:           dotenv.Lookup(envMap),
+		dotenvMap:          envMap,
+		dotenvErr:          dotenvErrMsg,
+		osLookupEnv:        os.LookupEnv,
 		existingModels:     existing,
 		hasExistingDefault: hasDef,
 		step:               stepSelectModel,
@@ -272,6 +295,152 @@ func newModelWizardWithTheme(ctx context.Context, rootDir string, existing []*co
 		baseURLInput:       makeWizardInput("https://api.example.com/v1", 46, false, inputStyles),
 		envVarInput:        makeWizardInput("e.g. OPENAI_API_KEY", 30, false, inputStyles),
 		apiKeyInput:        makeWizardInput("paste API key (optional; saved to ./.env)", 44, true, inputStyles),
+	}
+}
+
+func (m *modelWizard) lookupOS(key string) (string, bool) {
+	if m.osLookupEnv != nil {
+		return m.osLookupEnv(key)
+	}
+	return os.LookupEnv(key)
+}
+
+func (m *modelWizard) inspectEnv(key string) envInfo {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return envInfo{}
+	}
+	osVal, inOS := m.lookupOS(key)
+	dotVal, inDot := m.dotenvMap[key]
+	info := envInfo{
+		Key:       key,
+		InOS:      inOS,
+		OSValue:   osVal,
+		InDotEnv:  inDot,
+		DotEnvVal: dotVal,
+	}
+	if inOS {
+		info.FromOS = true
+		info.Effective = osVal
+	} else if inDot {
+		info.FromDotEnv = true
+		info.Effective = dotVal
+	}
+	info.HasValue = strings.TrimSpace(info.Effective) != ""
+	return info
+}
+
+func (m *modelWizard) resolveProviderEnvVar(p modelsdev.Provider) (string, bool) {
+	envs := p.EnvVars()
+	// Prefer a variable explicitly defined in ./.env (and non-empty at runtime) when a
+	// provider declares multiple env var names (e.g. GOOGLE_API_KEY / GEMINI_API_KEY).
+	for _, k := range envs {
+		if info := m.inspectEnv(k); info.InDotEnv && info.HasValue {
+			return k, true
+		}
+	}
+	for _, k := range envs {
+		if info := m.inspectEnv(k); info.HasValue {
+			return k, true
+		}
+	}
+	return p.PreferredEnvVar(), false
+}
+
+func (m *modelWizard) dotEnvVarNames(exclude string) []string {
+	if len(m.dotenvMap) == 0 {
+		return nil
+	}
+	var names []string
+	for k, v := range m.dotenvMap {
+		if k == exclude || strings.TrimSpace(v) == "" {
+			continue
+		}
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func maskSecretValue(v string) string {
+	k := strings.TrimSpace(v)
+	if k == "" {
+		return ""
+	}
+	if len(k) <= 8 {
+		return "****"
+	}
+	return k[:4] + "..." + k[len(k)-4:]
+}
+
+func (m *modelWizard) showAPIKeyInput() bool {
+	if m.credOverrideKey || strings.TrimSpace(m.apiKeyInput.Value()) != "" {
+		return true
+	}
+	ev := strings.TrimSpace(m.envVarInput.Value())
+	if ev == "" {
+		return false
+	}
+	st := m.inspectEnv(ev)
+	if st.HasValue {
+		return false
+	}
+	if st.InOS && !st.HasValue {
+		// OS env sets this variable to empty string and shadows ./.env at runtime.
+		return false
+	}
+	return true
+}
+
+func (m *modelWizard) canReplaceDotEnvKey() bool {
+	if m.showAPIKeyInput() {
+		return false
+	}
+	ev := strings.TrimSpace(m.envVarInput.Value())
+	if ev == "" {
+		return false
+	}
+	st := m.inspectEnv(ev)
+	return st.HasValue && st.FromDotEnv
+}
+
+func (m *modelWizard) initialCredFocus() int {
+	ev := strings.TrimSpace(m.envVarInput.Value())
+	if ev == "" {
+		return 0
+	}
+	st := m.inspectEnv(ev)
+	if st.HasValue || strings.TrimSpace(m.apiKeyInput.Value()) != "" {
+		return 2
+	}
+	if st.InOS && !st.HasValue {
+		return 0
+	}
+	return 1
+}
+
+func (m *modelWizard) credFocusOrder() []int {
+	if m.showAPIKeyInput() {
+		return []int{0, 1, 2}
+	}
+	return []int{0, 2}
+}
+
+func (m *modelWizard) stepCredFocus(delta int) {
+	order := m.credFocusOrder()
+	idx := slices.Index(order, m.credFocus)
+	if idx < 0 {
+		m.credFocus = order[len(order)-1]
+		return
+	}
+	m.credFocus = order[(idx+delta+len(order))%len(order)]
+}
+
+func (m *modelWizard) syncAPIKeyPlaceholder() {
+	if m.credOverrideKey {
+		m.apiKeyInput.Placeholder = "paste new API key to overwrite ./.env"
+	} else {
+		m.apiKeyInput.Placeholder = "paste API key (optional; saved to ./.env)"
 	}
 }
 
@@ -380,6 +549,8 @@ func (m *modelWizard) populateDraftFromSelection() {
 		m.toolsOK = true
 		m.envVarInput.SetValue("")
 		m.apiKeyInput.SetValue("")
+		m.credOverrideKey = false
+		m.syncAPIKeyPlaceholder()
 		return
 	}
 
@@ -400,8 +571,11 @@ func (m *modelWizard) populateDraftFromSelection() {
 	} else {
 		m.effortIdx = 0
 	}
-	m.envVarInput.SetValue(m.selectedProv.PreferredEnvVar())
+	envVar, _ := m.resolveProviderEnvVar(m.selectedProv)
+	m.envVarInput.SetValue(envVar)
 	m.apiKeyInput.SetValue("")
+	m.credOverrideKey = false
+	m.syncAPIKeyPlaceholder()
 }
 
 func (m *modelWizard) focusConfigField() tea.Cmd {
@@ -579,7 +753,14 @@ func (m *modelWizard) forwardToActiveInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case stepCredentials:
 		switch m.credFocus {
 		case 0:
+			prev := m.envVarInput.Value()
 			m.envVarInput, cmd = m.envVarInput.Update(msg)
+			if m.envVarInput.Value() != prev {
+				if strings.TrimSpace(m.apiKeyInput.Value()) == "" {
+					m.credOverrideKey = false
+				}
+				m.syncAPIKeyPlaceholder()
+			}
 		case 1:
 			m.apiKeyInput, cmd = m.apiKeyInput.Update(msg)
 		}
@@ -840,10 +1021,8 @@ func (m *modelWizard) updateConfig(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.localNameInput.Blur()
 		m.modelIDInput.Blur()
 		m.baseURLInput.Blur()
-		m.credFocus = 1
-		if strings.TrimSpace(m.envVarInput.Value()) == "" {
-			m.credFocus = 0
-		}
+		m.credFocus = m.initialCredFocus()
+		m.syncAPIKeyPlaceholder()
 		m.step = stepCredentials
 		return m, m.focusCredField()
 	}
@@ -874,31 +1053,53 @@ func (m *modelWizard) cycleConfigOption(delta int) bool {
 }
 
 func (m *modelWizard) updateCredentials(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	const totalFields = 3 // 0:EnvVar, 1:APIKeyValue, 2:Save
 	switch msg.String() {
 	case "esc":
+		if m.credOverrideKey && m.credFocus == 1 {
+			m.apiKeyInput.SetValue("")
+			m.credOverrideKey = false
+			m.syncAPIKeyPlaceholder()
+			m.credFocus = 2
+			return m, m.focusCredField()
+		}
 		m.envVarInput.Blur()
 		m.apiKeyInput.Blur()
 		m.step = stepConfig
 		return m, m.focusConfigField()
 	case "up", "shift+tab":
-		m.credFocus = (m.credFocus + totalFields - 1) % totalFields
+		m.stepCredFocus(-1)
 		return m, m.focusCredField()
 	case "down", "tab":
-		m.credFocus = (m.credFocus + 1) % totalFields
+		m.stepCredFocus(1)
 		return m, m.focusCredField()
+	case "r":
+		if m.credFocus != 0 && m.canReplaceDotEnvKey() {
+			m.credOverrideKey = true
+			m.syncAPIKeyPlaceholder()
+			m.credFocus = 1
+			return m, m.focusCredField()
+		}
 	case "enter":
-		if m.credFocus < totalFields-1 {
-			m.credFocus++
+		switch m.credFocus {
+		case 0:
+			if m.showAPIKeyInput() {
+				m.credFocus = 1
+			} else {
+				m.credFocus = 2
+			}
 			return m, m.focusCredField()
-		}
-		if strings.TrimSpace(m.apiKeyInput.Value()) != "" && strings.TrimSpace(m.envVarInput.Value()) == "" {
-			m.errMsg = "Provide an environment variable name to store the API key in .env."
-			m.credFocus = 0
+		case 1:
+			m.credFocus = 2
 			return m, m.focusCredField()
+		default:
+			if strings.TrimSpace(m.apiKeyInput.Value()) != "" && strings.TrimSpace(m.envVarInput.Value()) == "" {
+				m.errMsg = "Provide an environment variable name to store the API key in .env."
+				m.credFocus = 0
+				return m, m.focusCredField()
+			}
+			m.completed = true
+			return m, tea.Quit
 		}
-		m.completed = true
-		return m, tea.Quit
 	}
 
 	return m.forwardToActiveInput(msg)
@@ -1278,32 +1479,133 @@ func (m *modelWizard) viewConfig() string {
 func (m *modelWizard) viewCredentials() string {
 	var sb strings.Builder
 	const labelCol = 18
+	innerW := max(40, m.frameWidth()-6)
+	statusMaxW := max(24, innerW-labelCol-5)
+	extraLines := 0
 
 	envCursor := "  "
 	if m.credFocus == 0 {
 		envCursor = m.styles.selected.Render("▸ ")
 	}
-	envStatus := m.styles.subtitle.Render("leave empty for unauthenticated local model")
-	if ev := strings.TrimSpace(m.envVarInput.Value()); ev != "" {
-		if existing, ok := m.envCheck(ev); ok && existing != "" {
-			envStatus = m.styles.ok.Render("✓ already set in environment / .env")
+	ev := strings.TrimSpace(m.envVarInput.Value())
+	st := m.inspectEnv(ev)
+	showKeyInput := m.showAPIKeyInput()
+
+	var envStatus string
+	switch {
+	case ev == "":
+		envStatus = m.styles.subtitle.Render("leave empty for unauthenticated local model")
+	case st.HasValue && st.FromOS && st.InDotEnv:
+		if st.OSValue == st.DotEnvVal {
+			envStatus = m.styles.ok.Render(truncateDisplay(
+				fmt.Sprintf("✓ Ready — set in OS env & ./.env (%s)", maskSecretValue(st.Effective)),
+				statusMaxW,
+			))
+		} else if strings.TrimSpace(st.DotEnvVal) != "" {
+			envStatus = m.styles.ok.Render(truncateDisplay(
+				fmt.Sprintf("✓ Ready — OS env (%s) overrides ./.env (%s)", maskSecretValue(st.Effective), maskSecretValue(st.DotEnvVal)),
+				statusMaxW,
+			))
 		} else {
-			envStatus = m.styles.badgeWarn.Render("○ not yet set — paste key below to save to ./.env")
+			envStatus = m.styles.ok.Render(truncateDisplay(
+				fmt.Sprintf("✓ Ready — set in OS env (%s), no need to re-enter", maskSecretValue(st.Effective)),
+				statusMaxW,
+			))
 		}
+	case st.HasValue && st.FromOS:
+		envStatus = m.styles.ok.Render(truncateDisplay(
+			fmt.Sprintf("✓ Ready — set in OS env (%s), no need to re-enter", maskSecretValue(st.Effective)),
+			statusMaxW,
+		))
+	case st.HasValue && st.FromDotEnv:
+		if showKeyInput {
+			envStatus = m.styles.ok.Render(truncateDisplay(
+				fmt.Sprintf("✓ Currently set in ./.env (%s)", maskSecretValue(st.Effective)),
+				statusMaxW,
+			))
+		} else {
+			envStatus = m.styles.ok.Render(truncateDisplay(
+				fmt.Sprintf("✓ Ready — set in ./.env (%s), no need to re-enter", maskSecretValue(st.Effective)),
+				statusMaxW,
+			))
+		}
+	case st.InOS && !st.HasValue:
+		if st.InDotEnv && strings.TrimSpace(st.DotEnvVal) != "" {
+			envStatus = m.styles.badgeWarn.Render(truncateDisplay(
+				fmt.Sprintf("⚠ OS env sets %s to empty string (shadows ./.env)", ev),
+				statusMaxW,
+			))
+		} else {
+			envStatus = m.styles.badgeWarn.Render(truncateDisplay(
+				fmt.Sprintf("⚠ OS env sets %s to empty string — unset it or rename var", ev),
+				statusMaxW,
+			))
+		}
+	default:
+		envStatus = m.styles.badgeWarn.Render(truncateDisplay(
+			"○ not yet set — paste key below to save to ./.env",
+			statusMaxW,
+		))
 	}
+
 	sb.WriteString(envCursor + m.styles.fieldLabel.Render(padRightDisplay("Env variable name", labelCol)) + " : " + m.envVarInput.View() + "\n")
 	sb.WriteString(strings.Repeat(" ", labelCol+5) + envStatus + "\n")
 
-	keyCursor := "  "
-	if m.credFocus == 1 {
-		keyCursor = m.styles.selected.Render("▸ ")
+	if m.credFocus == 0 && (ev == "" || !st.HasValue) {
+		if vars := m.dotEnvVarNames(ev); len(vars) > 0 {
+			displayVars := vars
+			more := ""
+			if len(displayVars) > 4 {
+				more = fmt.Sprintf(" (+%d more)", len(displayVars)-4)
+				displayVars = displayVars[:4]
+			}
+			hint := fmt.Sprintf("In ./.env: %s%s", strings.Join(displayVars, ", "), more)
+			sb.WriteString(strings.Repeat(" ", labelCol+5) + m.styles.subtitle.Render(truncateDisplay(hint, statusMaxW)) + "\n")
+			extraLines++
+		}
 	}
-	sb.WriteString(keyCursor + m.styles.fieldLabel.Render(padRightDisplay("API key (to .env)", labelCol)) + " : " + m.apiKeyInput.View() + "\n")
+
+	if showKeyInput {
+		keyCursor := "  "
+		if m.credFocus == 1 {
+			keyCursor = m.styles.selected.Render("▸ ")
+		}
+		sb.WriteString(keyCursor + m.styles.fieldLabel.Render(padRightDisplay("API key (to .env)", labelCol)) + " : " + m.apiKeyInput.View() + "\n")
+
+		typedKey := strings.TrimSpace(m.apiKeyInput.Value())
+		if typedKey != "" && ev != "" && st.InOS {
+			sb.WriteString(strings.Repeat(" ", labelCol+5) + m.styles.badgeWarn.Render(truncateDisplay(
+				fmt.Sprintf("⚠ OS env %s takes precedence over ./.env at runtime", ev),
+				statusMaxW,
+			)) + "\n")
+			extraLines++
+		} else if typedKey != "" && ev != "" && st.InDotEnv {
+			sb.WriteString(strings.Repeat(" ", labelCol+5) + m.styles.badgeWarn.Render(truncateDisplay(
+				fmt.Sprintf("⚠ will overwrite existing %s in ./.env (mode 0600)", ev),
+				statusMaxW,
+			)) + "\n")
+			extraLines++
+		} else if m.credOverrideKey {
+			sb.WriteString(strings.Repeat(" ", labelCol+5) + m.styles.subtitle.Render(truncateDisplay(
+				"leave blank or press Esc to keep existing ./.env value",
+				statusMaxW,
+			)) + "\n")
+			extraLines++
+		}
+	} else {
+		// Saving 1 vertical row compared to when the API key input row is rendered.
+		extraLines--
+	}
+
+	if m.dotenvErr != "" {
+		sb.WriteString(m.styles.badgeWarn.Render(truncateDisplay("⚠ Could not parse ./.env: "+m.dotenvErr, innerW)) + "\n")
+		extraLines++
+	}
 
 	sb.WriteString("\n")
 	preview, _ := RenderModelMarkdown(m.draft())
 	previewLines := strings.Split(strings.TrimRight(preview, "\n"), "\n")
-	maxPreviewLines := max(3, m.height-18)
+	maxPreviewLines := max(3, m.height-18-extraLines)
 	if len(previewLines) > maxPreviewLines {
 		omitted := len(previewLines) - maxPreviewLines + 1
 		previewLines = append(previewLines[:maxPreviewLines-1], fmt.Sprintf("... (%d more lines)", omitted))
@@ -1311,14 +1613,18 @@ func (m *modelWizard) viewCredentials() string {
 	previewBody := strings.Join(previewLines, "\n")
 	localName := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m.localNameInput.Value()), ".md"))
 	sb.WriteString(m.styles.subtitle.Render(fmt.Sprintf("Preview — ./models/%s.md:", localName)) + "\n")
-	sb.WriteString(m.styles.activeBox.Width(max(40, m.frameWidth()-6)).Render(previewBody) + "\n\n")
+	sb.WriteString(m.styles.activeBox.Width(innerW).Render(previewBody) + "\n\n")
 
 	btn := "  [ Save model & enter Setup TUI ]"
 	if m.credFocus == 2 {
 		btn = m.styles.stepActive.Render("▸ Save model & enter Setup TUI")
 	}
 	sb.WriteString(btn + "\n\n")
-	sb.WriteString(m.styles.help.Render("↑/↓/Tab switch field · Enter confirm & save · Esc back · Ctrl+C cancel"))
+	helpText := "↑/↓/Tab switch field · Enter confirm & save · Esc back · Ctrl+C cancel"
+	if m.canReplaceDotEnvKey() {
+		helpText = "↑/↓/Tab switch · r replace key in ./.env · Enter confirm & save · Esc back"
+	}
+	sb.WriteString(m.styles.help.Render(helpText))
 	return sb.String()
 }
 

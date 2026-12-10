@@ -19,6 +19,7 @@ import (
 
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/dotenv"
 	"github.com/yankeguo/weft/internal/llm"
 	"github.com/yankeguo/weft/internal/sandbox"
 	"github.com/yankeguo/weft/internal/tools"
@@ -53,9 +54,10 @@ type setupState struct {
 	usage        llm.Usage
 	approver     tools.Approver
 	renderer     *ui.TerminalRenderer
-	bootResult   *BootstrapResult
-	savedModel   string
-	savedEnvVar  string
+	bootResult       *BootstrapResult
+	savedModel       string
+	savedEnvNote     string
+	envShadowWarning string
 }
 
 // Run executes the complete `weft setup` lifecycle in opts.RootDir:
@@ -111,24 +113,28 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	var (
-		activeModel *config.ModelConfig
-		cachedCat   = choice.Catalog
-		savedModel  string
-		savedEnvVar string
+		activeModel      *config.ModelConfig
+		cachedCat        = choice.Catalog
+		savedModel       string
+		savedEnvNote     string
+		envShadowWarning string
 	)
 	if choice.NewDraft != nil {
+		tuiEnvNote, plainEnvNote, shadowWarn := describeDraftEnvOutcome(rootDir, *choice.NewDraft)
 		writtenPath, err := WriteModelDraft(rootDir, *choice.NewDraft)
 		if err != nil {
 			return err
 		}
 		savedModel = config.RelDisplayPath(rootDir, writtenPath)
-		if strings.TrimSpace(choice.NewDraft.APIKeyValue) != "" && strings.TrimSpace(choice.NewDraft.EnvVar) != "" {
-			savedEnvVar = choice.NewDraft.EnvVar
-		}
+		savedEnvNote = tuiEnvNote
+		envShadowWarning = shadowWarn
 		if !opts.IsTTY {
 			fmt.Fprintf(opts.Stdout, "Saved model to %s\n", savedModel)
-			if savedEnvVar != "" {
-				fmt.Fprintf(opts.Stdout, "Saved %s to ./.env (mode 0600)\n", savedEnvVar)
+			if plainEnvNote != "" {
+				fmt.Fprintln(opts.Stdout, plainEnvNote)
+			}
+			if shadowWarn != "" {
+				fmt.Fprintf(opts.Stdout, "Warning: %s\n", shadowWarn)
 			}
 		}
 		reg, err = config.Load(rootDir)
@@ -199,9 +205,10 @@ func Run(ctx context.Context, opts Options) error {
 		systemPrompt: composeSetupSystemPrompt(rootDir, activeModel, setupSkill),
 		approver:     approver,
 		renderer:     ui.NewTerminalRenderer(opts.Stdout, opts.Stdout, useColor),
-		bootResult:   boot,
-		savedModel:   savedModel,
-		savedEnvVar:  savedEnvVar,
+		bootResult:       boot,
+		savedModel:       savedModel,
+		savedEnvNote:     savedEnvNote,
+		envShadowWarning: envShadowWarning,
 	}
 	st.opts.ApprovalMode = approvalMode
 
@@ -212,6 +219,42 @@ func Run(ctx context.Context, opts Options) error {
 	st.printBanner(setupSkill)
 	st.printPreREPLDiagnostics()
 	return st.runScannerLoop(ctx)
+}
+
+func describeDraftEnvOutcome(rootDir string, draft ModelDraft) (tuiNote, plainNote, shadowWarn string) {
+	envVar := strings.TrimSpace(draft.EnvVar)
+	if envVar == "" {
+		return "", "", ""
+	}
+	osVal, inOS := os.LookupEnv(envVar)
+	dotMap, _ := dotenv.LoadFile(filepath.Join(rootDir, ".env"))
+	dotVal, inDot := dotMap[envVar]
+
+	if strings.TrimSpace(draft.APIKeyValue) != "" {
+		if inDot {
+			tuiNote = fmt.Sprintf("updated `%s` in `./.env`", envVar)
+			plainNote = fmt.Sprintf("Updated %s in ./.env (mode 0600)", envVar)
+		} else {
+			tuiNote = fmt.Sprintf("saved `%s` to `./.env`", envVar)
+			plainNote = fmt.Sprintf("Saved %s to ./.env (mode 0600)", envVar)
+		}
+		if inOS {
+			shadowWarn = fmt.Sprintf("OS env %s is currently set and takes precedence over ./.env at runtime.", envVar)
+		}
+		return tuiNote, plainNote, shadowWarn
+	}
+
+	if inOS && strings.TrimSpace(osVal) != "" {
+		return fmt.Sprintf("using existing `%s` from OS env", envVar),
+			fmt.Sprintf("Using existing %s from OS environment", envVar),
+			""
+	}
+	if !inOS && inDot && strings.TrimSpace(dotVal) != "" {
+		return fmt.Sprintf("using existing `%s` from `./.env`", envVar),
+			fmt.Sprintf("Using existing %s from ./.env", envVar),
+			""
+	}
+	return "", "", ""
 }
 
 func composeSetupSystemPrompt(rootDir string, model *config.ModelConfig, skill *config.SkillConfig) string {
@@ -595,8 +638,8 @@ func (c *setupTUIController) InitialBlocks() []tui.Block {
 	}
 	if c.st.savedModel != "" {
 		fmt.Fprintf(&info, "- **Created Model**: `%s`", c.st.savedModel)
-		if c.st.savedEnvVar != "" {
-			fmt.Fprintf(&info, " (saved `%s` to `./.env`)", c.st.savedEnvVar)
+		if c.st.savedEnvNote != "" {
+			fmt.Fprintf(&info, " (%s)", c.st.savedEnvNote)
 		}
 		info.WriteString("\n")
 	}
@@ -608,6 +651,13 @@ func (c *setupTUIController) InitialBlocks() []tui.Block {
 			Body:  strings.TrimSpace(info.String()),
 			Done:  true,
 		},
+	}
+	if c.st.envShadowWarning != "" {
+		blocks = append(blocks, tui.Block{
+			Kind:    tui.BlockNotice,
+			IsError: true,
+			Body:    c.st.envShadowWarning,
+		})
 	}
 
 	if reg, err := config.Load(c.st.rootDir); err != nil {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -256,4 +257,58 @@ func TestRealEmbeddedFS(t *testing.T) {
 		t.Fatalf("expected non-empty providers in real embedded snapshot")
 	}
 	t.Logf("verified real embedded models.dev snapshot: %d providers", len(provs))
+}
+
+func TestProviderEnvResolution(t *testing.T) {
+	google := Provider{
+		ID:  "google",
+		Env: []string{"GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"},
+	}
+	if got := google.EnvVars(); !slices.Equal(got, []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}) {
+		t.Fatalf("google.EnvVars() = %v", got)
+	}
+	if ev, ok := google.ResolveEnvVar(func(k string) (string, bool) {
+		if k == "GOOGLE_API_KEY" {
+			return "AIza-test", true
+		}
+		return "", false
+	}); !ok || ev != "GOOGLE_API_KEY" {
+		t.Fatalf("expected GOOGLE_API_KEY resolved, got ev=%q ok=%v", ev, ok)
+	}
+	if ev, ok := google.ResolveEnvVar(func(k string) (string, bool) {
+		return "set", true
+	}); !ok || ev != "GEMINI_API_KEY" {
+		t.Fatalf("expected GEMINI_API_KEY preferred when both set, got ev=%q ok=%v", ev, ok)
+	}
+	if ev, ok := google.ResolveEnvVar(func(string) (string, bool) { return "", false }); ok || ev != "GEMINI_API_KEY" {
+		t.Fatalf("expected fallback GEMINI_API_KEY with ok=false, got ev=%q ok=%v", ev, ok)
+	}
+
+	customNamed := Provider{
+		ID:  "custom-auth",
+		Env: []string{"MY_PROVIDER_AUTH"},
+	}
+	if ev, ok := customNamed.ResolveEnvVar(func(k string) (string, bool) {
+		if k == "MY_PROVIDER_AUTH" {
+			return "tok-123", true
+		}
+		return "", false
+	}); !ok || ev != "MY_PROVIDER_AUTH" {
+		t.Fatalf("expected declared env var used directly without suffix guessing, got ev=%q ok=%v", ev, ok)
+	}
+
+	cat := &Catalog{
+		Providers: map[string]Provider{
+			"alibaba": {
+				ID:     "alibaba",
+				Name:   "Alibaba",
+				Env:    []string{"DASHSCOPE_API_KEY"},
+				Models: map[string]Model{"qwen-max": {ID: "qwen-max", Name: "Qwen Max"}},
+			},
+		},
+	}
+	matched := cat.FilterProviders("dashscope")
+	if len(matched) != 1 || matched[0].ID != "alibaba" {
+		t.Fatalf("expected FilterProviders to match env var name, got %+v", matched)
+	}
 }

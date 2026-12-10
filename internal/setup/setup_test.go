@@ -215,6 +215,7 @@ func TestOrderedModelsAndUnifiedWizardFlow(t *testing.T) {
 
 	// Start with existing models (including a default model) -> navigate to "+ Configure a new model"
 	wiz := newModelWizard(context.Background(), root, ordered, nil, "")
+	wiz.osLookupEnv = func(string) (string, bool) { return "", false }
 	if wiz.step != stepSelectModel {
 		t.Fatalf("expected initial stepSelectModel, got %v", wiz.step)
 	}
@@ -535,4 +536,340 @@ func TestWizardPasteAndEscDuringLoading(t *testing.T) {
 	if len(wiz.provFiltered) != 1 || wiz.provFiltered[0].ID != "anthropic" {
 		t.Fatalf("expected PasteMsg to filter to anthropic, got %+v", wiz.provFiltered)
 	}
+}
+
+func TestWizardExistingEnvCredentials(t *testing.T) {
+	advanceToCreds := func(t *testing.T, wiz *modelWizard, cat *modelsdev.Catalog) {
+		t.Helper()
+		wiz.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // + Configure a new model -> loading
+		wiz.Update(catalogLoadedMsg{catalog: cat})      // -> stepProvider
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // -> stepModel
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // -> stepConfig
+		for range 8 {
+			wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // -> stepCredentials
+		}
+		if wiz.step != stepCredentials {
+			t.Fatalf("expected stepCredentials, got %v", wiz.step)
+		}
+	}
+
+	deepseekCat := &modelsdev.Catalog{
+		Providers: map[string]modelsdev.Provider{
+			"deepseek": {
+				ID:   "deepseek",
+				Name: "DeepSeek",
+				NPM:  "@ai-sdk/openai-compatible",
+				API:  "https://api.deepseek.com",
+				Env:  []string{"DEEPSEEK_API_KEY"},
+				Models: map[string]modelsdev.Model{
+					"deepseek-r1": {ID: "deepseek-r1", Name: "DeepSeek R1", ToolCall: true},
+				},
+			},
+		},
+	}
+
+	t.Run("dotenv already configured hides empty input and focuses save", func(t *testing.T) {
+		root := t.TempDir()
+		origEnv := "DEEPSEEK_API_KEY=sk-dotenv-secret-9999\n"
+		if err := os.WriteFile(filepath.Join(root, ".env"), []byte(origEnv), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		wiz := newModelWizard(context.Background(), root, nil, nil, "")
+		wiz.osLookupEnv = func(string) (string, bool) { return "", false }
+		advanceToCreds(t, wiz, deepseekCat)
+
+		if wiz.showAPIKeyInput() {
+			t.Fatalf("expected API key input box to be hidden when .env already has key")
+		}
+		if wiz.credFocus != 2 {
+			t.Fatalf("expected initial credFocus=2 (Save), got %d", wiz.credFocus)
+		}
+		view := wiz.View().Content
+		if !strings.Contains(view, "Ready — set in ./.env (sk-d...9999)") {
+			t.Fatalf("expected ready notice with masked .env value, got:\n%s", view)
+		}
+		if strings.Contains(view, "API key (to .env)") {
+			t.Fatalf("did not expect empty API key input field when key is already ready:\n%s", view)
+		}
+		if !strings.Contains(view, "r replace key in ./.env") {
+			t.Fatalf("expected replace shortcut hint for .env key:\n%s", view)
+		}
+
+		// Single Enter confirms and saves without mutating .env.
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if !wiz.completed {
+			t.Fatalf("expected single Enter on Save to complete wizard")
+		}
+		d := wiz.draft()
+		if d.EnvVar != "DEEPSEEK_API_KEY" || d.APIKeyValue != "" || !d.Default {
+			t.Fatalf("unexpected draft: %+v", d)
+		}
+		if _, err := WriteModelDraft(root, d); err != nil {
+			t.Fatalf("WriteModelDraft: %v", err)
+		}
+		gotEnv, _ := os.ReadFile(filepath.Join(root, ".env"))
+		if string(gotEnv) != origEnv {
+			t.Fatalf("expected .env untouched when reusing existing key, got %q", string(gotEnv))
+		}
+	})
+
+	t.Run("OS env already configured hides input and ignores replace shortcut", func(t *testing.T) {
+		root := t.TempDir()
+		wiz := newModelWizard(context.Background(), root, nil, nil, "")
+		wiz.osLookupEnv = func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "sk-os-secret-1234", true
+			}
+			return "", false
+		}
+		advanceToCreds(t, wiz, deepseekCat)
+
+		if wiz.showAPIKeyInput() || wiz.credFocus != 2 {
+			t.Fatalf("expected hidden input and focus=2, show=%v focus=%d", wiz.showAPIKeyInput(), wiz.credFocus)
+		}
+		view := wiz.View().Content
+		if !strings.Contains(view, "Ready — set in OS env (sk-o...1234)") {
+			t.Fatalf("expected OS env ready notice, got:\n%s", view)
+		}
+		if strings.Contains(view, "API key (to .env)") || strings.Contains(view, "r replace key") {
+			t.Fatalf("did not expect .env key input or replace hint when OS env provides key:\n%s", view)
+		}
+
+		// Pressing 'r' must not open .env replacement box when OS env takes precedence.
+		wiz.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
+		if wiz.showAPIKeyInput() || wiz.credFocus != 2 {
+			t.Fatalf("expected 'r' to be ignored for OS env key, show=%v focus=%d", wiz.showAPIKeyInput(), wiz.credFocus)
+		}
+
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if !wiz.completed || wiz.draft().APIKeyValue != "" {
+			t.Fatalf("expected clean completion reusing OS env key, completed=%v draft=%+v", wiz.completed, wiz.draft())
+		}
+	})
+
+	t.Run("OS env overrides different dotenv value clearly", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, ".env"), []byte("DEEPSEEK_API_KEY=sk-dot-old-2222\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wiz := newModelWizard(context.Background(), root, nil, nil, "")
+		wiz.osLookupEnv = func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "sk-os-live-1111", true
+			}
+			return "", false
+		}
+		advanceToCreds(t, wiz, deepseekCat)
+
+		view := wiz.View().Content
+		if !strings.Contains(view, "Ready — OS env (sk-o...1111) overrides ./.env (sk-d...2222)") {
+			t.Fatalf("expected OS-overrides-dotenv status, got:\n%s", view)
+		}
+	})
+
+	t.Run("multi-env provider selects already-configured alternate env var", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, ".env"), []byte("GOOGLE_API_KEY=AIza-google-8888\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		googleCat := &modelsdev.Catalog{
+			Providers: map[string]modelsdev.Provider{
+				"google": {
+					ID:   "google",
+					Name: "Google",
+					NPM:  "@ai-sdk/google",
+					Env:  []string{"GOOGLE_API_KEY", "GEMINI_API_KEY"},
+					Models: map[string]modelsdev.Model{
+						"gemini-2.5-pro": {ID: "gemini-2.5-pro", Name: "Gemini 2.5 Pro", ToolCall: true},
+					},
+				},
+			},
+		}
+		wiz := newModelWizard(context.Background(), root, nil, nil, "")
+		wiz.osLookupEnv = func(string) (string, bool) { return "", false }
+		advanceToCreds(t, wiz, googleCat)
+
+		if got := wiz.envVarInput.Value(); got != "GOOGLE_API_KEY" {
+			t.Fatalf("expected wizard to pick already-set GOOGLE_API_KEY, got %q", got)
+		}
+		if wiz.showAPIKeyInput() || wiz.credFocus != 2 {
+			t.Fatalf("expected hidden input and focus=2, show=%v focus=%d", wiz.showAPIKeyInput(), wiz.credFocus)
+		}
+	})
+
+	t.Run("replace dotenv key via r and cancel via Esc", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, ".env"), []byte("DEEPSEEK_API_KEY=sk-old-11112222\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wiz := newModelWizard(context.Background(), root, nil, nil, "")
+		wiz.osLookupEnv = func(string) (string, bool) { return "", false }
+		advanceToCreds(t, wiz, deepseekCat)
+
+		// Press 'r' to reveal replacement input.
+		wiz.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
+		if !wiz.showAPIKeyInput() || wiz.credFocus != 1 {
+			t.Fatalf("expected replace mode active on field 1, show=%v focus=%d", wiz.showAPIKeyInput(), wiz.credFocus)
+		}
+		for _, r := range "sk-temp" {
+			wiz.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		if !strings.Contains(wiz.View().Content, "will overwrite existing DEEPSEEK_API_KEY in ./.env") {
+			t.Fatalf("expected overwrite warning, got:\n%s", wiz.View().Content)
+		}
+
+		// Esc cancels replace mode, clears input, and returns focus to Save.
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+		if wiz.step != stepCredentials || wiz.showAPIKeyInput() || wiz.credFocus != 2 || wiz.apiKeyInput.Value() != "" {
+			t.Fatalf("expected Esc to exit replace mode cleanly, step=%v show=%v focus=%d val=%q",
+				wiz.step, wiz.showAPIKeyInput(), wiz.credFocus, wiz.apiKeyInput.Value())
+		}
+
+		// Re-open replace mode and save new value.
+		wiz.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
+		for _, r := range "sk-new-77778888" {
+			wiz.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // -> Save
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // -> complete
+		if !wiz.completed || wiz.draft().APIKeyValue != "sk-new-77778888" {
+			t.Fatalf("expected updated key in draft, completed=%v draft=%+v", wiz.completed, wiz.draft())
+		}
+	})
+
+	t.Run("editing env var dynamically toggles API key input visibility", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, ".env"), []byte("DEEPSEEK_API_KEY=sk-dotenv-123456\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wiz := newModelWizard(context.Background(), root, nil, nil, "")
+		wiz.osLookupEnv = func(string) (string, bool) { return "", false }
+		advanceToCreds(t, wiz, deepseekCat)
+
+		// Up from Save (2) skips hidden field 1 and lands directly on EnvVar (0).
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+		if wiz.credFocus != 0 {
+			t.Fatalf("expected Up from Save to land on EnvVar (0), got %d", wiz.credFocus)
+		}
+
+		// Change env var to an unset name -> API key box appears.
+		wiz.envVarInput.SetValue("DEEPSEEK_API_KEY_ALT")
+		wiz.Update(tea.KeyPressMsg{Code: '2', Text: "2"})
+		if !wiz.showAPIKeyInput() {
+			t.Fatalf("expected API key input to appear for unset env var")
+		}
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if wiz.credFocus != 1 {
+			t.Fatalf("expected Enter on unset env var to focus API key (1), got %d", wiz.credFocus)
+		}
+
+		// Switch back to already-set env var -> API key box hides again and Enter jumps to Save.
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+		wiz.envVarInput.SetValue("DEEPSEEK_API_KE")
+		wiz.Update(tea.KeyPressMsg{Code: 'Y', Text: "Y"})
+		if wiz.showAPIKeyInput() {
+			t.Fatalf("expected API key input to hide again for ready env var")
+		}
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if wiz.credFocus != 2 {
+			t.Fatalf("expected Enter on ready env var to jump to Save (2), got %d", wiz.credFocus)
+		}
+	})
+
+	t.Run("empty OS env var warns that it shadows dotenv", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, ".env"), []byte("DEEPSEEK_API_KEY=sk-dotenv-123456\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wiz := newModelWizard(context.Background(), root, nil, nil, "")
+		wiz.osLookupEnv = func(k string) (string, bool) {
+			if k == "DEEPSEEK_API_KEY" {
+				return "", true
+			}
+			return "", false
+		}
+		advanceToCreds(t, wiz, deepseekCat)
+
+		if wiz.credFocus != 0 || wiz.showAPIKeyInput() {
+			t.Fatalf("expected focus=0 and hidden input when OS env sets empty string, focus=%d show=%v", wiz.credFocus, wiz.showAPIKeyInput())
+		}
+		view := wiz.View().Content
+		if !strings.Contains(view, "OS env sets DEEPSEEK_API_KEY to empty string (shadows ./.env)") {
+			t.Fatalf("expected empty-OS-env shadow warning, got:\n%s", view)
+		}
+	})
+
+	t.Run("custom endpoint hints existing dotenv keys and reuses once entered", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, ".env"), []byte("MY_PROXY_API_KEY=sk-proxy-99990000\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wiz := newModelWizard(context.Background(), root, nil, nil, "")
+		wiz.osLookupEnv = func(string) (string, bool) { return "", false }
+		wiz.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})        // -> loading
+		wiz.Update(catalogLoadedMsg{catalog: deepseekCat})     // -> stepProvider (DeepSeek + Custom)
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyDown})         // -> Custom
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})        // -> stepConfig
+		wiz.modelIDInput.SetValue("my-model")
+		for range 8 {
+			wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // -> stepCredentials
+		}
+		if wiz.step != stepCredentials || wiz.credFocus != 0 || wiz.showAPIKeyInput() {
+			t.Fatalf("expected stepCredentials focus=0 hidden input for empty custom env var, step=%v focus=%d show=%v",
+				wiz.step, wiz.credFocus, wiz.showAPIKeyInput())
+		}
+		view := wiz.View().Content
+		if !strings.Contains(view, "In ./.env: MY_PROXY_API_KEY") {
+			t.Fatalf("expected existing .env var hint, got:\n%s", view)
+		}
+
+		for _, r := range "MY_PROXY_API_KEY" {
+			wiz.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		if wiz.showAPIKeyInput() {
+			t.Fatalf("expected API key box to stay hidden once matching .env key name is entered")
+		}
+		if !strings.Contains(wiz.View().Content, "Ready — set in ./.env (sk-p...0000)") {
+			t.Fatalf("expected ready notice after typing .env key name, got:\n%s", wiz.View().Content)
+		}
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // -> Save
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // -> complete
+		if !wiz.completed || wiz.draft().EnvVar != "MY_PROXY_API_KEY" || wiz.draft().APIKeyValue != "" {
+			t.Fatalf("unexpected custom draft: completed=%v draft=%+v", wiz.completed, wiz.draft())
+		}
+	})
+
+	t.Run("describeDraftEnvOutcome reports reuse, update, and OS shadow accurately", func(t *testing.T) {
+		root := t.TempDir()
+		const envName = "WEFT_TEST_WIZARD_KEY_9182"
+		if err := os.WriteFile(filepath.Join(root, ".env"), []byte(envName+"=sk-dot-11112222\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reuse existing ./.env
+		tuiNote, plainNote, warn := describeDraftEnvOutcome(root, ModelDraft{EnvVar: envName})
+		if !strings.Contains(tuiNote, "using existing") || !strings.Contains(plainNote, "./.env") || warn != "" {
+			t.Fatalf("unexpected reuse .env outcome: tui=%q plain=%q warn=%q", tuiNote, plainNote, warn)
+		}
+
+		// Update existing ./.env
+		tuiNote, plainNote, warn = describeDraftEnvOutcome(root, ModelDraft{EnvVar: envName, APIKeyValue: "sk-new"})
+		if !strings.Contains(tuiNote, "updated") || !strings.Contains(plainNote, "Updated") || warn != "" {
+			t.Fatalf("unexpected update .env outcome: tui=%q plain=%q warn=%q", tuiNote, plainNote, warn)
+		}
+
+		// OS env set: reuse OS env & warn when writing .env while OS env shadows it
+		t.Setenv(envName, "sk-os-33334444")
+		tuiNote, plainNote, warn = describeDraftEnvOutcome(root, ModelDraft{EnvVar: envName})
+		if !strings.Contains(tuiNote, "OS env") || !strings.Contains(plainNote, "OS environment") || warn != "" {
+			t.Fatalf("unexpected reuse OS env outcome: tui=%q plain=%q warn=%q", tuiNote, plainNote, warn)
+		}
+		_, _, warn = describeDraftEnvOutcome(root, ModelDraft{EnvVar: envName, APIKeyValue: "sk-new"})
+		if !strings.Contains(warn, "takes precedence over ./.env") {
+			t.Fatalf("expected OS shadow warning, got %q", warn)
+		}
+	})
 }
