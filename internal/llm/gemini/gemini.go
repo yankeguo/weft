@@ -1,0 +1,445 @@
+package gemini
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/llm"
+)
+
+// Provider implements the Google Gemini generateContent / streamGenerateContent API.
+type Provider struct {
+	Client *http.Client
+}
+
+// NewProvider creates a Google Gemini provider.
+func NewProvider(client *http.Client) *Provider {
+	if client == nil {
+		client = llm.NewHTTPClient()
+	}
+	return &Provider{Client: client}
+}
+
+func (p *Provider) Stream(ctx context.Context, req *llm.GenerateRequest, emit func(llm.StreamEvent) error) (*llm.Response, error) {
+	if emit == nil {
+		emit = func(llm.StreamEvent) error { return nil }
+	}
+	ctx, cancel := context.WithTimeout(ctx, req.Model.EffectiveTimeout())
+	defer cancel()
+
+	payload := buildPayload(req)
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("gemini marshal request: %w", err)
+	}
+
+	headers := make(map[string]string, len(req.Model.Headers)+1)
+	for k, v := range req.Model.Headers {
+		headers[k] = v
+	}
+	if req.Model.APIKey != "" {
+		headers["x-goog-api-key"] = req.Model.APIKey
+	}
+
+	modelID := url.PathEscape(req.Model.EffectiveModelID())
+	action := ":generateContent"
+	if req.Model.Streaming {
+		action = ":streamGenerateContent?alt=sse"
+	}
+	endpoint := fmt.Sprintf("%s/models/%s%s", req.Model.EffectiveURL(), modelID, action)
+
+	httpResp, err := llm.DoJSONRequest(ctx, p.Client, config.ProviderGemini, http.MethodPost, endpoint, headers, bodyBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer httpResp.Body.Close()
+
+	thinking := req.EffectiveThinking()
+	if !req.Model.Streaming {
+		return parseNonStream(httpResp.Body, thinking.ShouldIncludeThoughts(), emit)
+	}
+	return parseStream(ctx, httpResp.Body, thinking.ShouldIncludeThoughts(), emit)
+}
+
+func buildPayload(req *llm.GenerateRequest) map[string]any {
+	m := req.Model
+	msgs := llm.PrepareMessages(req.Messages, m.Vision)
+
+	type wireTurn struct {
+		role  string
+		parts []map[string]any
+	}
+	var turns []wireTurn
+	appendParts := func(role string, parts []map[string]any) {
+		if len(parts) == 0 {
+			return
+		}
+		if len(turns) > 0 && turns[len(turns)-1].role == role {
+			turns[len(turns)-1].parts = append(turns[len(turns)-1].parts, parts...)
+			return
+		}
+		turns = append(turns, wireTurn{role: role, parts: parts})
+	}
+
+	for _, msg := range msgs {
+		switch msg.Role {
+		case llm.RoleUser:
+			var parts []map[string]any
+			for _, p := range msg.Parts {
+				switch p.Type {
+				case llm.PartText:
+					if p.Text != "" {
+						parts = append(parts, map[string]any{"text": p.Text})
+					}
+				case llm.PartImage:
+					parts = append(parts, geminiImagePart(p))
+				}
+			}
+			appendParts("user", parts)
+		case llm.RoleAssistant:
+			var parts []map[string]any
+			for _, p := range msg.Parts {
+				switch p.Type {
+				case llm.PartThinking:
+					if p.Signature != "" {
+						tp := map[string]any{
+							"thought":          true,
+							"text":             p.Thinking,
+							"thoughtSignature": p.Signature,
+						}
+						parts = append(parts, tp)
+					}
+				case llm.PartText:
+					if p.Text != "" {
+						parts = append(parts, map[string]any{"text": p.Text})
+					}
+				case llm.PartToolCall:
+					var args any
+					_ = json.Unmarshal(llm.SafeJSONArgs(p.ToolArguments), &args)
+					if args == nil {
+						args = map[string]any{}
+					}
+					fp := map[string]any{
+						"functionCall": map[string]any{
+							"name": p.ToolName,
+							"args": args,
+						},
+					}
+					if p.ThoughtSignature != "" {
+						fp["thoughtSignature"] = p.ThoughtSignature
+					}
+					parts = append(parts, fp)
+				}
+			}
+			appendParts("model", parts)
+		case llm.RoleTool:
+			var parts []map[string]any
+			for _, p := range msg.Parts {
+				if p.Type != llm.PartToolResult {
+					continue
+				}
+				var texts []string
+				var images []map[string]any
+				for _, rp := range p.ToolResult {
+					switch rp.Type {
+					case llm.PartText:
+						texts = append(texts, rp.Text)
+					case llm.PartImage:
+						images = append(images, geminiImagePart(rp))
+					}
+				}
+				respObj := map[string]any{"result": strings.Join(texts, "\n")}
+				if p.IsError {
+					respObj = map[string]any{"error": strings.Join(texts, "\n")}
+				}
+				parts = append(parts, map[string]any{
+					"functionResponse": map[string]any{
+						"name":     p.ToolName,
+						"response": respObj,
+					},
+				})
+				parts = append(parts, images...)
+			}
+			appendParts("user", parts)
+		}
+	}
+
+	contents := make([]map[string]any, 0, len(turns))
+	for _, turn := range turns {
+		contents = append(contents, map[string]any{
+			"role":  turn.role,
+			"parts": turn.parts,
+		})
+	}
+
+	payload := map[string]any{
+		"contents": contents,
+	}
+	if strings.TrimSpace(req.SystemPrompt) != "" {
+		payload["systemInstruction"] = map[string]any{
+			"parts": []map[string]any{
+				{"text": req.SystemPrompt},
+			},
+		}
+	}
+
+	genCfg := map[string]any{}
+	if m.MaxTokens > 0 {
+		genCfg["maxOutputTokens"] = m.MaxTokens
+	}
+	if temp := req.EffectiveTemperature(); temp != nil {
+		genCfg["temperature"] = *temp
+	}
+	if m.TopP != nil {
+		genCfg["topP"] = *m.TopP
+	}
+	if len(m.Stop) > 0 {
+		genCfg["stopSequences"] = m.Stop
+	}
+
+	thinking := req.EffectiveThinking()
+	if thinking.Enabled {
+		tc := map[string]any{
+			"includeThoughts": thinking.ShouldIncludeThoughts(),
+		}
+		if thinking.BudgetTokens > 0 {
+			tc["thinkingBudget"] = thinking.BudgetTokens
+		} else if lvl := mapGeminiThinkingLevel(thinking.Effort); lvl != "" {
+			tc["thinkingLevel"] = lvl
+		}
+		genCfg["thinkingConfig"] = tc
+	} else if thinking.Explicit {
+		genCfg["thinkingConfig"] = map[string]any{
+			"thinkingBudget": 0,
+		}
+	}
+
+	if len(genCfg) > 0 {
+		payload["generationConfig"] = genCfg
+	}
+
+	if m.Tools && len(req.Tools) > 0 {
+		decls := make([]map[string]any, 0, len(req.Tools))
+		for _, t := range req.Tools {
+			decls = append(decls, map[string]any{
+				"name":        t.Name,
+				"description": t.Description,
+				"parameters":  sanitizeGeminiSchema(t.Parameters),
+			})
+		}
+		payload["tools"] = []map[string]any{
+			{"functionDeclarations": decls},
+		}
+	}
+
+	if len(m.ExtraBody) > 0 {
+		payload = llm.MergeExtraBody(payload, m.ExtraBody)
+	}
+	return payload
+}
+
+func mapGeminiThinkingLevel(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case config.EffortMinimal:
+		return "MINIMAL"
+	case config.EffortLow:
+		return "LOW"
+	case config.EffortMedium:
+		return "MEDIUM"
+	case config.EffortHigh, config.EffortXHigh, config.EffortMax:
+		return "HIGH"
+	default:
+		return ""
+	}
+}
+
+func geminiImagePart(p llm.ContentPart) map[string]any {
+	mime := p.MIMEType
+	if mime == "" {
+		mime = "image/png"
+	}
+	return map[string]any{
+		"inlineData": map[string]any{
+			"mimeType": mime,
+			"data":     base64.StdEncoding.EncodeToString(p.Data),
+		},
+	}
+}
+
+func sanitizeGeminiSchema(raw json.RawMessage) any {
+	var v any
+	if err := json.Unmarshal(llm.SafeJSONArgs(raw), &v); err != nil {
+		return map[string]any{"type": "object"}
+	}
+	return cleanSchemaNode(v)
+}
+
+func cleanSchemaNode(v any) any {
+	switch node := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(node))
+		for k, val := range node {
+			if k == "$schema" || k == "additionalProperties" {
+				continue
+			}
+			out[k] = cleanSchemaNode(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(node))
+		for i, item := range node {
+			out[i] = cleanSchemaNode(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+type geminiResponse struct {
+	Candidates []struct {
+		FinishReason string `json:"finishReason"`
+		Content      struct {
+			Parts []struct {
+				Text             string `json:"text"`
+				Thought          bool   `json:"thought"`
+				ThoughtSignature string `json:"thoughtSignature"`
+				FunctionCall     *struct {
+					Name string          `json:"name"`
+					Args json.RawMessage `json:"args"`
+				} `json:"functionCall"`
+			} `json:"parts"`
+		} `json:"content"`
+	} `json:"candidates"`
+	UsageMetadata *struct {
+		PromptTokenCount        int `json:"promptTokenCount"`
+		CandidatesTokenCount    int `json:"candidatesTokenCount"`
+		CachedContentTokenCount int `json:"cachedContentTokenCount"`
+		ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+	} `json:"usageMetadata"`
+}
+
+func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit func(llm.StreamEvent) error) (*llm.Response, error) {
+	acc := &geminiAccumulator{includeThoughts: includeThoughts}
+
+	err := llm.ReadSSE(ctx, r, func(ev llm.SSEEvent) error {
+		data := strings.TrimSpace(ev.Data)
+		if data == "" || data == "[DONE]" {
+			return nil
+		}
+		var chunk geminiResponse
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			return fmt.Errorf("gemini decode chunk: %w", err)
+		}
+		return acc.consume(&chunk, emit)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return acc.finish(emit)
+}
+
+func parseNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamEvent) error) (*llm.Response, error) {
+	var resp geminiResponse
+	if err := json.NewDecoder(r).Decode(&resp); err != nil {
+		return nil, fmt.Errorf("gemini decode response: %w", err)
+	}
+	acc := &geminiAccumulator{includeThoughts: includeThoughts}
+	if err := acc.consume(&resp, emit); err != nil {
+		return nil, err
+	}
+	return acc.finish(emit)
+}
+
+type geminiAccumulator struct {
+	includeThoughts bool
+	thinkingBuf     strings.Builder
+	thinkingSig     string
+	textBuf         strings.Builder
+	toolCalls       []llm.ContentPart
+	usage           llm.Usage
+	stopReason      string
+}
+
+func (a *geminiAccumulator) consume(chunk *geminiResponse, emit func(llm.StreamEvent) error) error {
+	if chunk.UsageMetadata != nil {
+		a.usage = llm.Usage{
+			InputTokens:     chunk.UsageMetadata.PromptTokenCount,
+			OutputTokens:    chunk.UsageMetadata.CandidatesTokenCount,
+			CacheReadTokens: chunk.UsageMetadata.CachedContentTokenCount,
+			ThinkingTokens:  chunk.UsageMetadata.ThoughtsTokenCount,
+		}
+	}
+	if len(chunk.Candidates) == 0 {
+		return nil
+	}
+	cand := chunk.Candidates[0]
+	if cand.FinishReason != "" {
+		a.stopReason = cand.FinishReason
+	}
+	for _, p := range cand.Content.Parts {
+		if p.Thought {
+			if p.ThoughtSignature != "" {
+				a.thinkingSig = p.ThoughtSignature
+			}
+			if p.Text != "" {
+				a.thinkingBuf.WriteString(p.Text)
+				if a.includeThoughts {
+					if err := emit(llm.StreamEvent{Type: llm.EventThinkingDelta, Thinking: p.Text}); err != nil {
+						return err
+					}
+				}
+			}
+			continue
+		}
+		if p.Text != "" {
+			a.textBuf.WriteString(p.Text)
+			if err := emit(llm.StreamEvent{Type: llm.EventTextDelta, Text: p.Text}); err != nil {
+				return err
+			}
+		}
+		if p.FunctionCall != nil {
+			id := fmt.Sprintf("gemini_call_%d", len(a.toolCalls)+1)
+			tc := llm.ToolCallPart(id, p.FunctionCall.Name, p.FunctionCall.Args)
+			tc.ThoughtSignature = p.ThoughtSignature
+			a.toolCalls = append(a.toolCalls, tc)
+			if err := emit(llm.StreamEvent{Type: llm.EventToolCallStart, ToolCallID: tc.ToolCallID, ToolName: tc.ToolName}); err != nil {
+				return err
+			}
+			if err := emit(llm.StreamEvent{Type: llm.EventToolCallDone, ToolCallID: tc.ToolCallID, ToolName: tc.ToolName, ToolCall: &tc}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (a *geminiAccumulator) finish(emit func(llm.StreamEvent) error) (*llm.Response, error) {
+	var parts []llm.ContentPart
+	if a.thinkingBuf.Len() > 0 || a.thinkingSig != "" {
+		parts = append(parts, llm.ThinkingPart(a.thinkingBuf.String(), a.thinkingSig))
+	}
+	if a.textBuf.Len() > 0 {
+		parts = append(parts, llm.TextPart(a.textBuf.String()))
+	}
+	parts = append(parts, a.toolCalls...)
+
+	if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &a.usage}); err != nil {
+		return nil, err
+	}
+	if err := emit(llm.StreamEvent{Type: llm.EventDone, StopReason: a.stopReason}); err != nil {
+		return nil, err
+	}
+	return &llm.Response{
+		Message:    llm.Message{Role: llm.RoleAssistant, Parts: parts},
+		Usage:      a.usage,
+		StopReason: a.stopReason,
+	}, nil
+}

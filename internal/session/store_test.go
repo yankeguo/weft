@@ -1,0 +1,169 @@
+package session
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/yankeguo/weft/internal/llm"
+)
+
+func TestValidateUserAndWorkDir(t *testing.T) {
+	badUsers := []string{"", ".", "..", "../etc", "a/b", `a\b`, "bad user", ".hidden", "feishu:ou_1"}
+	for _, u := range badUsers {
+		if err := ValidateUser(u); err == nil {
+			t.Errorf("expected ValidateUser(%q) to fail", u)
+		}
+	}
+	goodUsers := []string{"cli", "feishu_ou_8f3a", "tg-123456", "alice.dev"}
+	for _, u := range goodUsers {
+		if err := ValidateUser(u); err != nil {
+			t.Errorf("expected ValidateUser(%q) to pass, got %v", u, err)
+		}
+	}
+
+	dataDir := t.TempDir()
+	cwd := t.TempDir()
+
+	// cli defaults to cwd
+	cliCtx, err := ResolveUserContext(dataDir, "", "", cwd)
+	if err != nil {
+		t.Fatalf("ResolveUserContext cli failed: %v", err)
+	}
+	if cliCtx.User != DefaultUser || cliCtx.WorkDir != cwd {
+		t.Fatalf("unexpected cliCtx: %+v", cliCtx)
+	}
+
+	// non-cli defaults to users/<user>/workspace/ and creates it
+	botCtx, err := ResolveUserContext(dataDir, "feishu_ou_1", "", cwd)
+	if err != nil {
+		t.Fatalf("ResolveUserContext bot failed: %v", err)
+	}
+	wantWS := filepath.Join(dataDir, "users", "feishu_ou_1", "workspace")
+	if botCtx.WorkDir != wantWS {
+		t.Fatalf("bot WorkDir = %q, want %q", botCtx.WorkDir, wantWS)
+	}
+	if info, err := os.Stat(wantWS); err != nil || !info.IsDir() {
+		t.Fatalf("expected user workspace dir to be created: %v", err)
+	}
+
+	// explicit --workdir overrides both
+	customWD := t.TempDir()
+	overrideCtx, err := ResolveUserContext(dataDir, "feishu_ou_1", customWD, cwd)
+	if err != nil {
+		t.Fatalf("override failed: %v", err)
+	}
+	if overrideCtx.WorkDir != customWD {
+		t.Fatalf("override WorkDir = %q, want %q", overrideCtx.WorkDir, customWD)
+	}
+}
+
+func TestStoreLifecycleAssetsAndLazyHydration(t *testing.T) {
+	dataDir := t.TempDir()
+	cwd := t.TempDir()
+	store := NewStore(dataDir)
+
+	uctx, err := ResolveUserContext(dataDir, "cli", "", cwd)
+	if err != nil {
+		t.Fatalf("ResolveUserContext failed: %v", err)
+	}
+
+	sess, err := store.Create(uctx, Meta{
+		Agent: "default",
+		Model: "claude-sonnet",
+	})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	imgBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02}
+	msg1 := llm.Message{
+		Role: llm.RoleUser,
+		Parts: []llm.ContentPart{
+			llm.TextPart("Inspect this image"),
+			llm.ImagePart("image/png", imgBytes, "shot.png"),
+		},
+	}
+	if err := store.AppendMessage(sess, msg1); err != nil {
+		t.Fatalf("AppendMessage failed: %v", err)
+	}
+
+	// Send the same image again inside a tool result to verify per-session deduplication
+	msg2 := llm.Message{
+		Role: llm.RoleTool,
+		Parts: []llm.ContentPart{
+			llm.ToolResultPart("call_1", "read_file", []llm.ContentPart{
+				llm.TextPart("ok"),
+				llm.ImagePart("image/png", imgBytes, "dup.png"),
+			}, false),
+		},
+	}
+	if err := store.AppendMessage(sess, msg2); err != nil {
+		t.Fatalf("AppendMessage tool failed: %v", err)
+	}
+
+	if err := store.AppendModelSwitch(sess, "gpt-5"); err != nil {
+		t.Fatalf("AppendModelSwitch failed: %v", err)
+	}
+	if err := store.AppendUsage(sess, llm.Usage{InputTokens: 100, OutputTokens: 50}); err != nil {
+		t.Fatalf("AppendUsage failed: %v", err)
+	}
+
+	// Verify JSONL does NOT contain raw base64 and has exactly 1 deduplicated asset file
+	rawLog, err := os.ReadFile(sess.LogPath())
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	if strings.Contains(string(rawLog), "iVBORw") {
+		t.Fatalf("session.jsonl must not store inline base64 data")
+	}
+	if sess.AssetCount() != 1 {
+		t.Fatalf("expected 1 deduplicated asset, got %d", sess.AssetCount())
+	}
+
+	// Reload from disk: images must be lazy-loaded (Data == nil)
+	loaded, err := store.Load("cli", sess.Meta.ID)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if loaded.Meta.Model != "gpt-5" || loaded.Meta.Title != "Inspect this image" {
+		t.Fatalf("unexpected loaded meta: %+v", loaded.Meta)
+	}
+	if loaded.Usage.InputTokens != 100 || loaded.Usage.OutputTokens != 50 {
+		t.Fatalf("unexpected usage: %+v", loaded.Usage)
+	}
+	if len(loaded.Messages) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(loaded.Messages))
+	}
+	imgPart := loaded.Messages[0].Parts[1]
+	if len(imgPart.Data) != 0 || !strings.HasPrefix(imgPart.AssetPath, "assets/") {
+		t.Fatalf("expected lazy image part without in-memory Data, got %+v", imgPart)
+	}
+
+	// Path traversal check on ReadAsset
+	if _, err := loaded.ReadAsset("../session.jsonl"); err == nil {
+		t.Fatalf("expected ReadAsset traversal error")
+	}
+
+	// Hydrate lazily before sending to a vision model
+	hydrated, err := loaded.HydrateMessages(loaded.Messages)
+	if err != nil {
+		t.Fatalf("HydrateMessages failed: %v", err)
+	}
+	if !bytes.Equal(hydrated[0].Parts[1].Data, imgBytes) {
+		t.Fatalf("hydrated user image bytes mismatch")
+	}
+	if !bytes.Equal(hydrated[1].Parts[0].ToolResult[1].Data, imgBytes) {
+		t.Fatalf("hydrated tool image bytes mismatch")
+	}
+
+	// Delete removes entire session directory atomically
+	if err := store.Delete("cli", sess.Meta.ID); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+	if _, err := os.Stat(sess.Dir); !os.IsNotExist(err) {
+		t.Fatalf("expected session directory to be completely removed")
+	}
+}

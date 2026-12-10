@@ -1,0 +1,164 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/llm"
+)
+
+func createTestPNG(t *testing.T, path string) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{255, 0, 0, 255})
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create png: %v", err)
+	}
+	defer f.Close()
+	if err := png.Encode(f, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+}
+
+func TestFileToolsAndVisionGuard(t *testing.T) {
+	dir := t.TempDir()
+	imgPath := filepath.Join(dir, "sample.png")
+	createTestPNG(t, imgPath)
+
+	ectx := &ExecContext{
+		WorkDir: dir,
+		Model:   &config.ModelConfig{Name: "vision-model", Vision: true},
+	}
+
+	// write_file
+	wf := &WriteFileTool{}
+	res, err := wf.Execute(context.Background(), ectx, json.RawMessage(`{"path":"sub/hello.txt","content":"line1\nline2\nline3\n"}`))
+	if err != nil || res.IsError {
+		t.Fatalf("write_file failed: err=%v res=%+v", err, res)
+	}
+
+	// edit_file unique match
+	ef := &EditFileTool{}
+	res, err = ef.Execute(context.Background(), ectx, json.RawMessage(`{"path":"sub/hello.txt","old_text":"line2","new_text":"LINE_TWO"}`))
+	if err != nil || res.IsError {
+		t.Fatalf("edit_file failed: err=%v res=%+v", err, res)
+	}
+
+	// read_file text slicing
+	rf := &ReadFileTool{}
+	res, err = rf.Execute(context.Background(), ectx, json.RawMessage(`{"path":"sub/hello.txt","offset":2,"limit":2}`))
+	if err != nil || res.IsError {
+		t.Fatalf("read_file text failed: err=%v res=%+v", err, res)
+	}
+	if !strings.Contains(res.Parts[0].Text, "2 | LINE_TWO") {
+		t.Fatalf("unexpected read_file output: %s", res.Parts[0].Text)
+	}
+
+	// read_file image with vision: true
+	res, err = rf.Execute(context.Background(), ectx, json.RawMessage(`{"path":"sample.png"}`))
+	if err != nil || res.IsError {
+		t.Fatalf("read_file image failed: err=%v res=%+v", err, res)
+	}
+	if len(res.Parts) != 2 || res.Parts[1].Type != llm.PartImage || res.Parts[1].MIMEType != "image/png" {
+		t.Fatalf("expected PartImage in tool result, got %+v", res.Parts)
+	}
+
+	// read_file image with vision: false returns friendly tool error
+	ectx.Model = &config.ModelConfig{Name: "text-only", Vision: false}
+	res, err = rf.Execute(context.Background(), ectx, json.RawMessage(`{"path":"sample.png"}`))
+	if err != nil || !res.IsError || !strings.Contains(res.Parts[0].Text, "does not support vision") {
+		t.Fatalf("expected vision error, got err=%v res=%+v", err, res)
+	}
+}
+
+func TestGlobGrepBashSkillAndDelegate(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(dir, "a", "b"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "a", "b", "code.go"), []byte("package b\nfunc HelloWorld() {}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "notes.md"), []byte("hello markdown\n"), 0o644)
+
+	ectx := &ExecContext{
+		WorkDir: dir,
+		Agent: &config.AgentConfig{
+			Name:      "main",
+			Skills:    []string{"my-skill"},
+			Subagents: []string{"helper"},
+		},
+		Skills: map[string]*config.SkillConfig{
+			"my-skill": {
+				Name:    "my-skill",
+				BaseDir: filepath.Join(dir, "skills", "my-skill"),
+				Body:    "Skill body instructions",
+				Files:   []string{"scripts/run.sh"},
+			},
+		},
+		Subagents: map[string]*config.AgentConfig{
+			"helper": {Name: "helper"},
+		},
+		SubagentRunner: mockSubagentRunner{},
+		MaxDepth:       2,
+	}
+
+	// glob **
+	gt := &GlobTool{}
+	res, _ := gt.Execute(context.Background(), ectx, json.RawMessage(`{"pattern":"**/*.go"}`))
+	if res.IsError || strings.TrimSpace(res.Parts[0].Text) != "a/b/code.go" {
+		t.Fatalf("glob got %+v", res)
+	}
+
+	// grep ignore_case + glob filter
+	gr := &GrepTool{}
+	res, _ = gr.Execute(context.Background(), ectx, json.RawMessage(`{"pattern":"helloworld","ignore_case":true,"glob":"*.go"}`))
+	if res.IsError || !strings.Contains(res.Parts[0].Text, "a/b/code.go:2:") {
+		t.Fatalf("grep got %+v", res)
+	}
+
+	// bash normal + timeout process group kill
+	bt := &BashTool{}
+	res, err := bt.Execute(context.Background(), ectx, json.RawMessage(`{"command":"echo weft-ok"}`))
+	if err != nil || res.IsError || !strings.Contains(res.Parts[0].Text, "weft-ok") {
+		t.Fatalf("bash echo failed: err=%v res=%+v", err, res)
+	}
+	res, err = bt.Execute(context.Background(), ectx, json.RawMessage(`{"command":"sleep 5","timeout_seconds":1}`))
+	if err != nil || !res.IsError || !strings.Contains(res.Parts[0].Text, "timed out") {
+		t.Fatalf("expected timeout error, got err=%v res=%+v", err, res)
+	}
+
+	// load_skill allowed vs disallowed
+	sk := &LoadSkillTool{}
+	res, _ = sk.Execute(context.Background(), ectx, json.RawMessage(`{"name":"my-skill"}`))
+	if res.IsError || !strings.Contains(res.Parts[0].Text, "Skill body instructions") {
+		t.Fatalf("load_skill failed: %+v", res)
+	}
+	res, _ = sk.Execute(context.Background(), ectx, json.RawMessage(`{"name":"other"}`))
+	if !res.IsError {
+		t.Fatalf("expected disallowed skill error")
+	}
+
+	// delegate_agent success + max depth guard
+	dt := &DelegateAgentTool{}
+	res, _ = dt.Execute(context.Background(), ectx, json.RawMessage(`{"agent":"helper","task":"check"}`))
+	if res.IsError || res.Parts[0].Text != "delegated:helper:check:depth=1" {
+		t.Fatalf("delegate_agent failed: %+v", res)
+	}
+	ectx.Depth = 2
+	res, _ = dt.Execute(context.Background(), ectx, json.RawMessage(`{"agent":"helper","task":"check"}`))
+	if !res.IsError || !strings.Contains(res.Parts[0].Text, "maximum subagent delegation depth") {
+		t.Fatalf("expected depth guard error, got %+v", res)
+	}
+}
+
+type mockSubagentRunner struct{}
+
+func (mockSubagentRunner) RunSubagent(_ context.Context, targetAgent, task string, depth int) (string, error) {
+	return "delegated:" + targetAgent + ":" + task + ":depth=" + string(rune('0'+depth)), nil
+}

@@ -1,0 +1,396 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/llm"
+	"github.com/yankeguo/weft/internal/llm/factory"
+	"github.com/yankeguo/weft/internal/session"
+	"github.com/yankeguo/weft/internal/tools"
+)
+
+// Observer receives real-time streaming and tool execution callbacks.
+type Observer interface {
+	OnThinkingDelta(text string)
+	OnTextDelta(text string)
+	OnToolCallStart(id, name, summary string)
+	OnToolCallResult(id, name string, res tools.Result)
+	OnSubagentStart(targetAgent, task string, depth int)
+	OnSubagentEnd(targetAgent string, err error)
+	OnUsage(usage llm.Usage)
+	OnTurnEnd(stopReason string)
+}
+
+// NopObserver discards all observer callbacks.
+type NopObserver struct{}
+
+func (NopObserver) OnThinkingDelta(string)                           {}
+func (NopObserver) OnTextDelta(string)                               {}
+func (NopObserver) OnToolCallStart(string, string, string)           {}
+func (NopObserver) OnToolCallResult(string, string, tools.Result)    {}
+func (NopObserver) OnSubagentStart(string, string, int)              {}
+func (NopObserver) OnSubagentEnd(string, error)                      {}
+func (NopObserver) OnUsage(llm.Usage)                                {}
+func (NopObserver) OnTurnEnd(string)                                 {}
+
+// ProviderFactory constructs a Provider for a given ModelConfig.
+type ProviderFactory func(model *config.ModelConfig) (llm.Provider, error)
+
+// Runner orchestrates multi-turn LLM calls, tool execution, session persistence, and subagents.
+type Runner struct {
+	Registry        *config.Registry
+	Store           *session.Store
+	Tools           *tools.Registry
+	HTTPClient      *http.Client
+	ProviderFactory ProviderFactory
+	Approver        tools.Approver
+	ApprovalMode    tools.ApprovalMode
+	Observer        Observer
+	PathPolicy      func(op, absPath string) error
+}
+
+// TurnRequest specifies all inputs for a single user turn.
+type TurnRequest struct {
+	Session          *session.Session
+	UserContext      *session.UserContext
+	Agent            *config.AgentConfig
+	Model            *config.ModelConfig
+	ThinkingOverride *config.ThinkingConfig
+	UserParts        []llm.ContentPart
+}
+
+// TurnResult summarizes the completed user turn.
+type TurnResult struct {
+	FinalMessage llm.Message
+	Usage        llm.Usage
+	Turns        int
+}
+
+// RunTurn executes a complete user turn (including all tool-calling iterations)
+// and persists messages, assets, and usage to the session store.
+func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, error) {
+	if req.Session == nil || req.UserContext == nil || req.Model == nil {
+		return nil, errors.New("session, user context, and model are required")
+	}
+	if len(req.UserParts) == 0 {
+		return nil, errors.New("user message is empty")
+	}
+
+	unlock := r.Store.Lock(req.Session.Meta.User, req.Session.Meta.ID)
+	defer unlock()
+
+	userMsg := llm.Message{
+		Role:  llm.RoleUser,
+		Parts: req.UserParts,
+	}
+
+	// Fail fast if user explicitly attached images while using a non-vision model.
+	if userMsg.HasImages() && !req.Model.Vision {
+		return nil, fmt.Errorf(
+			"model %q does not support images (vision: false in %s); switch to a vision-capable model with /model or --model",
+			req.Model.Name, req.Model.SourcePath,
+		)
+	}
+
+	if err := r.Store.AppendMessage(req.Session, userMsg); err != nil {
+		return nil, fmt.Errorf("persist user message: %w", err)
+	}
+
+	obs := r.observer()
+	return r.runLoop(ctx, loopParams{
+		user:             req.UserContext.User,
+		workDir:          req.UserContext.WorkDir,
+		agent:            req.Agent,
+		model:            req.Model,
+		thinkingOverride: req.ThinkingOverride,
+		sess:             req.Session,
+		depth:            0,
+		observer:         obs,
+	})
+}
+
+type loopParams struct {
+	user             string
+	workDir          string
+	agent            *config.AgentConfig
+	model            *config.ModelConfig
+	thinkingOverride *config.ThinkingConfig
+	sess             *session.Session // nil for isolated in-memory subagent loops
+	messages         []llm.Message    // used when sess == nil
+	depth            int
+	observer         Observer
+}
+
+func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error) {
+	provider, err := r.buildProvider(p.model)
+	if err != nil {
+		return nil, err
+	}
+
+	toolReg := r.Tools
+	if toolReg == nil {
+		toolReg = tools.DefaultRegistry()
+	}
+
+	allowedSkills := PermittedSkills(r.Registry, p.agent)
+	skillMap := make(map[string]*config.SkillConfig, len(allowedSkills))
+	for _, sk := range allowedSkills {
+		skillMap[sk.Name] = sk
+	}
+
+	allowedSubs := PermittedSubagents(r.Registry, p.agent)
+	subMap := make(map[string]*config.AgentConfig, len(allowedSubs))
+	for _, sub := range allowedSubs {
+		subMap[sub.Name] = sub
+	}
+
+	var toolDefs []llm.ToolDefinition
+	if p.model.Tools {
+		toolDefs = toolReg.DefinitionsFor(p.agent, len(skillMap) > 0, len(subMap) > 0)
+	}
+
+	effectiveThinking := p.thinkingOverride
+	if (effectiveThinking == nil || !effectiveThinking.Explicit) && p.agent != nil && p.agent.Thinking != nil {
+		effectiveThinking = p.agent.Thinking
+	}
+
+	var tempOverride *float64
+	if p.agent != nil && p.agent.Temperature != nil {
+		tempOverride = p.agent.Temperature
+	}
+
+	maxTurns := p.agent.EffectiveMaxTurns()
+	systemPrompt := ComposeSystemPrompt(r.Registry, p.agent, p.model, p.workDir, p.user)
+
+	var totalUsage llm.Usage
+	var lastMsg llm.Message
+
+	subRunner := &subagentAdapter{
+		runner:  r,
+		user:    p.user,
+		workDir: p.workDir,
+	}
+
+	for turn := 1; turn <= maxTurns; turn++ {
+		if err := ctx.Err(); err != nil {
+			return &TurnResult{FinalMessage: lastMsg, Usage: totalUsage, Turns: turn - 1}, err
+		}
+
+		var msgs []llm.Message
+		if p.sess != nil {
+			if p.model.Vision {
+				hydrated, err := p.sess.HydrateMessages(p.sess.Messages)
+				if err != nil {
+					return nil, err
+				}
+				msgs = hydrated
+			} else {
+				msgs = p.sess.Messages
+			}
+		} else {
+			msgs = p.messages
+		}
+
+		genReq := &llm.GenerateRequest{
+			Model:               p.model,
+			SystemPrompt:        systemPrompt,
+			Messages:            msgs,
+			Tools:               toolDefs,
+			ThinkingOverride:    effectiveThinking,
+			TemperatureOverride: tempOverride,
+		}
+
+		resp, err := provider.Stream(ctx, genReq, func(ev llm.StreamEvent) error {
+			switch ev.Type {
+			case llm.EventThinkingDelta:
+				p.observer.OnThinkingDelta(ev.Thinking)
+			case llm.EventTextDelta:
+				p.observer.OnTextDelta(ev.Text)
+			}
+			return nil
+		})
+		if err != nil {
+			return &TurnResult{FinalMessage: lastMsg, Usage: totalUsage, Turns: turn}, err
+		}
+
+		lastMsg = resp.Message
+		totalUsage.Add(resp.Usage)
+		p.observer.OnUsage(resp.Usage)
+
+		if p.sess != nil {
+			if err := r.Store.AppendMessage(p.sess, resp.Message); err != nil {
+				return nil, fmt.Errorf("persist assistant message: %w", err)
+			}
+			if resp.Usage.InputTokens > 0 || resp.Usage.OutputTokens > 0 {
+				_ = r.Store.AppendUsage(p.sess, resp.Usage)
+			}
+		} else {
+			p.messages = append(p.messages, resp.Message)
+		}
+
+		toolCalls := resp.Message.ToolCalls()
+		if len(toolCalls) == 0 {
+			p.observer.OnTurnEnd(resp.StopReason)
+			return &TurnResult{
+				FinalMessage: resp.Message,
+				Usage:        totalUsage,
+				Turns:        turn,
+			}, nil
+		}
+
+		// Execute tool calls sequentially so mutating operations & approval prompts stay deterministic.
+		ectx := &tools.ExecContext{
+			User:           p.user,
+			WorkDir:        p.workDir,
+			Model:          p.model,
+			Agent:          p.agent,
+			Skills:         skillMap,
+			Subagents:      subMap,
+			Approver:       r.Approver,
+			PathPolicy:     r.PathPolicy,
+			SubagentRunner: subRunner,
+			Depth:          p.depth,
+		}
+
+		resultParts := make([]llm.ContentPart, 0, len(toolCalls))
+		for _, tc := range toolCalls {
+			res, execErr := r.executeOneTool(ctx, toolReg, ectx, tc, p.observer)
+			if execErr != nil {
+				return &TurnResult{FinalMessage: lastMsg, Usage: totalUsage, Turns: turn}, execErr
+			}
+			resultParts = append(resultParts, llm.ToolResultPart(tc.ToolCallID, tc.ToolName, res.Parts, res.IsError))
+		}
+
+		toolMsg := llm.Message{
+			Role:  llm.RoleTool,
+			Parts: resultParts,
+		}
+		if p.sess != nil {
+			if err := r.Store.AppendMessage(p.sess, toolMsg); err != nil {
+				return nil, fmt.Errorf("persist tool results: %w", err)
+			}
+		} else {
+			p.messages = append(p.messages, toolMsg)
+		}
+	}
+
+	return &TurnResult{FinalMessage: lastMsg, Usage: totalUsage, Turns: maxTurns},
+		fmt.Errorf("reached max_turns limit (%d) without a final response", maxTurns)
+}
+
+func (r *Runner) executeOneTool(ctx context.Context, toolReg *tools.Registry, ectx *tools.ExecContext, tc llm.ContentPart, obs Observer) (tools.Result, error) {
+	t, ok := toolReg.Get(tc.ToolName)
+	if !ok {
+		res := tools.ErrorResult(fmt.Sprintf("unknown tool %q", tc.ToolName))
+		obs.OnToolCallStart(tc.ToolCallID, tc.ToolName, tc.ToolName)
+		obs.OnToolCallResult(tc.ToolCallID, tc.ToolName, res)
+		return res, nil
+	}
+	if ectx.Agent != nil && !ectx.Agent.AllowsTool(tc.ToolName) {
+		res := tools.ErrorResult(fmt.Sprintf("tool %q is not permitted for agent %q", tc.ToolName, ectx.Agent.Name))
+		obs.OnToolCallStart(tc.ToolCallID, tc.ToolName, tc.ToolName)
+		obs.OnToolCallResult(tc.ToolCallID, tc.ToolName, res)
+		return res, nil
+	}
+
+	summary, detail := t.Summarize(tc.ToolArguments)
+	if summary == "" {
+		summary = tc.ToolName
+	}
+	obs.OnToolCallStart(tc.ToolCallID, tc.ToolName, summary)
+
+	if t.Mutating() {
+		allowed, err := r.authorize(ctx, tools.ApprovalRequest{
+			ToolName: tc.ToolName,
+			Summary:  summary,
+			Detail:   detail,
+		})
+		if err != nil {
+			return tools.Result{}, err
+		}
+		if !allowed {
+			res := tools.ErrorResult(fmt.Sprintf("execution of %s was denied by approval policy", tc.ToolName))
+			obs.OnToolCallResult(tc.ToolCallID, tc.ToolName, res)
+			return res, nil
+		}
+	}
+
+	res, err := t.Execute(ctx, ectx, tc.ToolArguments)
+	if err != nil {
+		return tools.Result{}, err
+	}
+	obs.OnToolCallResult(tc.ToolCallID, tc.ToolName, res)
+	return res, nil
+}
+
+func (r *Runner) authorize(ctx context.Context, req tools.ApprovalRequest) (bool, error) {
+	mode := r.ApprovalMode
+	if mode == "" {
+		mode = tools.ApprovalAsk
+	}
+	switch mode {
+	case tools.ApprovalAuto:
+		return true, nil
+	case tools.ApprovalReadOnly:
+		return false, nil
+	case tools.ApprovalAsk:
+		if r.Approver == nil {
+			return false, nil
+		}
+		return r.Approver.Approve(ctx, req)
+	default:
+		return false, fmt.Errorf("unknown approval mode %q", mode)
+	}
+}
+
+func (r *Runner) buildProvider(model *config.ModelConfig) (llm.Provider, error) {
+	if r.ProviderFactory != nil {
+		return r.ProviderFactory(model)
+	}
+	return factory.NewProvider(model, r.HTTPClient)
+}
+
+func (r *Runner) observer() Observer {
+	if r.Observer != nil {
+		return r.Observer
+	}
+	return NopObserver{}
+}
+
+type subagentAdapter struct {
+	runner  *Runner
+	user    string
+	workDir string
+}
+
+func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task string, depth int) (string, error) {
+	ag, err := a.runner.Registry.ResolveAgent(targetAgent)
+	if err != nil {
+		return "", err
+	}
+	model, err := a.runner.Registry.ResolveModel("", ag)
+	if err != nil {
+		return "", err
+	}
+
+	obs := a.runner.observer()
+	obs.OnSubagentStart(targetAgent, task, depth)
+	res, err := a.runner.runLoop(ctx, loopParams{
+		user:     a.user,
+		workDir:  a.workDir,
+		agent:    ag,
+		model:    model,
+		messages: []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart(task)}}},
+		depth:    depth,
+		observer: NopObserver{},
+	})
+	obs.OnSubagentEnd(targetAgent, err)
+	if err != nil {
+		return "", err
+	}
+	return res.FinalMessage.TextContent(), nil
+}

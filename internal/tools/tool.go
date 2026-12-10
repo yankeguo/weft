@@ -1,0 +1,182 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"slices"
+
+	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/llm"
+)
+
+// ApprovalMode controls how mutating tools are authorized.
+type ApprovalMode string
+
+const (
+	ApprovalAsk      ApprovalMode = "ask"
+	ApprovalAuto     ApprovalMode = "auto"
+	ApprovalReadOnly ApprovalMode = "readonly"
+)
+
+// ApprovalRequest describes a pending side-effecting tool invocation.
+type ApprovalRequest struct {
+	ToolName string
+	Summary  string
+	Detail   string
+}
+
+// Approver authorizes mutating tool invocations.
+type Approver interface {
+	Approve(ctx context.Context, req ApprovalRequest) (bool, error)
+}
+
+// StaticApprover always approves or denies based on Allow.
+type StaticApprover struct {
+	Allow bool
+}
+
+func (a StaticApprover) Approve(context.Context, ApprovalRequest) (bool, error) {
+	return a.Allow, nil
+}
+
+// SubagentRunner executes a delegated task in an isolated child agent loop.
+type SubagentRunner interface {
+	RunSubagent(ctx context.Context, targetAgent, task string, depth int) (string, error)
+}
+
+// ExecContext supplies runtime context and policy hooks to tool executions.
+type ExecContext struct {
+	User           string
+	WorkDir        string
+	Model          *config.ModelConfig
+	Agent          *config.AgentConfig
+	Skills         map[string]*config.SkillConfig
+	Subagents      map[string]*config.AgentConfig
+	Approver       Approver
+	PathPolicy     func(op, absPath string) error // Reserved hook for future IM sandbox enforcement
+	SubagentRunner SubagentRunner
+	Depth          int
+	MaxDepth       int
+}
+
+// ResolvePath resolves a tool path argument relative to ExecContext.WorkDir
+// and runs the optional PathPolicy hook if configured.
+func (e *ExecContext) ResolvePath(op, p string) (string, error) {
+	if p == "" {
+		p = "."
+	}
+	var abs string
+	if filepath.IsAbs(p) {
+		abs = filepath.Clean(p)
+	} else {
+		abs = filepath.Join(e.WorkDir, p)
+	}
+	var err error
+	abs, err = filepath.Abs(abs)
+	if err != nil {
+		return "", fmt.Errorf("resolve path %q: %w", p, err)
+	}
+	if e.PathPolicy != nil {
+		if err := e.PathPolicy(op, abs); err != nil {
+			return "", err
+		}
+	}
+	return abs, nil
+}
+
+// Result is the structured output of a tool invocation.
+type Result struct {
+	Parts   []llm.ContentPart
+	IsError bool
+}
+
+func TextResult(text string) Result {
+	return Result{Parts: []llm.ContentPart{llm.TextPart(text)}}
+}
+
+func ErrorResult(msg string) Result {
+	return Result{Parts: []llm.ContentPart{llm.TextPart(msg)}, IsError: true}
+}
+
+// Tool defines a callable capability exposed to the LLM.
+type Tool interface {
+	Name() string
+	Description() string
+	Parameters() json.RawMessage
+	Mutating() bool
+	Summarize(args json.RawMessage) (summary, detail string)
+	Execute(ctx context.Context, ectx *ExecContext, args json.RawMessage) (Result, error)
+}
+
+// Registry stores available tools in deterministic registration order.
+type Registry struct {
+	order []string
+	tools map[string]Tool
+}
+
+// NewRegistry creates an empty tool registry.
+func NewRegistry() *Registry {
+	return &Registry{
+		tools: make(map[string]Tool),
+	}
+}
+
+// DefaultRegistry creates a registry with all built-in weft tools registered.
+func DefaultRegistry() *Registry {
+	r := NewRegistry()
+	r.Register(&ReadFileTool{})
+	r.Register(&WriteFileTool{})
+	r.Register(&EditFileTool{})
+	r.Register(&GlobTool{})
+	r.Register(&GrepTool{})
+	r.Register(&BashTool{})
+	r.Register(&LoadSkillTool{})
+	r.Register(&DelegateAgentTool{})
+	return r
+}
+
+// Register adds or replaces a tool in the registry.
+func (r *Registry) Register(t Tool) {
+	name := t.Name()
+	if _, exists := r.tools[name]; !exists {
+		r.order = append(r.order, name)
+	}
+	r.tools[name] = t
+}
+
+// Get retrieves a tool by name.
+func (r *Registry) Get(name string) (Tool, bool) {
+	t, ok := r.tools[name]
+	return t, ok
+}
+
+// Names returns all registered tool names in registration order.
+func (r *Registry) Names() []string {
+	return slices.Clone(r.order)
+}
+
+// DefinitionsFor returns LLM tool definitions filtered by the active agent's permissions
+// and runtime availability of skills and subagents.
+func (r *Registry) DefinitionsFor(agent *config.AgentConfig, hasSkills, hasSubagents bool) []llm.ToolDefinition {
+	var defs []llm.ToolDefinition
+	for _, name := range r.order {
+		if name == "load_skill" && !hasSkills {
+			continue
+		}
+		if name == "delegate_agent" && !hasSubagents {
+			continue
+		}
+		if agent != nil && !agent.AllowsTool(name) {
+			continue
+		}
+		t := r.tools[name]
+		defs = append(defs, llm.ToolDefinition{
+			Name:        t.Name(),
+			Description: t.Description(),
+			Parameters:  t.Parameters(),
+		})
+	}
+	return defs
+}
