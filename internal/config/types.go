@@ -327,14 +327,13 @@ func (a *AgentConfig) AllowsSubagent(name string) bool {
 
 // SkillConfig represents a discovered ./skills/<name>/SKILL.md definition.
 type SkillConfig struct {
-	Name         string
-	Description  string
-	AllowedTools []string
-	Metadata     map[string]any
-	BaseDir      string
-	FilePath     string
-	Body         string
-	Files        []string // Relative paths of companion files under BaseDir (excluding SKILL.md)
+	Name        string
+	Description string
+	Metadata    map[string]any
+	BaseDir     string
+	FilePath    string
+	Body        string
+	Files       []string // Relative paths of companion files under BaseDir (excluding SKILL.md)
 }
 
 // Diagnostic represents a configuration validation error or warning.

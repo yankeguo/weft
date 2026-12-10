@@ -322,11 +322,9 @@ func loadAgentsDir(reg *Registry, dir string) {
 }
 
 type rawSkillFrontMatter struct {
-	Name          string         `yaml:"name"`
-	Description   string         `yaml:"description"`
-	AllowedTools  []string       `yaml:"allowed-tools"`
-	AllowedTools2 []string       `yaml:"allowed_tools"`
-	Metadata      map[string]any `yaml:"metadata"`
+	Name        string         `yaml:"name"`
+	Description string         `yaml:"description"`
+	Metadata    map[string]any `yaml:"metadata"`
 }
 
 func loadSkillsDir(reg *Registry, dir string) {
@@ -363,21 +361,15 @@ func loadSkillsDir(reg *Registry, dir string) {
 		if name == "" {
 			name = entry.Name()
 		}
-		allowedTools := fm.AllowedTools
-		if len(allowedTools) == 0 {
-			allowedTools = fm.AllowedTools2
-		}
-
 		files := listCompanionFiles(skillDir)
 		reg.Skills[name] = &SkillConfig{
-			Name:         name,
-			Description:  strings.TrimSpace(fm.Description),
-			AllowedTools: allowedTools,
-			Metadata:     fm.Metadata,
-			BaseDir:      skillDir,
-			FilePath:     skillFile,
-			Body:         strings.TrimSpace(body),
-			Files:        files,
+			Name:        name,
+			Description: strings.TrimSpace(fm.Description),
+			Metadata:    fm.Metadata,
+			BaseDir:     skillDir,
+			FilePath:    skillFile,
+			Body:        strings.TrimSpace(body),
+			Files:       files,
 		}
 	}
 }

@@ -157,11 +157,6 @@ You are a meticulous, read-only code reviewer. Inspect the relevant code thoroug
 		content: `---
 name: code-review
 description: Structured checklist for reviewing code changes for correctness, edge cases, concurrency safety, and tests.
-allowed-tools:
-  - read_file
-  - glob
-  - grep
-  - bash
 ---
 # Code Review Checklist
 

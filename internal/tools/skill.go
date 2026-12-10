@@ -55,9 +55,6 @@ func (t *LoadSkillTool) Execute(_ context.Context, ectx *ExecContext, args json.
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# Skill: %s\n", sk.Name)
 	fmt.Fprintf(&sb, "Base directory: %s\n", sk.BaseDir)
-	if len(sk.AllowedTools) > 0 {
-		fmt.Fprintf(&sb, "Recommended tools: %s\n", strings.Join(sk.AllowedTools, ", "))
-	}
 	if len(sk.Files) > 0 {
 		fmt.Fprintf(&sb, "Companion files (relative to base directory):\n")
 		for _, f := range sk.Files {

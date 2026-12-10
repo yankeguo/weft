@@ -65,8 +65,6 @@ Review carefully.
 	writeFile(t, filepath.Join(root, "skills", "demo-skill", "SKILL.md"), `---
 name: demo-skill
 description: Demo skill instructions
-allowed-tools:
-  - read_file
 ---
 Follow these steps.
 `)
