@@ -103,8 +103,9 @@ Inject API keys via container environment variables at runtime (process environm
 Every user principal (defaulting to `cli`, switchable via `--user <id>` or `WEFT_USER`) gets an isolated directory tree under `./data/users/<user>/`:
 
 - `workspace/` — User working directory (`0700`) created automatically on first run.
-- `home/` — Per-user `HOME` directory (`0700`) for caches/dotfiles (`.cache`, `.config`, `.gitconfig`) without cluttering `workspace/`.
-- `tmp/` — Per-user `TMPDIR` (`0700`).
+- `home/` — Per-user `HOME` directory (`0700`, created only when Linux multi-UID isolation is active) for caches/dotfiles (`.cache`, `.config`, `.gitconfig`) without cluttering `workspace/`.
+- `tmp/` — Per-user `TMPDIR` (`0700`, created only when Linux multi-UID isolation is active).
+- When UID isolation is inactive (e.g. macOS, non-root Linux, or `--isolation off`), host `HOME`, `TMPDIR`, and `XDG_*` variables are preserved unchanged while secret scrubbing and `os.OpenRoot` workspace confinement remain active.
 - `user.yaml` — Optional per-user metadata (`0600`, root-owned).
 - `sessions/<session-id>/` — Self-contained session directory (`0700`, root-owned):
   - `session.jsonl` — Append-only event log (`0600`, `meta`, `message`, `agent_switch`, `usage`).

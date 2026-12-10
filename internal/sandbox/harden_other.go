@@ -23,7 +23,9 @@ func HardenRoot(string) error {
 	return nil
 }
 
-// PrepareUser initializes per-user workspace/home/tmp directories on non-Linux hosts.
+// PrepareUser initializes the per-user workspace directory on non-Linux hosts.
+// Because Linux multi-UID isolation is unavailable outside Linux, host HOME and
+// TMPDIR are preserved (no synthetic home/ or tmp/ directories are created).
 // Strict mode fails fast because Linux multi-UID isolation requires Linux.
 func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIsolation, error) {
 	if mode == "" {
@@ -38,13 +40,8 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 		return nil, fmt.Errorf("resolve root dir: %w", err)
 	}
 
-	homeDir := filepath.Join(uctx.UserDir, "home")
-	tmpDir := filepath.Join(uctx.UserDir, "tmp")
-
-	for _, d := range []string{uctx.WorkspaceDir, homeDir, tmpDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			return nil, fmt.Errorf("create user dir %s: %w", d, err)
-		}
+	if err := os.MkdirAll(uctx.WorkspaceDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create user dir %s: %w", uctx.WorkspaceDir, err)
 	}
 
 	if mode == ModeStrict {
@@ -62,8 +59,6 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 		User:    uctx.User,
 		RootDir: absRoot,
 		WorkDir: uctx.WorkspaceDir,
-		HomeDir: homeDir,
-		TmpDir:  tmpDir,
 		Active:  false,
 		Notice:  notice,
 	}, nil

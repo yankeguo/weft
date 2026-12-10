@@ -144,6 +144,12 @@ func matchesAnyPattern(patterns []string, key string) bool {
 // subprocess so host/container secrets (such as LLM *_API_KEY or WEFT_*) are
 // never leaked by default into child processes.
 //
+// When Linux multi-UID isolation is active (iso.Active == true), HOME, TMPDIR,
+// XDG_* and USER/LOGNAME are rewritten to the user's isolated directories.
+// When UID isolation is inactive (e.g. macOS, non-root Linux, or --isolation off),
+// the host process's HOME, TMPDIR, XDG_*, USER/LOGNAME and SHELL are preserved
+// so local developer toolchains and caches work naturally.
+//
 // Operators who need specific service credentials exposed to skill scripts or
 // user commands can list variable names or glob patterns in WEFT_BASH_ENV_PASS
 // (e.g. "GITHUB_TOKEN,JIRA_*"), sourced from OS env with fallback to <root>/.env.
@@ -153,19 +159,10 @@ func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 		pathVal = defaultSafePath
 	}
 
-	homeDir := workDir
-	tmpDir := ""
 	rootDir := ""
-	userName := "weft"
+	uidActive := iso != nil && iso.Active
 	if iso != nil {
-		if iso.HomeDir != "" {
-			homeDir = iso.HomeDir
-		}
-		tmpDir = iso.TmpDir
 		rootDir = iso.RootDir
-		if iso.User != "" {
-			userName = iso.User
-		}
 	}
 
 	seen := make(map[string]bool, len(reservedSandboxEnvKeys)+len(defaultBashEnvPass))
@@ -175,25 +172,55 @@ func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 
 	env := []string{
 		"PATH=" + pathVal,
-		"HOME=" + homeDir,
 		"PWD=" + workDir,
-		"SHELL=/bin/sh",
-		"USER=" + userName,
-		"LOGNAME=" + userName,
 	}
-	if tmpDir != "" {
+
+	if uidActive {
+		homeDir := workDir
+		if iso.HomeDir != "" {
+			homeDir = iso.HomeDir
+		}
+		userName := "weft"
+		if iso.User != "" {
+			userName = iso.User
+		}
 		env = append(env,
-			"TMPDIR="+tmpDir,
-			"TEMP="+tmpDir,
-			"TMP="+tmpDir,
+			"HOME="+homeDir,
+			"SHELL=/bin/sh",
+			"USER="+userName,
+			"LOGNAME="+userName,
 		)
-	}
-	if homeDir != "" {
-		env = append(env,
-			"XDG_CACHE_HOME="+homeDir+"/.cache",
-			"XDG_CONFIG_HOME="+homeDir+"/.config",
-			"XDG_DATA_HOME="+homeDir+"/.local/share",
-		)
+		if iso.TmpDir != "" {
+			env = append(env,
+				"TMPDIR="+iso.TmpDir,
+				"TEMP="+iso.TmpDir,
+				"TMP="+iso.TmpDir,
+			)
+		}
+		if homeDir != "" {
+			env = append(env,
+				"XDG_CACHE_HOME="+homeDir+"/.cache",
+				"XDG_CONFIG_HOME="+homeDir+"/.config",
+				"XDG_DATA_HOME="+homeDir+"/.local/share",
+			)
+		}
+	} else {
+		for _, key := range []string{
+			"HOME",
+			"SHELL",
+			"USER",
+			"LOGNAME",
+			"TMPDIR",
+			"TEMP",
+			"TMP",
+			"XDG_CACHE_HOME",
+			"XDG_CONFIG_HOME",
+			"XDG_DATA_HOME",
+		} {
+			if val, ok := os.LookupEnv(key); ok {
+				env = append(env, key+"="+val)
+			}
+		}
 	}
 
 	for _, key := range defaultBashEnvPass {
@@ -219,10 +246,10 @@ func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 }
 
 // WrapShellCommand prefixes a sandboxed shell command with a restrictive umask
-// so newly created files (including any written to shared /tmp) stay private to
-// the executing user.
+// when Linux multi-UID isolation is active so newly created files (including
+// any written to shared /tmp) stay private to the executing user.
 func WrapShellCommand(command string, iso *UserIsolation) string {
-	if iso == nil {
+	if iso == nil || !iso.Active {
 		return command
 	}
 	return "umask 0077\n" + command

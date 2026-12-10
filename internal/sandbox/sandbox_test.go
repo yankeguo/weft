@@ -123,6 +123,7 @@ func TestBuildBashEnvScrubsSecrets(t *testing.T) {
 		WorkDir: "/weft/data/users/alice/workspace",
 		HomeDir: "/weft/data/users/alice/home",
 		TmpDir:  "/weft/data/users/alice/tmp",
+		Active:  true,
 	}
 
 	env := BuildBashEnv(iso, iso.WorkDir)
@@ -167,6 +168,79 @@ func TestBuildBashEnvScrubsSecrets(t *testing.T) {
 	spec, keys, vals := ResolveBashEnvPass(root)
 	if spec != "JIRA_*" || len(keys) != 2 || vals["JIRA_TOKEN"] != "dotenv-jira-token" {
 		t.Fatalf("unexpected ResolveBashEnvPass from .env: spec=%q keys=%v vals=%v", spec, keys, vals)
+	}
+}
+
+func TestInactiveUIDIsolationPreservesHostHomeAndTmp(t *testing.T) {
+	root := t.TempDir()
+	uctx, err := session.ResolveUserContext(root, "cli")
+	if err != nil {
+		t.Fatalf("ResolveUserContext: %v", err)
+	}
+
+	iso, err := PrepareUser(root, uctx, ModeOff)
+	if err != nil {
+		t.Fatalf("PrepareUser(ModeOff): %v", err)
+	}
+	if iso.Active {
+		t.Fatalf("expected Active=false in ModeOff")
+	}
+	if iso.HomeDir != "" || iso.TmpDir != "" {
+		t.Fatalf("expected empty HomeDir/TmpDir when UID isolation is inactive, got HomeDir=%q TmpDir=%q", iso.HomeDir, iso.TmpDir)
+	}
+	for _, unexpected := range []string{filepath.Join(uctx.UserDir, "home"), filepath.Join(uctx.UserDir, "tmp")} {
+		if _, err := os.Stat(unexpected); !os.IsNotExist(err) {
+			t.Fatalf("expected %s NOT to be created when UID isolation is inactive", unexpected)
+		}
+	}
+
+	t.Setenv("HOME", "/Users/hostdev")
+	t.Setenv("TMPDIR", "/var/folders/host/T/")
+	t.Setenv("XDG_CACHE_HOME", "/Users/hostdev/.cache")
+	t.Setenv("USER", "hostdev")
+	t.Setenv("SHELL", "/bin/zsh")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-must-scrub")
+	t.Setenv("CUSTOM_ALLOWED", "ok-123")
+	t.Setenv("WEFT_BASH_ENV_PASS", "CUSTOM_ALLOWED,HOME")
+
+	env := BuildBashEnv(iso, iso.WorkDir)
+	envMap := make(map[string]string, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+
+	if envMap["HOME"] != "/Users/hostdev" {
+		t.Fatalf("HOME = %q, want host /Users/hostdev", envMap["HOME"])
+	}
+	if envMap["TMPDIR"] != "/var/folders/host/T/" {
+		t.Fatalf("TMPDIR = %q, want host /var/folders/host/T/", envMap["TMPDIR"])
+	}
+	if envMap["XDG_CACHE_HOME"] != "/Users/hostdev/.cache" {
+		t.Fatalf("XDG_CACHE_HOME = %q, want host /Users/hostdev/.cache", envMap["XDG_CACHE_HOME"])
+	}
+	if envMap["USER"] != "hostdev" {
+		t.Fatalf("USER = %q, want hostdev", envMap["USER"])
+	}
+	if envMap["SHELL"] != "/bin/zsh" {
+		t.Fatalf("SHELL = %q, want /bin/zsh", envMap["SHELL"])
+	}
+	if envMap["PWD"] != iso.WorkDir {
+		t.Fatalf("PWD = %q, want %q", envMap["PWD"], iso.WorkDir)
+	}
+	if _, leaked := envMap["ANTHROPIC_API_KEY"]; leaked {
+		t.Fatalf("ANTHROPIC_API_KEY must still be scrubbed when UID isolation is inactive")
+	}
+	if envMap["CUSTOM_ALLOWED"] != "ok-123" {
+		t.Fatalf("expected WEFT_BASH_ENV_PASS var CUSTOM_ALLOWED=ok-123, got %q", envMap["CUSTOM_ALLOWED"])
+	}
+
+	if got := WrapShellCommand("echo hi", iso); got != "echo hi" {
+		t.Fatalf("WrapShellCommand should not prepend umask when UID isolation is inactive, got %q", got)
+	}
+	if got := WrapShellCommand("echo hi", &UserIsolation{Active: true}); got != "umask 0077\necho hi" {
+		t.Fatalf("WrapShellCommand should prepend umask 0077 when UID isolation is active, got %q", got)
 	}
 }
 

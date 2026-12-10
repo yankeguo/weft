@@ -134,13 +134,8 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 		return nil, fmt.Errorf("resolve root dir: %w", err)
 	}
 
-	homeDir := filepath.Join(uctx.UserDir, "home")
-	tmpDir := filepath.Join(uctx.UserDir, "tmp")
-
-	for _, d := range []string{uctx.WorkspaceDir, homeDir, tmpDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			return nil, fmt.Errorf("create user dir %s: %w", d, err)
-		}
+	if err := os.MkdirAll(uctx.WorkspaceDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create user dir %s: %w", uctx.WorkspaceDir, err)
 	}
 
 	iso := &UserIsolation{
@@ -148,8 +143,6 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 		User:    uctx.User,
 		RootDir: absRoot,
 		WorkDir: uctx.WorkspaceDir,
-		HomeDir: homeDir,
-		TmpDir:  tmpDir,
 	}
 
 	if mode == ModeOff {
@@ -165,6 +158,16 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 		iso.Notice = reason
 		return iso, nil
 	}
+
+	homeDir := filepath.Join(uctx.UserDir, "home")
+	tmpDir := filepath.Join(uctx.UserDir, "tmp")
+	for _, d := range []string{homeDir, tmpDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, fmt.Errorf("create user dir %s: %w", d, err)
+		}
+	}
+	iso.HomeDir = homeDir
+	iso.TmpDir = tmpDir
 
 	if err := HardenRoot(absRoot); err != nil {
 		return nil, fmt.Errorf("harden weft root: %w", err)

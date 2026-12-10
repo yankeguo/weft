@@ -103,8 +103,9 @@ ENTRYPOINT ["/usr/local/bin/weft"]
 每个用户身份（默认 `cli`，可通过 `--user <id>` 或 `WEFT_USER` 切换）在 `./data/users/<user>/` 下拥有独立目录树：
 
 - `workspace/` — 首次运行时自动创建的用户工作目录（`0700`）。
-- `home/` — 用户独立的 `HOME` 目录（`0700`），承接 `.cache`、`.config`、`.gitconfig` 等缓存而不污染 `workspace/`。
-- `tmp/` — 用户独立的 `TMPDIR`（`0700`）。
+- `home/` — 用户独立的 `HOME` 目录（`0700`，仅在开启 Linux 多 UID 隔离时创建），承接 `.cache`、`.config`、`.gitconfig` 等缓存而不污染 `workspace/`。
+- `tmp/` — 用户独立的 `TMPDIR`（`0700`，仅在开启 Linux 多 UID 隔离时创建）。
+- 在无法激活或关闭多 UID 隔离的环境（如 macOS、非 root Linux 或 `--isolation off`）下，保持宿主机原本的 `HOME`、`TMPDIR` 与 `XDG_*` 不被重写，同时继续保留环境变量密钥清洗与 `os.OpenRoot` 工作区监禁。
 - `user.yaml` — 可选的用户元数据（`0600`，root 属主）。
 - `sessions/<session-id>/` — 自包含的独立会话目录（`0700`，root 属主）：
   - `session.jsonl` — 追加式事件日志（`0600`，`meta`、`message`、`agent_switch`、`usage`）。

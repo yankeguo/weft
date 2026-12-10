@@ -62,8 +62,8 @@ type UserIsolation struct {
 	User    string
 	RootDir string
 	WorkDir string // <root>/data/users/<user>/workspace
-	HomeDir string // <root>/data/users/<user>/home
-	TmpDir  string // <root>/data/users/<user>/tmp
+	HomeDir string // <root>/data/users/<user>/home (only set when Active == true)
+	TmpDir  string // <root>/data/users/<user>/tmp (only set when Active == true)
 	Cred    Credential
 	Active  bool   // true when Linux multi-UID OS isolation is enforced
 	Notice  string // diagnostic note explaining why UID isolation is inactive
