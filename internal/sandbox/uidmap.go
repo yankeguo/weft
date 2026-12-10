@@ -166,6 +166,10 @@ func writeRootOwnedAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	cleanup = false
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 	return nil
 }
 

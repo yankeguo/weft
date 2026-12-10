@@ -8,8 +8,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"go.yaml.in/yaml/v4"
+)
+
+const (
+	userMetaFileName     = "user.yaml"
+	userMetaLockFileName = ".user.lock"
+	maxUserMetaFileBytes = 1024 * 1024 // 1 MiB
+)
+
+var (
+	userMetaLockMu sync.Mutex
+	userMetaLocks  = make(map[string]*refMutex)
 )
 
 // DefaultUser is the username assigned to local CLI/TUI sessions by default.
@@ -91,7 +103,22 @@ func SanitizeUserKey(parts ...string) string {
 	}
 
 	const maxKeyLen = 128
-	if !changed && len(s) <= maxKeyLen && ValidateUser(s) == nil {
+	ambiguous := false
+	if len(nonEmpty) > 1 {
+		for i := 0; i < len(nonEmpty)-1; i++ {
+			if strings.ContainsRune(nonEmpty[i], '_') {
+				ambiguous = true
+				break
+			}
+		}
+		if !ambiguous && len(nonEmpty) == 2 && strings.HasPrefix(nonEmpty[1], "chat_") {
+			ambiguous = true
+		}
+		if !ambiguous && endsWithHexSuffix(s) {
+			ambiguous = true
+		}
+	}
+	if !changed && !ambiguous && len(s) <= maxKeyLen && ValidateUser(s) == nil {
 		return s
 	}
 
@@ -109,6 +136,20 @@ func SanitizeUserKey(parts ...string) string {
 		return "u" + suffix
 	}
 	return candidate
+}
+
+func endsWithHexSuffix(s string) bool {
+	if len(s) < 13 || s[len(s)-13] != '_' {
+		return false
+	}
+	for i := len(s) - 12; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
 }
 
 func validateDirKey(label, key string) error {
@@ -182,11 +223,62 @@ func ResolveUserContext(rootDir, user string) (*UserContext, error) {
 	}, nil
 }
 
-// LoadUserMeta reads optional data/users/<user>/user.yaml if present.
+// LookupUserContext resolves per-user directories under <rootDir>/data/users/<user>/
+// WITHOUT creating any directories on disk. Returns (ctx, false, nil) when the user's
+// workspace directory does not exist.
+func LookupUserContext(rootDir, user string) (UserContext, bool, error) {
+	if strings.TrimSpace(user) == "" {
+		user = DefaultUser
+	}
+	if err := ValidateUser(user); err != nil {
+		return UserContext{}, false, err
+	}
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return UserContext{}, false, fmt.Errorf("resolve root dir: %w", err)
+	}
+
+	userDir := filepath.Join(UsersRoot(absRoot), user)
+	workspaceDir := filepath.Join(userDir, "workspace")
+	sessionsDir := filepath.Join(userDir, "sessions")
+
+	info, err := os.Stat(workspaceDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return UserContext{}, false, nil
+		}
+		return UserContext{}, false, err
+	}
+	if !info.IsDir() {
+		return UserContext{}, false, nil
+	}
+
+	meta := UserMeta{User: user}
+	loaded, err := LoadUserMeta(userDir)
+	if err == nil {
+		meta = loaded
+		if meta.User == "" {
+			meta.User = user
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return UserContext{}, false, err
+	}
+
+	return UserContext{
+		User:         user,
+		UserDir:      userDir,
+		WorkspaceDir: workspaceDir,
+		SessionsDir:  sessionsDir,
+		WorkDir:      workspaceDir,
+		Meta:         meta,
+	}, true, nil
+}
+
+// LoadUserMeta reads optional data/users/<user>/user.yaml confined to userDir.
 func LoadUserMeta(userDir string) (UserMeta, error) {
 	var meta UserMeta
-	path := filepath.Join(userDir, "user.yaml")
-	raw, err := os.ReadFile(path)
+	path := filepath.Join(userDir, userMetaFileName)
+	raw, err := readConfinedRegularFile(userDir, userMetaFileName, maxUserMetaFileBytes)
 	if err != nil {
 		return meta, err
 	}
@@ -196,45 +288,29 @@ func LoadUserMeta(userDir string) (UserMeta, error) {
 	return meta, nil
 }
 
-// SaveUserMeta atomically persists data/users/<user>/user.yaml.
+// SaveUserMeta atomically persists data/users/<user>/user.yaml with 0600 permissions.
 func SaveUserMeta(userDir string, meta UserMeta) error {
-	if err := os.MkdirAll(userDir, 0o711); err != nil {
+	if strings.TrimSpace(userDir) == "" {
+		return errors.New("user directory is required")
+	}
+	unlock := lockRefMap(&userMetaLockMu, &userMetaLocks, canonicalDirKey(userDir))
+	defer unlock()
+
+	if err := os.MkdirAll(userDir, 0o700); err != nil {
 		return err
 	}
+	unlockFlock, err := lockFileExclusive(filepath.Join(userDir, userMetaLockFileName))
+	if err != nil {
+		return err
+	}
+	defer unlockFlock()
+
 	raw, err := yaml.Marshal(meta)
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(userDir, "user.yaml")
-	tmp, err := os.CreateTemp(userDir, ".user.yaml-*")
-	if err != nil {
-		if errors.Is(err, os.ErrPermission) {
-			return fmt.Errorf("write %s: %w", path, err)
-		}
-		return err
-	}
-	tmpName := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
+	path := filepath.Join(userDir, userMetaFileName)
+	if err := writeConfinedAtomic(userDir, userMetaFileName, ".user.yaml-", raw, 0o600); err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			return fmt.Errorf("write %s: %w", path, err)
 		}

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/yankeguo/weft/internal/config"
 )
@@ -231,17 +232,24 @@ func (s *FS) Stat(op, rawPath string) (fs.FileInfo, error) {
 	return t.root.Stat(t.rel)
 }
 
-// ReadDir lists directory entries via os.Root.
+// ReadDir lists directory entries via os.Root (non-blocking open prevents FIFO deadlocks).
 func (s *FS) ReadDir(rawPath string) ([]os.DirEntry, error) {
 	t, err := s.resolve("read", rawPath)
 	if err != nil {
 		return nil, err
 	}
-	f, err := t.root.Open(t.rel)
+	f, err := t.root.OpenFile(t.rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", rawPath)
+	}
 	return f.ReadDir(-1)
 }
 
@@ -397,8 +405,9 @@ func (s *FS) WriteFileAtomic(rawPath string, data []byte, perm os.FileMode) erro
 
 // WriteInboundFile safely writes an inbound channel attachment into workspace/<subdir>/
 // using os.OpenRoot confinement, sanitizing the filename to a single path component and
-// avoiding overwrites by appending a numeric suffix if needed. Returns the workspace-relative
-// slash path (e.g. "inbox/report.pdf" or "inbox/report-2.pdf").
+// atomically reserving a unique filename via O_CREATE|O_EXCL (falling back to numeric
+// and then random hex suffixes so concurrent uploads never overwrite each other).
+// Returns the workspace-relative slash path (e.g. "inbox/report.pdf" or "inbox/report-2.pdf").
 func (s *FS) WriteInboundFile(subdir, filename string, data []byte) (string, error) {
 	cleanSub := strings.Trim(path.Clean(strings.ReplaceAll(strings.TrimSpace(subdir), "\\", "/")), "/")
 	if cleanSub == "" || cleanSub == "." || strings.HasPrefix(cleanSub, "..") || strings.Contains(cleanSub, "/../") {
@@ -412,16 +421,102 @@ func (s *FS) WriteInboundFile(subdir, filename string, data []byte) (string, err
 	}
 
 	rel := path.Join(cleanSub, base)
-	for i := 2; i <= 1000; i++ {
-		if _, err := s.Stat("read", filepath.FromSlash(rel)); errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		rel = path.Join(cleanSub, fmt.Sprintf("%s-%d%s", stem, i, ext))
+	err := s.writeFileExclusive(filepath.FromSlash(rel), data, 0o644)
+	if err == nil {
+		return rel, nil
 	}
-	if err := s.WriteFileAtomic(filepath.FromSlash(rel), data, 0o644); err != nil {
+	if !errors.Is(err, os.ErrExist) {
 		return "", err
 	}
-	return rel, nil
+
+	for i := 2; i <= 1000; i++ {
+		rel = path.Join(cleanSub, fmt.Sprintf("%s-%d%s", stem, i, ext))
+		err = s.writeFileExclusive(filepath.FromSlash(rel), data, 0o644)
+		if err == nil {
+			return rel, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	}
+
+	for range 16 {
+		var rnd [4]byte
+		if _, rerr := rand.Read(rnd[:]); rerr != nil {
+			return "", rerr
+		}
+		rel = path.Join(cleanSub, fmt.Sprintf("%s-%s%s", stem, hex.EncodeToString(rnd[:]), ext))
+		err = s.writeFileExclusive(filepath.FromSlash(rel), data, 0o644)
+		if err == nil {
+			return rel, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("failed to allocate unique inbound filename for %q", base)
+}
+
+func (s *FS) writeFileExclusive(rawPath string, data []byte, perm os.FileMode) error {
+	t, err := s.resolve("write", rawPath)
+	if err != nil {
+		return err
+	}
+	if t.rel == "." {
+		return fmt.Errorf("cannot overwrite workspace root directory")
+	}
+	if perm == 0 {
+		perm = 0o644
+	}
+	perm &= 0o777
+	if s.cred.Active {
+		perm &= 0o700
+		if perm == 0 {
+			perm = 0o600
+		}
+	}
+
+	parentRel := filepath.Dir(t.rel)
+	if parentRel != "." && parentRel != "" {
+		if err := s.mkdirAllOwned(t.root, parentRel); err != nil {
+			return err
+		}
+	}
+
+	f, err := t.root.OpenFile(t.rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = t.root.Remove(t.rel)
+		}
+	}()
+
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if s.cred.Active {
+		if err := f.Chown(int(s.cred.UID), int(s.cred.GID)); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func sanitizeInboundFilename(raw string) string {
@@ -439,21 +534,55 @@ func sanitizeInboundFilename(raw string) string {
 		}
 		sb.WriteRune(r)
 	}
-	out := strings.TrimSpace(sb.String())
-	for strings.HasPrefix(out, ".") {
-		out = strings.TrimPrefix(out, ".")
+	out := sb.String()
+	for {
+		next := strings.TrimSpace(out)
+		next = strings.TrimLeft(next, ".")
+		next = strings.TrimSpace(next)
+		if next == out {
+			break
+		}
+		out = next
 	}
 	if out == "" {
 		return "attachment.bin"
 	}
-	if len(out) > 180 {
+	const maxBytes = 180
+	if len(out) > maxBytes {
 		ext := path.Ext(out)
-		if len(ext) > 20 {
+		if len(ext) > 20 || !utf8.ValidString(ext) {
 			ext = ""
 		}
-		out = out[:180-len(ext)] + ext
+		stem := strings.TrimSuffix(out, ext)
+		budget := maxBytes - len(ext)
+		if budget <= 0 {
+			ext = ""
+			budget = maxBytes
+		}
+		truncated := truncateUTF8Bytes(stem, budget)
+		if truncated == "" {
+			truncated = "file"
+		}
+		out = truncated + ext
 	}
 	return out
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		end = i
+	}
+	return s[:end]
 }
 
 func (s *FS) mkdirAllOwned(root *os.Root, relDir string) error {

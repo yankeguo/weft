@@ -170,10 +170,35 @@ func TestStoreLifecycleAssetsAndLazyHydration(t *testing.T) {
 }
 
 func TestSanitizeUserKey(t *testing.T) {
-	k1 := SanitizeUserKey("feishu", "ou_12345")
-	if k1 != "feishu_ou_12345" || ValidateUser(k1) != nil {
-		t.Fatalf("unexpected clean key: %q", k1)
+	// Clean single-segment and unambiguous multi-segment keys stay unchanged.
+	if k := SanitizeUserKey("cli"); k != "cli" {
+		t.Fatalf("single-segment cli = %q", k)
 	}
+	if k := SanitizeUserKey("feishu", "ou_12345"); k != "feishu_ou_12345" || ValidateUser(k) != nil {
+		t.Fatalf("unexpected clean key: %q", k)
+	}
+	if k := SanitizeUserKey("feishu", "chat", "oc_123"); k != "feishu_chat_oc_123" || ValidateUser(k) != nil {
+		t.Fatalf("unexpected clean group key: %q", k)
+	}
+
+	// Ambiguous multi-segment boundaries MUST hash and NEVER collide.
+	g1 := SanitizeUserKey("feishu", "chat", "oc_123")
+	g2 := SanitizeUserKey("feishu", "chat_oc_123")
+	g3 := SanitizeUserKey("feishu_chat", "oc_123")
+	if g1 == g2 || g1 == g3 || g2 == g3 {
+		t.Fatalf("cross-boundary user key collision: g1=%q g2=%q g3=%q", g1, g2, g3)
+	}
+	a1 := SanitizeUserKey("a", "b_c")
+	a2 := SanitizeUserKey("a_b", "c")
+	if a1 == a2 {
+		t.Fatalf("underscore-in-prefix collision: a1=%q a2=%q", a1, a2)
+	}
+	// Multi-segment ending with _[12hex] must hash so it cannot collide with a hashed key.
+	hexLike := SanitizeUserKey("feishu", "ou_123_0123456789ab")
+	if hexLike == "feishu_ou_123_0123456789ab" || ValidateUser(hexLike) != nil {
+		t.Fatalf("expected hex-like suffix to be hashed, got %q", hexLike)
+	}
+
 	k2 := SanitizeUserKey("corp/feishu", "chat", "oc:abc/def")
 	k3 := SanitizeUserKey("corp/feishu", "chat", "oc_abc_def")
 	if ValidateUser(k2) != nil || ValidateUser(k3) != nil {
@@ -185,5 +210,112 @@ func TestSanitizeUserKey(t *testing.T) {
 	long := SanitizeUserKey("feishu", string(bytes.Repeat([]byte("a"), 200)))
 	if len(long) > 128 || ValidateUser(long) != nil {
 		t.Fatalf("long sanitized key invalid (len=%d): %q", len(long), long)
+	}
+	if def := SanitizeUserKey("", "   "); def != DefaultUser {
+		t.Fatalf("empty parts = %q, want %q", def, DefaultUser)
+	}
+}
+
+func TestLookupUserContextAndUserMeta(t *testing.T) {
+	root := t.TempDir()
+
+	// LookupUserContext must NOT create directories on disk for nonexistent users.
+	if _, ok, err := LookupUserContext(root, "ghost"); err != nil || ok {
+		t.Fatalf("LookupUserContext ghost = (_, %v, %v), want (false, nil)", ok, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "data", "users", "ghost")); !os.IsNotExist(err) {
+		t.Fatalf("LookupUserContext must not create user dir, stat err=%v", err)
+	}
+	if _, _, err := LookupUserContext(root, "../escape"); err == nil {
+		t.Fatal("expected error for invalid user in LookupUserContext")
+	}
+
+	// After ResolveUserContext + SaveUserMeta, LookupUserContext finds workspace & meta.
+	uctx, err := ResolveUserContext(root, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveUserMeta(uctx.UserDir, UserMeta{User: "alice", DisplayName: "Alice", Channel: "feishu"}); err != nil {
+		t.Fatalf("SaveUserMeta: %v", err)
+	}
+	metaInfo, err := os.Stat(filepath.Join(uctx.UserDir, "user.yaml"))
+	if err != nil || metaInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("user.yaml mode = %v (err=%v), want 0600", metaInfo, err)
+	}
+
+	looked, ok, err := LookupUserContext(root, "alice")
+	if err != nil || !ok || looked.Meta.DisplayName != "Alice" || looked.WorkDir != uctx.WorkDir {
+		t.Fatalf("LookupUserContext alice = (%+v, %v, %v)", looked, ok, err)
+	}
+
+	// Symlinked user.yaml must be rejected.
+	_ = os.Remove(filepath.Join(uctx.UserDir, "user.yaml"))
+	if err := os.Symlink("/etc/hosts", filepath.Join(uctx.UserDir, "user.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadUserMeta(uctx.UserDir); err == nil {
+		t.Fatal("expected LoadUserMeta to reject symlinked user.yaml")
+	}
+}
+
+func TestStoreTruncatedTrailingLineAndLockCleanup(t *testing.T) {
+	root := t.TempDir()
+	store := NewStore(root)
+
+	uctx, err := ResolveUserContext(root, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := store.Create(uctx, Meta{Agent: "default", Model: "m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendMessage(sess, llm.Message{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart("hello")}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate crash mid-append: partial JSON line without trailing '\n'.
+	f, err := os.OpenFile(sess.LogPath(), os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"type":"message","message":{"role":"assistant"`)
+	_ = f.Close()
+
+	loaded, err := store.Load("alice", sess.Meta.ID)
+	if err != nil {
+		t.Fatalf("Load should tolerate truncated trailing line: %v", err)
+	}
+	if len(loaded.Messages) != 1 || loaded.Messages[0].TextContent() != "hello" {
+		t.Fatalf("unexpected loaded messages: %+v", loaded.Messages)
+	}
+	latest, err := store.Latest("alice")
+	if err != nil || latest.Meta.ID != sess.Meta.ID {
+		t.Fatalf("Latest failed: (%+v, %v)", latest, err)
+	}
+	users, err := store.ListUsers()
+	if err != nil || len(users) != 1 || users[0] != "alice" {
+		t.Fatalf("ListUsers = (%v, %v), want [alice]", users, err)
+	}
+
+	// Mid-file corruption (terminated with '\n') MUST still fail Load.
+	f2, err := os.OpenFile(sess.LogPath(), os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f2.WriteString("\n" + `{"type":"usage","usage":{"input_tokens":1}}` + "\n")
+	_ = f2.Close()
+	if _, err := store.Load("alice", sess.Meta.ID); err == nil {
+		t.Fatal("expected error for mid-file corrupt JSONL line")
+	}
+
+	// Ref-counted Store.Lock drains locks map cleanly.
+	unlock := store.Lock("alice", sess.Meta.ID)
+	unlock()
+	store.mu.Lock()
+	remaining := len(store.locks)
+	store.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("Store.locks leaked %d entries after unlock", remaining)
 	}
 }

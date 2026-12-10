@@ -20,10 +20,12 @@ var ReservedSandboxEnvKeys = map[string]bool{
 	"XDG_CACHE_HOME":  true,
 	"XDG_CONFIG_HOME": true,
 	"XDG_DATA_HOME":   true,
+	"XDG_RUNTIME_DIR": true,
+	"XDG_STATE_HOME":  true,
 }
 
-// BlockedDangerousEnvKeys are dynamic-linker or shell-startup injection variables
-// that may never be set via WEFT_BASH_ENV_PASS or per-user /set variables.
+// BlockedDangerousEnvKeys are dynamic-linker, shell-startup, or interpreter-injection
+// variables that may never be set via WEFT_BASH_ENV_PASS or per-user /set variables.
 var BlockedDangerousEnvKeys = map[string]bool{
 	"LD_PRELOAD":            true,
 	"LD_LIBRARY_PATH":       true,
@@ -37,6 +39,22 @@ var BlockedDangerousEnvKeys = map[string]bool{
 	"IFS":                   true,
 	"CDPATH":                true,
 	"GCONV_PATH":            true,
+	"SHELLOPTS":             true,
+	"BASHOPTS":              true,
+	"PS4":                   true,
+	"PROMPT_COMMAND":        true,
+	"ZDOTDIR":               true,
+	"PYTHONSTARTUP":         true,
+	"NODE_OPTIONS":          true,
+	"PERL5OPT":              true,
+	"RUBYOPT":               true,
+	"JAVA_TOOL_OPTIONS":     true,
+	"_JAVA_OPTIONS":         true,
+	"JDK_JAVA_OPTIONS":      true,
+	"GLIBC_TUNABLES":        true,
+	"HOSTALIASES":           true,
+	"LOCPATH":               true,
+	"NLSPATH":               true,
 }
 
 // IsReservedOrBlockedEnvKey reports whether key is reserved by the sandbox,
@@ -48,8 +66,8 @@ func IsReservedOrBlockedEnvKey(key string) bool {
 	if ReservedSandboxEnvKeys[key] || BlockedDangerousEnvKeys[key] || strings.HasPrefix(key, "WEFT_") {
 		return true
 	}
-	// Also block any LD_* or DYLD_* dynamic loader variables generically.
-	if strings.HasPrefix(key, "LD_") || strings.HasPrefix(key, "DYLD_") {
+	// Also block any LD_*, DYLD_* dynamic loader variables and exported bash functions.
+	if strings.HasPrefix(key, "LD_") || strings.HasPrefix(key, "DYLD_") || strings.HasPrefix(key, "BASH_FUNC_") {
 		return true
 	}
 	return false
@@ -79,10 +97,12 @@ func ValidateUserEnvKey(key string) error {
 }
 
 // ExpandUserTemplate expands both ${VAR} (including ${VAR:-default} / ${VAR-default})
-// and bare $VAR placeholders against userEnv (highest precedence) with fallback to
-// sysLookup (OS env > ./.env).
+// and bare $VAR placeholders against userEnv (for declared keys only, highest precedence)
+// with fallback to sysLookup (OS env > ./.env).
 //
-// Bare $VAR expansion is restricted to names present in declared or userEnv so
+// userEnv is consulted ONLY when declared[name] is true (and non-empty), preventing
+// per-user variables from hijacking undeclared system placeholders or leaking across
+// servers. Bare $VAR expansion is likewise restricted to names present in declared so
 // unrelated literals containing '$' (such as passwords or prices) are preserved.
 // Escaped "$$" becomes a single literal "$". Missing variables without defaults
 // are returned in missing (deduplicated in encounter order) and expand to "".
@@ -96,8 +116,8 @@ func ExpandUserTemplate(
 		return input, nil
 	}
 	lookup := func(name string) (string, bool) {
-		if userEnv != nil {
-			if v, ok := userEnv[name]; ok {
+		if declared[name] && userEnv != nil {
+			if v, ok := userEnv[name]; ok && v != "" {
 				return v, true
 			}
 		}
@@ -150,8 +170,7 @@ func ExpandUserTemplate(
 				j++
 			}
 			name := input[i+1 : j]
-			_, inUser := userEnv[name]
-			if declared[name] || inUser {
+			if declared[name] {
 				if val, ok := lookup(name); ok {
 					out.WriteString(val)
 				} else {

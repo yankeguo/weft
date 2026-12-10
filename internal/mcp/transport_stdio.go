@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,10 +68,8 @@ func newStdioTransport(cfg *config.MCPServerConfig, iso *sandbox.UserIsolation, 
 	}
 
 	cmd := exec.Command(commandPath, cfg.Args...)
-	sandbox.ConfigureCmd(cmd, iso, effectiveWorkDir)
-	if len(cfg.Env) > 0 {
-		cmd.Env = mergeEnvVars(cmd.Env, cfg.Env)
-	}
+	cmd.Dir = effectiveWorkDir
+	sandbox.ConfigureMCPCmd(cmd, iso, cfg.Env)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -370,37 +367,6 @@ func (t *stdioTransport) Close() error {
 		}
 	})
 	return nil
-}
-
-func mergeEnvVars(base []string, extra map[string]string) []string {
-	merged := make(map[string]string, len(base)+len(extra))
-	order := make([]string, 0, len(base)+len(extra))
-	for _, entry := range base {
-		k, v, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		if _, exists := merged[k]; !exists {
-			order = append(order, k)
-		}
-		merged[k] = v
-	}
-	extraKeys := make([]string, 0, len(extra))
-	for k := range extra {
-		extraKeys = append(extraKeys, k)
-	}
-	slices.Sort(extraKeys)
-	for _, k := range extraKeys {
-		if _, exists := merged[k]; !exists {
-			order = append(order, k)
-		}
-		merged[k] = extra[k]
-	}
-	out := make([]string, 0, len(order))
-	for _, k := range order {
-		out = append(out, k+"="+merged[k])
-	}
-	return out
 }
 
 type tailRingBuffer struct {

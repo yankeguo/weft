@@ -193,6 +193,39 @@ func HardenRoot(rootDir string) error {
 		return err
 	}
 
+	// Sweep pre-existing per-user directories under data/users/ so migrated/host-mounted
+	// directories (e.g. data/users/cli/) are never world-accessible before that user runs PrepareUser.
+	if entries, rerr := os.ReadDir(usersDir); rerr == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			full := filepath.Join(usersDir, name)
+			if strings.HasPrefix(name, ".prepare-") && strings.HasSuffix(name, ".lock") {
+				if err := tightenIfExists(full, 0o600, 0, 0); err != nil {
+					return err
+				}
+				continue
+			}
+			if !entry.IsDir() || session.ValidateUser(name) != nil {
+				continue
+			}
+			if info, serr := os.Lstat(full); serr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+				if perm := info.Mode().Perm(); perm&0o007 != 0 {
+					if err := chmodVerifyROFS(full, perm&^0o007, 0o007); err != nil {
+						return err
+					}
+				}
+			}
+			for _, f := range []string{"env.json", ".env.lock", "user.yaml", ".user.lock", ".history"} {
+				if err := tightenIfExists(filepath.Join(full, f), 0o600, 0, 0); err != nil {
+					return err
+				}
+			}
+			if err := tightenIfExists(filepath.Join(full, "sessions"), 0o700, 0, 0); err != nil {
+				return err
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -259,6 +292,15 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 		return nil, fmt.Errorf("allocate UID for user %q: %w", uctx.User, err)
 	}
 
+	// Serialize per-user hardening and directory adoption to prevent TOCTOU races across concurrent startups.
+	userLockPath := filepath.Join(session.UsersRoot(absRoot), ".prepare-"+uctx.User+".lock")
+	unlockUser, err := lockFile(userLockPath)
+	if err != nil {
+		return nil, fmt.Errorf("lock user prepare %q: %w", uctx.User, err)
+	}
+	_ = os.Chmod(userLockPath, 0o600)
+	defer unlockUser()
+
 	// User container dir: 0710 root:<user-gid> (rwx--x---).
 	// Only this user's GID (and root) can traverse into workspace/home/tmp, and
 	// because root owns UserDir the user cannot weaken permissions or list/modify
@@ -270,14 +312,10 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 	if err := chmodVerifyROFS(uctx.UserDir, 0o710, 0o007); err != nil {
 		return nil, err
 	}
-	if err := tightenIfExists(filepath.Join(uctx.UserDir, "user.yaml"), 0o600, 0, 0); err != nil {
-		return nil, err
-	}
-	if err := tightenIfExists(filepath.Join(uctx.UserDir, "env.json"), 0o600, 0, 0); err != nil {
-		return nil, err
-	}
-	if err := tightenIfExists(filepath.Join(uctx.UserDir, ".history"), 0o600, 0, 0); err != nil {
-		return nil, err
+	for _, f := range []string{"user.yaml", ".user.lock", "env.json", ".env.lock", ".history"} {
+		if err := tightenIfExists(filepath.Join(uctx.UserDir, f), 0o600, 0, 0); err != nil {
+			return nil, err
+		}
 	}
 
 	// Sessions directory is strictly root-only (0700 0:0) so user bash cannot tamper with logs.
@@ -289,13 +327,6 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 	}
 	if err := chmodVerifyROFS(uctx.SessionsDir, 0o700, 0o077); err != nil {
 		return nil, err
-	}
-
-	// Serialize per-user directory adoption to prevent TOCTOU races across concurrent startups.
-	userLockPath := filepath.Join(session.UsersRoot(absRoot), ".prepare-"+uctx.User+".lock")
-	if unlockUser, lerr := lockFile(userLockPath); lerr == nil {
-		_ = os.Chmod(userLockPath, 0o600)
-		defer unlockUser()
 	}
 
 	// User-owned private directories: 0700 uid:uid.
@@ -327,7 +358,8 @@ func adoptUserOwnedDir(dir string, uid uint32) error {
 		curUID = st.Uid
 	}
 
-	if curUID == 0 {
+	if curUID != uid {
+		adoptHostUID := curUID != 0 && (curUID < BaseUID || curUID > MaxUID)
 		root, err := os.OpenRoot(dir)
 		if err != nil {
 			return fmt.Errorf("open root %s: %w", dir, err)
@@ -341,7 +373,7 @@ func adoptUserOwnedDir(dir string, uid uint32) error {
 			if err != nil {
 				return nil
 			}
-			if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid == 0 {
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && (st.Uid == 0 || (adoptHostUID && st.Uid == curUID)) {
 				_ = root.Lchown(rel, int(uid), int(uid))
 			}
 			return nil

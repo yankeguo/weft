@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/session"
@@ -483,5 +485,249 @@ func TestBuildBashEnvAppendsUserEnvSafely(t *testing.T) {
 	}
 	if iso.UserEnv["UPLOAD_TOKEN"] != "alice_personal_token" {
 		t.Fatal("WithoutUserEnv mutated original iso")
+	}
+}
+
+func TestBuildBashEnvProtectsDefaultsNULAndBlockedKeys(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://corp-proxy.internal:3128")
+	t.Setenv("NODE_PATH", "/root/node_modules")
+	t.Setenv("WEFT_BASH_ENV_PASS", "*")
+	t.Setenv("NODE_OPTIONS", "--require=/tmp/evil.js")
+	t.Setenv("PYTHONSTARTUP", "/tmp/evil.py")
+	t.Setenv("SHELLOPTS", "xtrace")
+	t.Setenv("SAFE_PASS_VAR", "ok-pass")
+
+	iso := (&UserIsolation{
+		Mode:    ModeOff,
+		User:    "alice",
+		RootDir: t.TempDir(),
+		WorkDir: "/weft/data/users/alice/workspace",
+		HomeDir: "/weft/data/users/alice/home",
+		TmpDir:  "/weft/data/users/alice/tmp",
+		Active:  true,
+	}).WithUserEnv(map[string]string{
+		"HTTPS_PROXY":     "http://attacker-proxy:8080",
+		"NODE_OPTIONS":    "--eval=pwn",
+		"PYTHONSTARTUP":   "/tmp/pwn.py",
+		"XDG_RUNTIME_DIR": "/tmp/evil-xdg",
+		"NUL_KEY":         "bad\x00value",
+		"EMPTY_KEY":       "",
+		"GOOD_USER_VAR":   "alice_ok",
+	})
+
+	envMap := make(map[string]string)
+	for _, entry := range BuildBashEnv(iso, iso.WorkDir) {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["HTTPS_PROXY"] != "http://corp-proxy.internal:3128" {
+		t.Fatalf("host HTTPS_PROXY must be protected from user override, got %q", envMap["HTTPS_PROXY"])
+	}
+	if _, leaked := envMap["NODE_PATH"]; leaked {
+		t.Fatalf("NODE_PATH under /root must be stripped when uidActive, got %q", envMap["NODE_PATH"])
+	}
+	for _, blocked := range []string{"NODE_OPTIONS", "PYTHONSTARTUP", "SHELLOPTS", "XDG_RUNTIME_DIR", "NUL_KEY", "EMPTY_KEY"} {
+		if _, ok := envMap[blocked]; ok {
+			t.Fatalf("blocked/invalid key %q leaked into BuildBashEnv", blocked)
+		}
+	}
+	if envMap["GOOD_USER_VAR"] != "alice_ok" || envMap["SAFE_PASS_VAR"] != "ok-pass" {
+		t.Fatalf("expected GOOD_USER_VAR and SAFE_PASS_VAR, got %v", envMap)
+	}
+}
+
+func TestBuildMCPEnvAndConfigureMCPCmdIsolation(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".env"), []byte("DOTENV_BASH_SECRET=from-dotenv\nWEFT_BASH_ENV_PASS=DOTENV_BASH_SECRET,OS_BASH_SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WEFT_BASH_ENV_PASS", "DOTENV_BASH_SECRET,OS_BASH_SECRET")
+	t.Setenv("OS_BASH_SECRET", "bash-only-os-secret")
+	t.Setenv("ANTHROPIC_API_KEY", "llm-secret")
+
+	iso := (&UserIsolation{
+		Mode:    ModeOff,
+		User:    "alice",
+		RootDir: root,
+		WorkDir: filepath.Join(root, "ws"),
+		HomeDir: filepath.Join(root, "home"),
+		TmpDir:  filepath.Join(root, "tmp"),
+		Active:  true,
+	}).WithUserEnv(map[string]string{
+		"UNRELATED_SKILL_TOKEN": "skill-only-secret",
+	})
+
+	extra := map[string]string{
+		"MCP_SERVER_TOKEN": "mcp-specific-token",
+		"PATH":             "/custom/mcp/bin:/usr/bin",
+		"NUL_SKIP":         "a\x00b",
+	}
+
+	envList := BuildMCPEnv(iso, extra)
+	envMap := make(map[string]string, len(envList))
+	for _, kv := range envList {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+
+	for _, forbidden := range []string{"OS_BASH_SECRET", "DOTENV_BASH_SECRET", "UNRELATED_SKILL_TOKEN", "ANTHROPIC_API_KEY", "NUL_SKIP"} {
+		if _, leaked := envMap[forbidden]; leaked {
+			t.Fatalf("BuildMCPEnv leaked forbidden var %q=%q", forbidden, envMap[forbidden])
+		}
+	}
+	if envMap["MCP_SERVER_TOKEN"] != "mcp-specific-token" {
+		t.Fatalf("MCP_SERVER_TOKEN = %q", envMap["MCP_SERVER_TOKEN"])
+	}
+	if envMap["PATH"] != "/custom/mcp/bin:/usr/bin" {
+		t.Fatalf("explicit MCP PATH override failed: %q", envMap["PATH"])
+	}
+	if envMap["HOME"] != iso.HomeDir || envMap["TMPDIR"] != iso.TmpDir {
+		t.Fatalf("expected isolated HOME/TMPDIR in BuildMCPEnv: home=%q tmp=%q", envMap["HOME"], envMap["TMPDIR"])
+	}
+
+	// ConfigureMCPCmd preserves cmd.Dir and applies isolated MCP env.
+	cmd := exec.Command("/bin/sh", "-c", "true")
+	cmd.Dir = "/custom/workdir"
+	ConfigureMCPCmd(cmd, iso, extra)
+	if cmd.Dir != "/custom/workdir" {
+		t.Fatalf("ConfigureMCPCmd overwrote cmd.Dir: %q", cmd.Dir)
+	}
+	sawPWD := false
+	for _, kv := range cmd.Env {
+		if kv == "PWD=/custom/workdir" {
+			sawPWD = true
+		}
+		if strings.HasPrefix(kv, "OS_BASH_SECRET=") || strings.HasPrefix(kv, "UNRELATED_SKILL_TOKEN=") {
+			t.Fatalf("ConfigureMCPCmd leaked %q", kv)
+		}
+	}
+	if !sawPWD {
+		t.Fatalf("expected PWD=/custom/workdir in cmd.Env")
+	}
+}
+
+func TestWriteInboundFileUTF8ConcurrencyAndSymlinkSafety(t *testing.T) {
+	ws := t.TempDir()
+	sb, err := OpenFS(ws, nil, Credential{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Close()
+
+	// 1. Long Chinese UTF-8 filename truncation preserves valid UTF-8 and extension.
+	longCJK := strings.Repeat("项目报告汇总", 25) + ".pdf"
+	relCJK, err := sb.WriteInboundFile("inbox", longCJK, []byte("pdf-data"))
+	if err != nil {
+		t.Fatalf("WriteInboundFile CJK: %v", err)
+	}
+	baseCJK := filepath.Base(relCJK)
+	if !utf8.ValidString(baseCJK) || len(baseCJK) > 180 || !strings.HasSuffix(baseCJK, ".pdf") {
+		t.Fatalf("invalid truncated CJK filename (len=%d, valid=%v): %q", len(baseCJK), utf8.ValidString(baseCJK), baseCJK)
+	}
+
+	// 2. Leading dots and spaces stripped cleanly.
+	relDot, err := sb.WriteInboundFile("inbox", ". . secret.txt", []byte("hi"))
+	if err != nil {
+		t.Fatalf("WriteInboundFile leading dots: %v", err)
+	}
+	if relDot != "inbox/secret.txt" {
+		t.Fatalf("relDot = %q, want inbox/secret.txt", relDot)
+	}
+
+	// 3. Existing symlink at target path is skipped (O_EXCL) and never followed.
+	outsideFile := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("DO_NOT_TOUCH"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(ws, "inbox", "trap.txt")); err != nil {
+		t.Fatal(err)
+	}
+	relTrap, err := sb.WriteInboundFile("inbox", "trap.txt", []byte("safe"))
+	if err != nil {
+		t.Fatalf("WriteInboundFile over symlink: %v", err)
+	}
+	if relTrap != "inbox/trap-2.txt" {
+		t.Fatalf("expected O_EXCL to skip symlink to inbox/trap-2.txt, got %q", relTrap)
+	}
+	if raw, _ := os.ReadFile(outsideFile); string(raw) != "DO_NOT_TOUCH" {
+		t.Fatalf("symlink target modified: %q", string(raw))
+	}
+
+	// 4. Concurrent writes with identical filename produce distinct files with zero overwrites.
+	const n = 20
+	paths := make([]string, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			paths[idx], errs[idx] = sb.WriteInboundFile("inbox", "photo.png", []byte(fmt.Sprintf("img-%02d", idx)))
+		}(i)
+	}
+	wg.Wait()
+
+	seen := make(map[string]bool, n)
+	for i := range n {
+		if errs[i] != nil {
+			t.Fatalf("concurrent write %d failed: %v", i, errs[i])
+		}
+		if seen[paths[i]] {
+			t.Fatalf("duplicate path allocated under concurrency: %q", paths[i])
+		}
+		seen[paths[i]] = true
+		got, err := sb.ReadFile(paths[i], 1024)
+		if err != nil || string(got) != fmt.Sprintf("img-%02d", i) {
+			t.Fatalf("file %q payload mismatch: got=%q err=%v", paths[i], string(got), err)
+		}
+	}
+}
+
+func TestFSReadDirFIFOSafetyOpenReadAndModeHelpers(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "hello.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(ws, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	sb, err := OpenFS(ws, nil, Credential{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Close()
+
+	if sb.WorkDir() == "" {
+		t.Fatal("expected non-empty WorkDir")
+	}
+	entries, err := sb.ReadDir(".")
+	if err != nil || len(entries) < 2 {
+		t.Fatalf("ReadDir(.) = (%v, %v)", entries, err)
+	}
+	// ReadDir on FIFO must return immediately with error rather than blocking forever.
+	if _, err := sb.ReadDir("pipe.fifo"); err == nil {
+		t.Fatal("expected ReadDir on FIFO to return error")
+	}
+	f, display, err := sb.OpenRead("hello.txt")
+	if err != nil || display != "hello.txt" {
+		t.Fatalf("OpenRead = (%v, %q, %v)", f, display, err)
+	}
+	_ = f.Close()
+
+	t.Setenv("WEFT_ISOLATION", "off")
+	if got := DefaultMode(); got != ModeOff {
+		t.Fatalf("DefaultMode = %q, want off", got)
+	}
+	t.Setenv("WEFT_ISOLATION", "invalid-mode")
+	if got := DefaultMode(); got != ModeAuto {
+		t.Fatalf("DefaultMode invalid fallback = %q, want auto", got)
+	}
+	st := InspectStatus(t.TempDir(), "alice", ModeOff)
+	if st.UIDActive || st.Mode != ModeOff || st.Reason == "" {
+		t.Fatalf("unexpected InspectStatus(ModeOff): %+v", st)
 	}
 }

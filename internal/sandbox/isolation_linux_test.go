@@ -87,9 +87,33 @@ func TestLinuxMultiUIDAdversarialIsolation(t *testing.T) {
 		t.Fatalf("ResolveUserContext(bob): %v", err)
 	}
 
-	// Pre-populate a root-owned file in Bob's workspace before PrepareUser to verify safe adoption.
+	// Pre-populate a root-owned file in Bob's workspace before PrepareUser to verify safe adoption,
+	// plus per-user env.json, data/channels state, and a pre-existing un-prepared user "charlie"
+	// with loose host permissions (0755/0644) to verify HardenRoot sweeps existing data/users/*.
 	bobSecretPath := filepath.Join(bobCtx.WorkspaceDir, "secret.txt")
 	if err := os.WriteFile(bobSecretPath, []byte("BOB_CONFIDENTIAL_42\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SetUserEnv(aliceCtx.UserDir, "ALICE_PRIVATE_TOKEN", "alice-env-json-secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.SetUserEnv(bobCtx.UserDir, "BOB_PRIVATE_TOKEN", "bob-env-json-secret"); err != nil {
+		t.Fatal(err)
+	}
+	channelsDataPath := filepath.Join(rootDir, "data", "channels", "feishu", "threads.json")
+	if err := os.MkdirAll(filepath.Dir(channelsDataPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(channelsDataPath, []byte(`{"secret":"chan"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	charlieDir := filepath.Join(rootDir, "data", "users", "charlie")
+	charlieEnvPath := filepath.Join(charlieDir, "env.json")
+	if err := os.MkdirAll(filepath.Join(charlieDir, "workspace"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(charlieDir, 0o755)
+	if err := os.WriteFile(charlieEnvPath, []byte(`{"vars":{"CHARLIE_TOK":"charlie-secret"}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -190,6 +214,10 @@ func TestLinuxMultiUIDAdversarialIsolation(t *testing.T) {
 		{"read agents", fmt.Sprintf("cat %q", filepath.Join(rootDir, "agents", "default.md"))},
 		{"read uidmap", fmt.Sprintf("cat %q", sandbox.UIDMapPath(rootDir))},
 		{"read own session log", fmt.Sprintf("cat %q", aliceSess.LogPath())},
+		{"read own env.json", fmt.Sprintf("cat %q", session.UserEnvPath(aliceCtx.UserDir))},
+		{"read bob env.json", fmt.Sprintf("cat %q", session.UserEnvPath(bobCtx.UserDir))},
+		{"read un-prepared charlie env.json", fmt.Sprintf("cat %q", charlieEnvPath)},
+		{"read data/channels state", fmt.Sprintf("cat %q", channelsDataPath)},
 		{"read weft parent /proc/environ", fmt.Sprintf("cat /proc/%d/environ", os.Getpid())},
 		{"list skills dir", fmt.Sprintf("ls %q", filepath.Join(rootDir, "skills"))},
 		{"modify public skill", fmt.Sprintf("echo pwn >> %q", filepath.Join(publicSkillDir, "SKILL.md"))},

@@ -1021,4 +1021,454 @@ func TestManagerPerUserEnvHTTPHeaderAndStdioIsolation(t *testing.T) {
 	if initCounter.Load() != 2 {
 		t.Fatalf("expected 2 HTTP inits after token rotation, got %d", initCounter.Load())
 	}
+
+	// Verify Snapshot and CloseUser work cleanly.
+	snap := mgr.Snapshot("alice", "s1")
+	if !snap["remote"].Connected || snap["remote"].ToolCount != 1 {
+		t.Fatalf("unexpected Snapshot for alice: %+v", snap)
+	}
+	if err := mgr.CloseUser("alice"); err != nil {
+		t.Fatalf("CloseUser: %v", err)
+	}
+	if snapAfter := mgr.Snapshot("alice", "s1"); len(snapAfter) != 0 {
+		t.Fatalf("expected empty Snapshot after CloseUser, got %+v", snapAfter)
+	}
+}
+
+func TestStdioMCPDoesNotInheritBashEnvPass(t *testing.T) {
+	t.Setenv("WEFT_BASH_ENV_PASS", "BASH_ONLY_SECRET")
+	t.Setenv("BASH_ONLY_SECRET", "top_secret_bash_only")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.MCPServerConfig{
+		Name:      "local-isolated",
+		Transport: config.MCPTransportStdio,
+		Enabled:   true,
+		Timeout:   10 * time.Second,
+		Command:   exe,
+		Args:      []string{"-test.run=TestHelperStdioMCPServer"},
+		Env:       map[string]string{"GO_WANT_MCP_STDIO_HELPER": "1", "CUSTOM_MCP_TOKEN": "ok-mcp"},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	iso := (&sandbox.UserIsolation{
+		Mode:    sandbox.ModeOff,
+		User:    "alice",
+		RootDir: t.TempDir(),
+		WorkDir: t.TempDir(),
+	}).WithUserEnv(map[string]string{
+		"SKILL_ONLY_SECRET": "must_not_leak_to_mcp",
+	})
+
+	client, err := Connect(ctx, cfg, ConnectOptions{Isolation: iso, WorkDir: iso.WorkDir})
+	if err != nil {
+		t.Fatalf("Connect stdio: %v", err)
+	}
+	defer client.Close()
+
+	var echoSpec ToolSpec
+	for _, s := range client.Tools() {
+		if s.Name == "echo_env" {
+			echoSpec = s
+		}
+	}
+	rt := NewRemoteTool(client, echoSpec)
+
+	res1, err := rt.Execute(ctx, &tools.ExecContext{}, json.RawMessage(`{"msg":"check","var":"BASH_ONLY_SECRET"}`))
+	if err != nil || res1.IsError {
+		t.Fatalf("echo_env BASH_ONLY_SECRET failed: err=%v res=%+v", err, res1)
+	}
+	if strings.Contains(res1.Parts[0].Text, "top_secret_bash_only") {
+		t.Fatalf("SECURITY BREACH: stdio MCP inherited WEFT_BASH_ENV_PASS secret: %q", res1.Parts[0].Text)
+	}
+
+	res2, err := rt.Execute(ctx, &tools.ExecContext{}, json.RawMessage(`{"msg":"check","var":"SKILL_ONLY_SECRET"}`))
+	if err != nil || res2.IsError {
+		t.Fatalf("echo_env SKILL_ONLY_SECRET failed: err=%v res=%+v", err, res2)
+	}
+	if strings.Contains(res2.Parts[0].Text, "must_not_leak_to_mcp") {
+		t.Fatalf("SECURITY BREACH: stdio MCP inherited unscoped UserEnv secret: %q", res2.Parts[0].Text)
+	}
+}
+
+func TestManagerInFlightCloseUserAndFingerprintMismatch(t *testing.T) {
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var initCount atomic.Int32
+	var deletedCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deletedCount.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "notifications/initialized" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			n := initCount.Add(1)
+			if n == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+			w.Header().Set("Mcp-Session-Id", fmt.Sprintf("sid-%d", n))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": DefaultProtocolVersion,
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]any{"name": "inflight-test", "version": "1.0"},
+				},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{{"name": "whoami", "inputSchema": map[string]any{"type": "object"}}},
+				},
+			})
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": r.Header.Get("Authorization")}},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &config.MCPServerConfig{
+		Name:       "remote",
+		Transport:  config.MCPTransportStreamableHTTP,
+		Enabled:    true,
+		Timeout:    5 * time.Second,
+		URL:        srv.URL,
+		RawURL:     srv.URL,
+		RawHeaders: map[string]string{"Authorization": "Bearer $TOK"},
+		UserEnv:    []config.UserEnvSpec{{Name: "TOK", Required: true, Secret: true}},
+	}
+
+	mgr := NewManager(srv.Client(), "test")
+	defer mgr.Close()
+	ctx := context.Background()
+	wd := t.TempDir()
+
+	// 1. In-flight connect invalidated by CloseUser must NOT populate cache and must close stale session.
+	res1Ch := make(chan *PrepareResult, 1)
+	go func() {
+		res, _ := mgr.PrepareToolsWithEnv(ctx, []*config.MCPServerConfig{cfg}, nil, "alice", "s1", wd, map[string]string{"TOK": "v1"}, nil)
+		res1Ch <- res
+	}()
+
+	<-firstEntered
+	if err := mgr.CloseUser("alice"); err != nil {
+		t.Fatalf("CloseUser: %v", err)
+	}
+	close(releaseFirst)
+
+	res1 := <-res1Ch
+	if res1 == nil || len(res1.Tools) != 0 || res1.Failed["remote"] == nil {
+		t.Fatalf("expected invalidated in-flight connect to fail cleanly, got %+v", res1)
+	}
+	if snap := mgr.Snapshot("alice", "s1"); len(snap) != 0 {
+		t.Fatalf("revoked in-flight client resurrected into cache: %+v", snap)
+	}
+	if deletedCount.Load() != 1 {
+		t.Fatalf("expected stale in-flight HTTP session to be closed (DELETE=1), got %d", deletedCount.Load())
+	}
+
+	// 2. Concurrent coalescing with mismatched envFingerprint must NEVER hand v1 client to v2 caller.
+	initCount.Store(0)
+	firstEntered = make(chan struct{})
+	releaseFirst = make(chan struct{})
+
+	var wg sync.WaitGroup
+	var p1, p2 *PrepareResult
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		p1, _ = mgr.PrepareToolsWithEnv(ctx, []*config.MCPServerConfig{cfg}, nil, "bob", "s1", wd, map[string]string{"TOK": "bob_v1"}, nil)
+	}()
+	<-firstEntered
+	go func() {
+		defer wg.Done()
+		p2, _ = mgr.PrepareToolsWithEnv(ctx, []*config.MCPServerConfig{cfg}, nil, "bob", "s1", wd, map[string]string{"TOK": "bob_v2"}, nil)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(releaseFirst)
+	wg.Wait()
+
+	if p1 == nil || p2 == nil || len(p2.Tools) != 1 {
+		t.Fatalf("expected p2 to connect with v2, got p1=%+v p2=%+v", p1, p2)
+	}
+	callRes, err := p2.Tools[0].Execute(ctx, &tools.ExecContext{}, json.RawMessage(`{}`))
+	if err != nil || callRes.IsError || callRes.Parts[0].Text != "Bearer bob_v2" {
+		t.Fatalf("v2 caller got stale token! err=%v res=%+v", err, callRes)
+	}
+}
+
+func TestPrepareToolsWithEnvPerServerFailureIsolationAndConnectOne(t *testing.T) {
+	goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "notifications/initialized" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": DefaultProtocolVersion,
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]any{"name": "good", "version": "1.0"},
+				},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{{"name": "ok_tool", "description": "Works", "inputSchema": map[string]any{"type": "object"}}},
+				},
+			})
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": r.Header.Get("Authorization")}}},
+			})
+		}
+	}))
+	defer goodSrv.Close()
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer badSrv.Close()
+
+	goodCfg := &config.MCPServerConfig{
+		Name:      "good",
+		Transport: config.MCPTransportStreamableHTTP,
+		Enabled:   true,
+		URL:       goodSrv.URL,
+		RawURL:    goodSrv.URL,
+	}
+	badCfg := &config.MCPServerConfig{
+		Name:      "bad",
+		Transport: config.MCPTransportStreamableHTTP,
+		Enabled:   true,
+		URL:       badSrv.URL,
+		RawURL:    badSrv.URL,
+	}
+
+	mgr := NewManager(goodSrv.Client(), "test")
+	defer mgr.Close()
+	ctx := context.Background()
+	wd := t.TempDir()
+
+	// PrepareToolsWithEnv isolates badCfg into Failed while returning goodCfg's tools.
+	res, err := mgr.PrepareToolsWithEnv(ctx, []*config.MCPServerConfig{goodCfg, badCfg}, nil, "alice", "s1", wd, nil, nil)
+	if err != nil {
+		t.Fatalf("PrepareToolsWithEnv should isolate per-server failures, got fatal err: %v", err)
+	}
+	if len(res.Tools) != 1 || res.Tools[0].Name() != "mcp__good__ok_tool" {
+		t.Fatalf("expected healthy server tools, got %+v", res.Tools)
+	}
+	if res.Failed["bad"] == nil {
+		t.Fatalf("expected bad server recorded in res.Failed, got %+v", res.Failed)
+	}
+
+	// PrepareTools keeps backward-compatible error return when any server fails.
+	if _, _, err := mgr.PrepareTools(ctx, []*config.MCPServerConfig{goodCfg, badCfg}, nil, "alice", "s1", wd); err == nil {
+		t.Fatal("expected legacy PrepareTools to return error when a server fails")
+	}
+
+	// ConnectOne + direct Connect with UserEnv.
+	authCfg := &config.MCPServerConfig{
+		Name:       "auth-srv",
+		Transport:  config.MCPTransportStreamableHTTP,
+		Enabled:    true,
+		URL:        goodSrv.URL,
+		RawURL:     goodSrv.URL,
+		RawHeaders: map[string]string{"Authorization": "Bearer $MY_TOK"},
+		UserEnv:    []config.UserEnvSpec{{Name: "MY_TOK", Hint: "get key", Required: true, Secret: true}},
+	}
+	if _, err := ConnectOne(ctx, authCfg, ConnectOptions{HTTPClient: goodSrv.Client()}); err == nil || !strings.Contains(err.Error(), "MY_TOK") {
+		t.Fatalf("expected missing user_env error from ConnectOne, got %v", err)
+	}
+	c1, err := ConnectOne(ctx, authCfg, ConnectOptions{HTTPClient: goodSrv.Client(), UserEnv: map[string]string{"MY_TOK": "tok-one"}})
+	if err != nil {
+		t.Fatalf("ConnectOne with UserEnv failed: %v", err)
+	}
+	defer c1.Close()
+	callRes, err := c1.CallTool(ctx, "ok_tool", nil)
+	if err != nil || len(callRes.Content) == 0 || callRes.Content[0].Text != "Bearer tok-one" {
+		t.Fatalf("unexpected ConnectOne CallTool result: err=%v res=%+v", err, callRes)
+	}
+
+	// Direct Connect also honors ConnectOptions.UserEnv when cfg.UserEnv is declared.
+	c2, err := Connect(ctx, authCfg, ConnectOptions{HTTPClient: goodSrv.Client(), UserEnv: map[string]string{"MY_TOK": "tok-direct"}})
+	if err != nil {
+		t.Fatalf("direct Connect with UserEnv failed: %v", err)
+	}
+	defer c2.Close()
+	callRes2, err := c2.CallTool(ctx, "ok_tool", nil)
+	if err != nil || callRes2.Content[0].Text != "Bearer tok-direct" {
+		t.Fatalf("unexpected direct Connect CallTool result: err=%v res=%+v", err, callRes2)
+	}
+}
+
+func TestHTTPAndSSESecurityRedactionHeadersAndRedirects(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Invalid URL with secret must NOT leak raw URL in error.
+	for _, tr := range []string{config.MCPTransportStreamableHTTP, config.MCPTransportSSE} {
+		cfg := &config.MCPServerConfig{
+			Name:      "bad-url",
+			Transport: tr,
+			URL:       "https://mcp.example.com/\nSECRET_URL_TOKEN_123",
+		}
+		_, err := Connect(ctx, cfg, ConnectOptions{})
+		if err == nil {
+			t.Fatalf("%s: expected error for invalid URL", tr)
+		}
+		if strings.Contains(err.Error(), "SECRET_URL_TOKEN_123") {
+			t.Fatalf("%s: invalid URL error leaked secret: %v", tr, err)
+		}
+	}
+
+	// 2. Unreachable URL (*url.Error) must NOT leak query string or userinfo secrets.
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedAddr := closedSrv.Listener.Addr().String()
+	closedSrv.Close()
+	for _, tr := range []string{config.MCPTransportStreamableHTTP, config.MCPTransportSSE} {
+		cfg := &config.MCPServerConfig{
+			Name:      "dead-srv",
+			Transport: tr,
+			Timeout:   2 * time.Second,
+			URL:       fmt.Sprintf("http://user:SECRET_PASS_777@%s/mcp?token=SECRET_QUERY_888", closedAddr),
+		}
+		_, err := Connect(ctx, cfg, ConnectOptions{})
+		if err == nil {
+			t.Fatalf("%s: expected dial error", tr)
+		}
+		if strings.Contains(err.Error(), "SECRET_PASS_777") || strings.Contains(err.Error(), "SECRET_QUERY_888") {
+			t.Fatalf("%s: *url.Error leaked secret: %v", tr, err)
+		}
+	}
+
+	// 3. Header CRLF / NUL values rejected without echoing secret header values.
+	for _, tr := range []string{config.MCPTransportStreamableHTTP, config.MCPTransportSSE} {
+		cfg := &config.MCPServerConfig{
+			Name:      "bad-hdr",
+			Transport: tr,
+			URL:       "https://mcp.example.com/mcp",
+			Headers:   map[string]string{"Authorization": "Bearer tok\r\nX-Evil: SECRET_HDR_999"},
+		}
+		_, err := Connect(ctx, cfg, ConnectOptions{})
+		if err == nil {
+			t.Fatalf("%s: expected header validation error", tr)
+		}
+		if strings.Contains(err.Error(), "SECRET_HDR_999") {
+			t.Fatalf("%s: header validation error leaked secret: %v", tr, err)
+		}
+	}
+
+	// 4. Cross-origin redirect strips Authorization and custom secret headers on both Streamable HTTP and SSE.
+	var (
+		mu              sync.Mutex
+		leakedAuth      string
+		leakedCustomKey string
+	)
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		leakedAuth = r.Header.Get("Authorization")
+		leakedCustomKey = r.Header.Get("X-API-Key")
+		mu.Unlock()
+		http.Error(w, "stopped at target", http.StatusForbidden)
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirectSrv.Close()
+
+	for _, tr := range []string{config.MCPTransportStreamableHTTP, config.MCPTransportSSE} {
+		mu.Lock()
+		leakedAuth = ""
+		leakedCustomKey = ""
+		mu.Unlock()
+
+		cfg := &config.MCPServerConfig{
+			Name:      "redir",
+			Transport: tr,
+			Timeout:   5 * time.Second,
+			URL:       redirectSrv.URL + "/mcp",
+			Headers: map[string]string{
+				"Authorization": "Bearer super-secret-auth",
+				"X-API-Key":     "super-secret-custom-key",
+			},
+		}
+		_, _ = Connect(ctx, cfg, ConnectOptions{HTTPClient: redirectSrv.Client()})
+		mu.Lock()
+		gotAuth, gotKey := leakedAuth, leakedCustomKey
+		mu.Unlock()
+		if gotAuth != "" || gotKey != "" {
+			t.Fatalf("%s cross-origin redirect leaked headers: Authorization=%q X-API-Key=%q", tr, gotAuth, gotKey)
+		}
+	}
+}
+
+func TestRemoteToolMetadataAndDisambiguation(t *testing.T) {
+	c := &Client{
+		cfg: &config.MCPServerConfig{Name: "srv/a"},
+	}
+	rt := NewRemoteTool(c, ToolSpec{
+		Name:        "do_work",
+		Description: "Do useful work",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"x":{"type":"string"}}}`),
+	})
+	if !strings.Contains(rt.Description(), "[mcp:srv/a] Do useful work") {
+		t.Fatalf("unexpected Description: %q", rt.Description())
+	}
+	if !strings.Contains(string(rt.Parameters()), `"properties"`) {
+		t.Fatalf("unexpected Parameters: %s", rt.Parameters())
+	}
+	sum, detail := rt.Summarize(json.RawMessage(`{"x":"hello"}`))
+	if !strings.Contains(sum, "mcp:srv/a/do_work") || !strings.Contains(detail, `"x": "hello"`) {
+		t.Fatalf("unexpected Summarize: sum=%q detail=%q", sum, detail)
+	}
+	d1 := disambiguatedExposedToolName("srv/a", "foo")
+	d2 := disambiguatedExposedToolName("srv_a", "foo")
+	if d1 == d2 || len(d1) > maxExposedToolNameLen || len(d2) > maxExposedToolNameLen {
+		t.Fatalf("expected distinct disambiguated names <= %d: %q vs %q", maxExposedToolNameLen, d1, d2)
+	}
+	if msg := (&rpcError{Code: -32601, Message: "not found", Data: json.RawMessage(`{"x":1}`)}).Error(); !strings.Contains(msg, "-32601") || !strings.Contains(msg, `{"x":1}`) {
+		t.Fatalf("unexpected rpcError.Error(): %q", msg)
+	}
 }

@@ -40,6 +40,9 @@ func Parse(r io.Reader) (map[string]string, error) {
 		if key == "" {
 			return nil, fmt.Errorf("line %d: empty key", lineNum)
 		}
+		if !isValidDotenvKey(key) {
+			return nil, fmt.Errorf("line %d: invalid key name", lineNum)
+		}
 
 		val, err := parseValue(valRaw)
 		if err != nil {
@@ -182,7 +185,19 @@ func validateQuoteTail(tail string) error {
 	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 		return nil
 	}
-	return fmt.Errorf("unexpected trailing characters %q after closing quote", trimmed)
+	return errors.New("unexpected trailing characters after closing quote")
+}
+
+func isValidDotenvKey(key string) bool {
+	if key == "" || !isIdentStart(key[0]) {
+		return false
+	}
+	for i := 1; i < len(key); i++ {
+		if !isIdentPart(key[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func parseValue(raw string) (string, error) {

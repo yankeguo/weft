@@ -37,7 +37,8 @@ type sseTransport struct {
 	doneCh       chan struct{}
 	closeOnce    sync.Once
 
-	nextID atomic.Int64
+	nextID   atomic.Int64
+	replySem chan struct{}
 
 	pendingMu sync.Mutex
 	pending   map[string]chan rpcResponsePayload
@@ -47,25 +48,22 @@ type sseTransport struct {
 func newSSETransport(ctx context.Context, cfg *config.MCPServerConfig, httpClient *http.Client) (*sseTransport, error) {
 	parsedURL, err := url.Parse(strings.TrimSpace(cfg.URL))
 	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
-		return nil, fmt.Errorf("mcp server %q: invalid SSE url %q", cfg.Name, config.RedactURL(cfg.URL))
+		return nil, fmt.Errorf("mcp server %q: invalid SSE url %q", cfg.Name, redactTransportURL(cfg.URL))
 	}
-	if httpClient == nil {
-		httpClient = llm.NewHTTPClient()
+	if err := validateTransportHeaders(cfg.Name, cfg.Headers); err != nil {
+		return nil, err
 	}
-	// Ensure long-lived SSE stream requests are not prematurely aborted by a client-level Timeout.
-	streamClient := httpClient
-	if streamClient.Timeout > 0 {
-		copied := *streamClient
-		copied.Timeout = 0
-		streamClient = &copied
-	}
+	// Ensure long-lived SSE stream requests are not prematurely aborted by a client-level Timeout,
+	// while stripping sensitive/custom headers on cross-origin redirects for both stream and POSTs.
+	streamClient := wrapMCPHTTPClient(httpClient, cfg.Headers, true)
+	postClient := wrapMCPHTTPClient(httpClient, cfg.Headers, false)
 
 	streamCtx, cancel := context.WithCancel(context.Background())
 
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, parsedURL.String(), nil)
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("mcp server %q: build SSE request: %w", cfg.Name, err)
+		return nil, fmt.Errorf("mcp server %q: build SSE request: %w", cfg.Name, sanitizeHTTPError(err))
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Cache-Control", "no-cache")
@@ -79,7 +77,7 @@ func newSSETransport(ctx context.Context, cfg *config.MCPServerConfig, httpClien
 	wasCanceled := !stopConnectCancel()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("mcp server %q: connect SSE %s: %w", cfg.Name, config.RedactURL(parsedURL.String()), err)
+		return nil, fmt.Errorf("mcp server %q: connect SSE %s: %w", cfg.Name, redactTransportURL(parsedURL.String()), sanitizeHTTPError(err))
 	}
 	if wasCanceled {
 		_ = resp.Body.Close()
@@ -103,10 +101,11 @@ func newSSETransport(ctx context.Context, cfg *config.MCPServerConfig, httpClien
 	t := &sseTransport{
 		baseURL:      parsedURL,
 		headers:      cfg.Headers,
-		httpClient:   httpClient,
+		httpClient:   postClient,
 		streamCtx:    streamCtx,
 		streamCancel: cancel,
 		doneCh:       make(chan struct{}),
+		replySem:     make(chan struct{}, 8),
 		pending:      make(map[string]chan rpcResponsePayload),
 	}
 
@@ -139,7 +138,7 @@ func (t *sseTransport) Alive() bool {
 func (t *sseTransport) setPostURL(resolved string) {
 	sameOrigin := false
 	if parsed, err := url.Parse(resolved); err == nil && t.baseURL != nil {
-		sameOrigin = strings.EqualFold(parsed.Scheme, t.baseURL.Scheme) && strings.EqualFold(parsed.Host, t.baseURL.Host)
+		sameOrigin = sameOriginURL(t.baseURL, parsed)
 	}
 	t.postMu.Lock()
 	t.postURL = resolved
@@ -262,11 +261,16 @@ func (t *sseTransport) handleIncomingJSON(data []byte) {
 			})
 		}
 		if len(replyPayload) > 0 {
-			go func(payload []byte) {
-				ctx, cancel := context.WithTimeout(t.streamCtx, 5*time.Second)
-				defer cancel()
-				_, _, _ = t.postRaw(ctx, payload)
-			}(replyPayload)
+			select {
+			case t.replySem <- struct{}{}:
+				go func(payload []byte) {
+					defer func() { <-t.replySem }()
+					ctx, cancel := context.WithTimeout(t.streamCtx, 5*time.Second)
+					defer cancel()
+					_, _, _ = t.postRaw(ctx, payload)
+				}(replyPayload)
+			default:
+			}
 		}
 		return
 	}
@@ -311,7 +315,7 @@ func (t *sseTransport) postRaw(ctx context.Context, payload []byte) (int, []byte
 
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("POST %s: %w", config.RedactURL(postURL), err)
+		return 0, nil, fmt.Errorf("POST %s: %w", redactTransportURL(postURL), sanitizeHTTPError(err))
 	}
 	defer llm.DrainAndClose(resp.Body)
 
@@ -320,7 +324,7 @@ func (t *sseTransport) postRaw(ctx context.Context, payload []byte) (int, []byte
 		return resp.StatusCode, nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, body, fmt.Errorf("POST %s: HTTP %d: %s", config.RedactURL(postURL), resp.StatusCode, strings.TrimSpace(string(body)))
+		return resp.StatusCode, body, fmt.Errorf("POST %s: HTTP %d: %s", redactTransportURL(postURL), resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return resp.StatusCode, body, nil
 }
@@ -375,14 +379,19 @@ func (t *sseTransport) Call(ctx context.Context, method string, params any) (jso
 		return resp.result, resp.err
 	case <-ctx.Done():
 		t.removePending(key)
-		go func(reqID int64, reason string) {
-			cctx, cancel := context.WithTimeout(t.streamCtx, 2*time.Second)
-			defer cancel()
-			_ = t.Notify(cctx, "notifications/cancelled", map[string]any{
-				"requestId": reqID,
-				"reason":    reason,
-			})
-		}(id, ctx.Err().Error())
+		select {
+		case t.replySem <- struct{}{}:
+			go func(reqID int64, reason string) {
+				defer func() { <-t.replySem }()
+				cctx, cancel := context.WithTimeout(t.streamCtx, 2*time.Second)
+				defer cancel()
+				_ = t.Notify(cctx, "notifications/cancelled", map[string]any{
+					"requestId": reqID,
+					"reason":    reason,
+				})
+			}(id, ctx.Err().Error())
+		default:
+		}
 		return nil, ctx.Err()
 	}
 }

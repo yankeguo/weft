@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
@@ -39,6 +40,14 @@ func Connect(ctx context.Context, cfg *config.MCPServerConfig, opts ConnectOptio
 		return nil, fmt.Errorf("mcp server config is nil")
 	}
 
+	if len(cfg.UserEnv) > 0 && (len(opts.UserEnv) > 0 || opts.SystemEnvLookup != nil) {
+		resolved, missingReq := cfg.ResolveForUser(opts.UserEnv, opts.SystemEnvLookup)
+		if len(missingReq) > 0 {
+			return nil, formatMissingUserEnvError(cfg.Name, missingReq)
+		}
+		cfg = resolved
+	}
+
 	connectCtx, cancel := context.WithTimeout(ctx, cfg.EffectiveTimeout())
 	defer cancel()
 
@@ -48,8 +57,8 @@ func Connect(ctx context.Context, cfg *config.MCPServerConfig, opts ConnectOptio
 	)
 	switch cfg.Transport {
 	case config.MCPTransportStdio:
-		// Never leak unrelated user env vars (e.g. skill tokens) to stdio MCP subprocesses;
-		// cfg.Env already contains this server's resolved env + declared user_env.
+		// Never leak unrelated user env vars (e.g. skill tokens) or WEFT_BASH_ENV_PASS
+		// to stdio MCP subprocesses; cfg.Env already contains this server's resolved env + declared user_env.
 		tr, err = newStdioTransport(cfg, opts.Isolation.WithoutUserEnv(), opts.WorkDir)
 	case config.MCPTransportSSE:
 		tr, err = newSSETransport(connectCtx, cfg, opts.HTTPClient)
@@ -222,4 +231,19 @@ func (c *Client) Close() error {
 		return nil
 	}
 	return c.transport.Close()
+}
+
+func formatMissingUserEnvError(serverName string, missingReq []config.UserEnvSpec) error {
+	parts := make([]string, 0, len(missingReq))
+	for _, spec := range missingReq {
+		if spec.Hint != "" {
+			parts = append(parts, fmt.Sprintf("%s (%s)", spec.Name, spec.Hint))
+		} else {
+			parts = append(parts, spec.Name)
+		}
+	}
+	return fmt.Errorf(
+		"mcp server %q requires per-user environment variable(s): %s; configure via `weft env set <KEY> <VALUE>` or `/set <KEY> <VALUE>`",
+		serverName, strings.Join(parts, "; "),
+	)
 }

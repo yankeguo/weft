@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -270,30 +271,20 @@ type Store struct {
 	RootDir string
 
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]*refMutex
 }
 
 // NewStore creates a session Store rooted at rootDir.
 func NewStore(rootDir string) *Store {
 	return &Store{
 		RootDir: rootDir,
-		locks:   make(map[string]*sync.Mutex),
+		locks:   make(map[string]*refMutex),
 	}
 }
 
-// Lock acquires an in-process per-(user, sessionID) mutex to serialize concurrent turns.
+// Lock acquires a ref-counted in-process per-(user, sessionID) mutex to serialize concurrent turns.
 func (st *Store) Lock(user, sessionID string) func() {
-	key := user + "/" + sessionID
-	st.mu.Lock()
-	m, ok := st.locks[key]
-	if !ok {
-		m = &sync.Mutex{}
-		st.locks[key] = m
-	}
-	st.mu.Unlock()
-
-	m.Lock()
-	return m.Unlock
+	return lockRefMap(&st.mu, &st.locks, user+"/"+sessionID)
 }
 
 // Create initializes a new session directory and writes the initial metadata event.
@@ -470,6 +461,10 @@ func (st *Store) Load(user, id string) (*Session, error) {
 			if trimmed != "" {
 				var ev Event
 				if jerr := json.Unmarshal([]byte(trimmed), &ev); jerr != nil {
+					// Tolerate a truncated trailing line (crash mid-append) at EOF without '\n'.
+					if lineNum > 1 && errors.Is(err, io.EOF) && !bytes.HasSuffix(lineBytes, []byte{'\n'}) {
+						break
+					}
 					return nil, fmt.Errorf("parse %s line %d: %w", logPath, lineNum, jerr)
 				}
 				if !ev.Timestamp.IsZero() && ev.Timestamp.After(sess.Meta.UpdatedAt) {
@@ -615,14 +610,19 @@ func (st *Store) loadSummary(user, id string) (Summary, error) {
 		},
 	}
 	msgCount := 0
+	lineNum := 0
 	br := bufio.NewReaderSize(f, 32*1024)
 	for {
 		lineBytes, err := br.ReadBytes('\n')
 		if len(lineBytes) > 0 {
+			lineNum++
 			trimmed := strings.TrimSpace(string(lineBytes))
 			if trimmed != "" {
 				var ev lightEvent
 				if jerr := json.Unmarshal([]byte(trimmed), &ev); jerr != nil {
+					if lineNum > 1 && errors.Is(err, io.EOF) && !bytes.HasSuffix(lineBytes, []byte{'\n'}) {
+						break
+					}
 					return Summary{}, jerr
 				}
 				if !ev.Timestamp.IsZero() && ev.Timestamp.After(sess.Meta.UpdatedAt) {

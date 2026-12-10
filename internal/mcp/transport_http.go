@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,112 @@ import (
 )
 
 const maxHTTPResponseBytes = 32 * 1024 * 1024
+
+func redactTransportURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	if u.RawQuery != "" {
+		u.RawQuery = "REDACTED"
+	}
+	u.Fragment = ""
+	return u.Redacted()
+}
+
+func sanitizeHTTPError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		cp := *uerr
+		cp.URL = redactTransportURL(uerr.URL)
+		return &cp
+	}
+	return err
+}
+
+func validateTransportHeaders(serverName string, headers map[string]string) error {
+	if len(headers) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "\r\n\x00") {
+			return fmt.Errorf("mcp server %q: invalid HTTP header name", serverName)
+		}
+		if strings.ContainsAny(headers[k], "\r\n\x00") {
+			return fmt.Errorf("mcp server %q: header %q contains invalid newline or NUL character", serverName, k)
+		}
+	}
+	return nil
+}
+
+func sameOriginURL(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https", "wss":
+		return "443"
+	case "http", "ws":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func wrapMCPHTTPClient(base *http.Client, headers map[string]string, disableTimeout bool) *http.Client {
+	if base == nil {
+		base = llm.NewHTTPClient()
+	}
+	cp := *base
+	if disableTimeout {
+		cp.Timeout = 0
+	}
+	prevCheck := base.CheckRedirect
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if prevCheck != nil {
+			if err := prevCheck(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if len(via) > 0 && !sameOriginURL(via[0].URL, req.URL) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			req.Header.Del("Mcp-Session-Id")
+			for k := range headers {
+				req.Header.Del(k)
+			}
+		}
+		return nil
+	}
+	return &cp
+}
 
 // streamableHTTPTransport implements the modern MCP Streamable HTTP transport (2025-03-26+):
 // POST JSON-RPC messages to a single endpoint, handling both application/json and
@@ -41,15 +148,15 @@ type streamableHTTPTransport struct {
 func newStreamableHTTPTransport(cfg *config.MCPServerConfig, httpClient *http.Client) (*streamableHTTPTransport, error) {
 	u, err := url.Parse(strings.TrimSpace(cfg.URL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("mcp server %q: invalid streamable-http url %q", cfg.Name, config.RedactURL(cfg.URL))
+		return nil, fmt.Errorf("mcp server %q: invalid streamable-http url %q", cfg.Name, redactTransportURL(cfg.URL))
 	}
-	if httpClient == nil {
-		httpClient = llm.NewHTTPClient()
+	if err := validateTransportHeaders(cfg.Name, cfg.Headers); err != nil {
+		return nil, err
 	}
 	return &streamableHTTPTransport{
 		endpoint:   u.String(),
 		headers:    cfg.Headers,
-		httpClient: httpClient,
+		httpClient: wrapMCPHTTPClient(httpClient, cfg.Headers, false),
 	}, nil
 }
 
@@ -111,7 +218,7 @@ func (t *streamableHTTPTransport) Call(ctx context.Context, method string, param
 
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("POST %s: %w", config.RedactURL(t.endpoint), err)
+		return nil, fmt.Errorf("POST %s: %w", redactTransportURL(t.endpoint), sanitizeHTTPError(err))
 	}
 	defer llm.DrainAndClose(resp.Body)
 
@@ -124,12 +231,12 @@ func (t *streamableHTTPTransport) Call(ctx context.Context, method string, param
 		t.sessionID = ""
 		t.stateMu.Unlock()
 		t.closed.Store(true)
-		return nil, fmt.Errorf("POST %s: HTTP 404 (%w)", config.RedactURL(t.endpoint), ErrSessionExpired)
+		return nil, fmt.Errorf("POST %s: HTTP 404 (%w)", redactTransportURL(t.endpoint), ErrSessionExpired)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("POST %s: HTTP %d: %s", config.RedactURL(t.endpoint), resp.StatusCode, strings.TrimSpace(string(rawErr)))
+		return nil, fmt.Errorf("POST %s: HTTP %d: %s", redactTransportURL(t.endpoint), resp.StatusCode, strings.TrimSpace(string(rawErr)))
 	}
 
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -140,7 +247,7 @@ func (t *streamableHTTPTransport) Call(ctx context.Context, method string, param
 		result, err = readRPCFromJSON(resp.Body, key)
 	} else {
 		rawSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("POST %s: unexpected Content-Type %q: %s", config.RedactURL(t.endpoint), mediaType, strings.TrimSpace(string(rawSnippet)))
+		return nil, fmt.Errorf("POST %s: unexpected Content-Type %q: %s", redactTransportURL(t.endpoint), mediaType, strings.TrimSpace(string(rawSnippet)))
 	}
 	if err != nil {
 		return nil, err
@@ -178,14 +285,14 @@ func (t *streamableHTTPTransport) Notify(ctx context.Context, method string, par
 
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("POST %s (%s): %w", config.RedactURL(t.endpoint), method, err)
+		return fmt.Errorf("POST %s (%s): %w", redactTransportURL(t.endpoint), method, sanitizeHTTPError(err))
 	}
 	defer llm.DrainAndClose(resp.Body)
 	t.captureResponseHeaders(resp)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("POST %s (%s): HTTP %d: %s", config.RedactURL(t.endpoint), method, resp.StatusCode, strings.TrimSpace(string(rawErr)))
+		return fmt.Errorf("POST %s (%s): HTTP %d: %s", redactTransportURL(t.endpoint), method, resp.StatusCode, strings.TrimSpace(string(rawErr)))
 	}
 	return nil
 }

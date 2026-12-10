@@ -42,40 +42,6 @@ var defaultBashEnvPass = []string{
 	"PYTHONPATH",
 }
 
-// reservedSandboxEnvKeys are always managed by weft's sandbox and cannot be
-// overridden through WEFT_BASH_ENV_PASS.
-var reservedSandboxEnvKeys = map[string]bool{
-	"PATH":            true,
-	"HOME":            true,
-	"PWD":             true,
-	"SHELL":           true,
-	"USER":            true,
-	"LOGNAME":         true,
-	"TMPDIR":          true,
-	"TEMP":            true,
-	"TMP":             true,
-	"XDG_CACHE_HOME":  true,
-	"XDG_CONFIG_HOME": true,
-	"XDG_DATA_HOME":   true,
-}
-
-// blockedBashEnvKeys are dangerous dynamic-linker or shell-startup variables that
-// are never forwarded through WEFT_BASH_ENV_PASS.
-var blockedBashEnvKeys = map[string]bool{
-	"LD_PRELOAD":            true,
-	"LD_LIBRARY_PATH":       true,
-	"LD_AUDIT":              true,
-	"LD_DEBUG":              true,
-	"DYLD_INSERT_LIBRARIES": true,
-	"DYLD_LIBRARY_PATH":     true,
-	"DYLD_FRAMEWORK_PATH":   true,
-	"ENV":                   true,
-	"BASH_ENV":              true,
-	"IFS":                   true,
-	"CDPATH":                true,
-	"GCONV_PATH":            true,
-}
-
 // ValidateBashEnvPass checks WEFT_BASH_ENV_PASS (OS env > <rootDir>/.env) for
 // malformed glob patterns or overly broad catch-all wildcards ("*").
 func ValidateBashEnvPass(rootDir string) (spec string, invalidPatterns []string, hasCatchAll bool) {
@@ -186,39 +152,24 @@ func matchesAnyPattern(patterns []string, key string) bool {
 	return false
 }
 
-// BuildBashEnv builds a clean, allowlist-based environment for a sandboxed bash
-// subprocess so host/container secrets (such as LLM *_API_KEY or WEFT_*) are
-// never leaked by default into child processes.
-//
-// When Linux multi-UID isolation is active (iso.Active == true), HOME, TMPDIR,
-// XDG_* and USER/LOGNAME are rewritten to the user's isolated directories.
-// When UID isolation is inactive (e.g. macOS, non-root Linux, or --isolation off),
-// the host process's HOME, TMPDIR, XDG_*, USER/LOGNAME and SHELL are preserved
-// so local developer toolchains and caches work naturally.
-//
-// Operators who need specific service credentials exposed to skill scripts or
-// user commands can list variable names or glob patterns in WEFT_BASH_ENV_PASS
-// (e.g. "GITHUB_TOKEN,JIRA_*"), sourced from OS env with fallback to <root>/.env.
-func BuildBashEnv(iso *UserIsolation, workDir string) []string {
+func buildBaseSandboxEnv(iso *UserIsolation, workDir string) ([]string, map[string]bool) {
 	pathVal := os.Getenv("PATH")
 	if strings.TrimSpace(pathVal) == "" {
 		pathVal = defaultSafePath
 	}
 
-	rootDir := ""
 	uidActive := iso != nil && iso.Active
-	if iso != nil {
-		rootDir = iso.RootDir
-	}
 
-	seen := make(map[string]bool, len(reservedSandboxEnvKeys)+len(defaultBashEnvPass))
-	for k := range reservedSandboxEnvKeys {
+	seen := make(map[string]bool, len(dotenv.ReservedSandboxEnvKeys)+len(defaultBashEnvPass))
+	for k := range dotenv.ReservedSandboxEnvKeys {
 		seen[k] = true
 	}
 
 	env := []string{
 		"PATH=" + pathVal,
-		"PWD=" + workDir,
+	}
+	if workDir != "" {
+		env = append(env, "PWD="+workDir)
 	}
 
 	if uidActive {
@@ -248,6 +199,7 @@ func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 				"XDG_CACHE_HOME="+homeDir+"/.cache",
 				"XDG_CONFIG_HOME="+homeDir+"/.config",
 				"XDG_DATA_HOME="+homeDir+"/.local/share",
+				"XDG_STATE_HOME="+homeDir+"/.local/state",
 			)
 		}
 	} else {
@@ -262,8 +214,10 @@ func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 			"XDG_CACHE_HOME",
 			"XDG_CONFIG_HOME",
 			"XDG_DATA_HOME",
+			"XDG_RUNTIME_DIR",
+			"XDG_STATE_HOME",
 		} {
-			if val, ok := os.LookupEnv(key); ok {
+			if val, ok := os.LookupEnv(key); ok && !strings.ContainsRune(val, 0) {
 				env = append(env, key+"="+val)
 			}
 		}
@@ -273,9 +227,10 @@ func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 		if seen[key] {
 			continue
 		}
-		if val, ok := os.LookupEnv(key); ok {
-			if uidActive && (key == "GOPATH" || key == "PYTHONPATH" || key == "VIRTUAL_ENV") {
+		if val, ok := os.LookupEnv(key); ok && !strings.ContainsRune(val, 0) {
+			if uidActive && (key == "GOPATH" || key == "PYTHONPATH" || key == "VIRTUAL_ENV" || key == "NODE_PATH") {
 				if val == "/root" || strings.HasPrefix(val, "/root/") {
+					seen[key] = true
 					continue
 				}
 			}
@@ -284,27 +239,64 @@ func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 		}
 	}
 
+	return env, seen
+}
+
+// BuildBashEnv builds a clean, allowlist-based environment for a sandboxed bash
+// subprocess so host/container secrets (such as LLM *_API_KEY or WEFT_*) are
+// never leaked by default into child processes.
+//
+// When Linux multi-UID isolation is active (iso.Active == true), HOME, TMPDIR,
+// XDG_* and USER/LOGNAME are rewritten to the user's isolated directories.
+// When UID isolation is inactive (e.g. macOS, non-root Linux, or --isolation off),
+// the host process's HOME, TMPDIR, XDG_*, USER/LOGNAME and SHELL are preserved
+// so local developer toolchains and caches work naturally.
+//
+// Operators who need specific service credentials exposed to skill scripts or
+// user commands can list variable names or glob patterns in WEFT_BASH_ENV_PASS
+// (e.g. "GITHUB_TOKEN,JIRA_*"), sourced from OS env with fallback to <root>/.env.
+func BuildBashEnv(iso *UserIsolation, workDir string) []string {
+	rootDir := ""
+	if iso != nil {
+		rootDir = iso.RootDir
+	}
+
+	env, baseProtected := buildBaseSandboxEnv(iso, workDir)
+
+	passSeen := make(map[string]bool, len(baseProtected))
+	for k := range baseProtected {
+		passSeen[k] = true
+	}
+
 	_, extraKeys, extraVals := ResolveBashEnvPass(rootDir)
 	for _, key := range extraKeys {
-		if seen[key] {
+		if passSeen[key] {
 			continue
 		}
-		env = append(env, key+"="+extraVals[key])
-		seen[key] = true
+		val := extraVals[key]
+		if strings.ContainsRune(val, 0) {
+			continue
+		}
+		env = append(env, key+"="+val)
+		passSeen[key] = true
 	}
 
 	// Append per-user environment variables (from ./data/users/<user>/env.json),
-	// overriding earlier non-reserved entries while still enforcing the sandbox blocklist.
+	// overriding WEFT_BASH_ENV_PASS entries while enforcing the sandbox blocklist
+	// and protecting reserved / host defaultBashEnvPass keys.
 	if iso != nil && len(iso.UserEnv) > 0 {
 		userKeys := make([]string, 0, len(iso.UserEnv))
 		for k := range iso.UserEnv {
-			if dotenv.ValidateUserEnvKey(k) == nil {
+			if dotenv.ValidateUserEnvKey(k) == nil && !baseProtected[k] {
 				userKeys = append(userKeys, k)
 			}
 		}
 		slices.Sort(userKeys)
 		for _, key := range userKeys {
 			val := iso.UserEnv[key]
+			if val == "" || strings.ContainsRune(val, 0) {
+				continue
+			}
 			prefix := key + "="
 			replaced := false
 			for i, entry := range env {
@@ -320,6 +312,54 @@ func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 		}
 	}
 
+	return env
+}
+
+// BuildMCPEnv builds a clean sandboxed environment for a stdio MCP subprocess:
+// it includes the safe sandbox base environment plus only the explicit extra
+// variables configured for that MCP server, without inheriting WEFT_BASH_ENV_PASS
+// or unscoped per-user iso.UserEnv variables.
+func BuildMCPEnv(iso *UserIsolation, extra map[string]string) []string {
+	workDir := ""
+	if iso != nil {
+		workDir = iso.WorkDir
+	}
+	return buildMCPEnvForWorkDir(iso, workDir, extra)
+}
+
+func buildMCPEnvForWorkDir(iso *UserIsolation, workDir string, extra map[string]string) []string {
+	env, _ := buildBaseSandboxEnv(iso, workDir)
+	if len(extra) == 0 {
+		return env
+	}
+
+	keys := make([]string, 0, len(extra))
+	for k := range extra {
+		if k == "" || strings.ContainsRune(k, 0) || strings.ContainsRune(k, '=') {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	for _, key := range keys {
+		val := extra[key]
+		if strings.ContainsRune(val, 0) {
+			continue
+		}
+		prefix := key + "="
+		replaced := false
+		for i, entry := range env {
+			if strings.HasPrefix(entry, prefix) {
+				env[i] = prefix + val
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			env = append(env, prefix+val)
+		}
+	}
 	return env
 }
 
