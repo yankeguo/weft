@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/yankeguo/weft/internal/llm"
 	"github.com/yankeguo/weft/internal/session"
@@ -19,6 +21,7 @@ const (
 	defaultReadLimit = 200
 	maxReadLimit     = 1000
 	maxReadLineChars = 2000
+	maxDirEntries    = 200
 )
 
 var supportedImageMIMEs = map[string]bool{
@@ -28,60 +31,74 @@ var supportedImageMIMEs = map[string]bool{
 	"image/gif":  true,
 }
 
-var imageExtensions = map[string]string{
-	".png":  "image/png",
-	".jpg":  "image/jpeg",
-	".jpeg": "image/jpeg",
-	".webp": "image/webp",
-	".gif":  "image/gif",
+// openRegularFile opens path non-blockingly and verifies it is a regular file
+// (preventing kernel hangs on FIFOs/named pipes or device nodes).
+func openRegularFile(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%s is a directory", path)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return f, info, nil
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	f, info, err := openRegularFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return nil, info, fmt.Errorf("file %s (%s) exceeds max allowed size (%s)", path, llm.FormatByteSize(info.Size()), llm.FormatByteSize(maxBytes))
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, info, err
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, info, fmt.Errorf("file %s exceeds max allowed size (%s)", path, llm.FormatByteSize(maxBytes))
+	}
+	return data, info, nil
 }
 
 // LoadImageFile reads and validates a local image file, returning a normalized PartImage.
 func LoadImageFile(path string) (llm.ContentPart, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return llm.ContentPart{}, fmt.Errorf("stat image %s: %w", path, err)
-	}
-	if info.IsDir() {
-		return llm.ContentPart{}, fmt.Errorf("%s is a directory, not an image", path)
-	}
-	if info.Size() == 0 {
-		return llm.ContentPart{}, fmt.Errorf("image %s is empty", path)
-	}
-	if info.Size() > session.MaxAssetBytes {
-		return llm.ContentPart{}, fmt.Errorf("image %s (%s) exceeds max allowed size (%s)", path, llm.FormatByteSize(info.Size()), llm.FormatByteSize(session.MaxAssetBytes))
-	}
-	data, err := os.ReadFile(path)
+	data, _, err := readBoundedRegularFile(path, session.MaxAssetBytes)
 	if err != nil {
 		return llm.ContentPart{}, fmt.Errorf("read image %s: %w", path, err)
 	}
-	mimeType := detectImageMIME(path, data)
-	if !supportedImageMIMEs[mimeType] {
-		return llm.ContentPart{}, fmt.Errorf("unsupported image format %q for %s (supported: png, jpeg, webp, gif)", mimeType, path)
+	if len(data) == 0 {
+		return llm.ContentPart{}, fmt.Errorf("image %s is empty", path)
+	}
+	mimeType, ok := sniffImageMIME(data)
+	if !ok {
+		detected := http.DetectContentType(data[:min(len(data), 512)])
+		return llm.ContentPart{}, fmt.Errorf("unsupported or invalid image format %q for %s (supported: png, jpeg, webp, gif)", detected, path)
 	}
 	return llm.ImagePart(mimeType, data, filepath.Base(path)), nil
 }
 
-func detectImageMIME(path string, data []byte) string {
-	sniffLen := min(len(data), 512)
-	detected := http.DetectContentType(data[:sniffLen])
-	if supportedImageMIMEs[detected] {
-		return detected
+// sniffImageMIME detects supported image formats strictly from magic bytes.
+func sniffImageMIME(data []byte) (string, bool) {
+	if len(data) == 0 {
+		return "", false
 	}
-	if extMIME, ok := imageExtensions[strings.ToLower(filepath.Ext(path))]; ok {
-		return extMIME
-	}
-	return detected
-}
-
-func isLikelyImage(path string, data []byte) (string, bool) {
-	sniffLen := min(len(data), 512)
-	detected := http.DetectContentType(data[:sniffLen])
+	detected := http.DetectContentType(data[:min(len(data), 512)])
 	if supportedImageMIMEs[detected] {
 		return detected, true
-	}
-	if extMIME, ok := imageExtensions[strings.ToLower(filepath.Ext(path))]; ok {
-		return extMIME, true
 	}
 	return "", false
 }
@@ -150,6 +167,9 @@ func (t *ReadFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 				return ErrorResult(fmt.Sprintf("read dir %s: %v", in.Path, err)), nil
 			}
 		} else {
+			if !info.Mode().IsRegular() {
+				return ErrorResult(fmt.Sprintf("%s is not a regular file", in.Path)), nil
+			}
 			if info.Size() > session.MaxAssetBytes {
 				return ErrorResult(fmt.Sprintf("file %s (%s) exceeds max readable size (%s)", in.Path, llm.FormatByteSize(info.Size()), llm.FormatByteSize(session.MaxAssetBytes))), nil
 			}
@@ -174,10 +194,7 @@ func (t *ReadFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 				return ErrorResult(fmt.Sprintf("read dir %s: %v", in.Path, err)), nil
 			}
 		} else {
-			if info.Size() > session.MaxAssetBytes {
-				return ErrorResult(fmt.Sprintf("file %s (%s) exceeds max readable size (%s)", in.Path, llm.FormatByteSize(info.Size()), llm.FormatByteSize(session.MaxAssetBytes))), nil
-			}
-			data, err = os.ReadFile(absPath)
+			data, _, err = readBoundedRegularFile(absPath, session.MaxAssetBytes)
 			if err != nil {
 				return ErrorResult(fmt.Sprintf("read file %s: %v", in.Path, err)), nil
 			}
@@ -195,10 +212,17 @@ func (t *ReadFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 			names = append(names, n)
 		}
 		slices.Sort(names)
-		return TextResult(fmt.Sprintf("Directory %s (%d entries):\n%s", in.Path, len(names), strings.Join(names, "\n"))), nil
+		total := len(names)
+		shown := names
+		suffix := ""
+		if total > maxDirEntries {
+			shown = names[:maxDirEntries]
+			suffix = fmt.Sprintf("\n... (%d more entries; use glob to filter)", total-maxDirEntries)
+		}
+		return TextResult(fmt.Sprintf("Directory %s (%d entries):\n%s%s", in.Path, total, strings.Join(shown, "\n"), suffix)), nil
 	}
 
-	if mimeType, isImg := isLikelyImage(in.Path, data); isImg {
+	if mimeType, isImg := sniffImageMIME(data); isImg {
 		modelName := "unknown"
 		visionOK := false
 		if ectx.Model != nil {
@@ -226,8 +250,12 @@ func (t *ReadFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 		return ErrorResult(fmt.Sprintf("file %s appears to be a binary file (%s) and cannot be read as text", in.Path, llm.FormatByteSize(int64(len(data))))), nil
 	}
 
+	if len(data) == 0 {
+		return TextResult(fmt.Sprintf("File: %s (empty, 0 lines)", in.Path)), nil
+	}
+
 	content := strings.ReplaceAll(string(data), "\r\n", "\n")
-	lines := strings.Split(content, "\n")
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
 	totalLines := len(lines)
 
 	offset := in.Offset
@@ -289,14 +317,18 @@ func (t *WriteFileTool) Summarize(args json.RawMessage) (string, string) {
 		Content string `json:"content"`
 	}
 	_ = json.Unmarshal(args, &in)
-	lines := strings.Count(in.Content, "\n") + 1
-	return fmt.Sprintf("write_file %s (%d bytes, %d lines)", in.Path, len(in.Content), lines), ""
+	lines := countTextLines(in.Content)
+	detail := ""
+	if in.Content != "" {
+		detail = truncatePreview(in.Content, 600)
+	}
+	return fmt.Sprintf("write_file %s (%d bytes, %d lines)", in.Path, len(in.Content), lines), detail
 }
 
 func (t *WriteFileTool) Execute(_ context.Context, ectx *ExecContext, args json.RawMessage) (Result, error) {
 	var in struct {
-		Path    string `json:"path"`
-		Content string `json:"content"`
+		Path    string  `json:"path"`
+		Content *string `json:"content"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return ErrorResult(fmt.Sprintf("invalid arguments: %v", err)), nil
@@ -304,8 +336,19 @@ func (t *WriteFileTool) Execute(_ context.Context, ectx *ExecContext, args json.
 	if strings.TrimSpace(in.Path) == "" {
 		return ErrorResult("path is required"), nil
 	}
+	if in.Content == nil {
+		return ErrorResult("content is required"), nil
+	}
+	content := *in.Content
+	perm := os.FileMode(0o644)
+
 	if ectx.Sandbox != nil {
-		if err := ectx.Sandbox.WriteFileAtomic(in.Path, []byte(in.Content), 0o644); err != nil {
+		if existing, err := ectx.Sandbox.Stat("write", in.Path); err == nil && existing.Mode().IsRegular() {
+			if p := existing.Mode().Perm(); p != 0 {
+				perm = p
+			}
+		}
+		if err := ectx.Sandbox.WriteFileAtomic(in.Path, []byte(content), perm); err != nil {
 			return ErrorResult(fmt.Sprintf("write %s: %v", in.Path, err)), nil
 		}
 	} else {
@@ -313,12 +356,24 @@ func (t *WriteFileTool) Execute(_ context.Context, ectx *ExecContext, args json.
 		if err != nil {
 			return ErrorResult(err.Error()), nil
 		}
-		if err := atomicWriteFile(absPath, []byte(in.Content), 0o644); err != nil {
+		if existing, err := os.Stat(absPath); err == nil && existing.Mode().IsRegular() {
+			if p := existing.Mode().Perm(); p != 0 {
+				perm = p
+			}
+		}
+		if err := atomicWriteFile(absPath, []byte(content), perm); err != nil {
 			return ErrorResult(fmt.Sprintf("write %s: %v", in.Path, err)), nil
 		}
 	}
-	lines := strings.Count(in.Content, "\n") + 1
-	return TextResult(fmt.Sprintf("Wrote %d bytes (%d lines) to %s.", len(in.Content), lines, in.Path)), nil
+	lines := countTextLines(content)
+	return TextResult(fmt.Sprintf("Wrote %d bytes (%d lines) to %s.", len(content), lines, in.Path)), nil
+}
+
+func countTextLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
 }
 
 // EditFileTool performs exact text replacement inside an existing file.
@@ -356,10 +411,10 @@ func (t *EditFileTool) Summarize(args json.RawMessage) (string, string) {
 
 func (t *EditFileTool) Execute(_ context.Context, ectx *ExecContext, args json.RawMessage) (Result, error) {
 	var in struct {
-		Path       string `json:"path"`
-		OldText    string `json:"old_text"`
-		NewText    string `json:"new_text"`
-		ReplaceAll bool   `json:"replace_all"`
+		Path       string  `json:"path"`
+		OldText    string  `json:"old_text"`
+		NewText    *string `json:"new_text"`
+		ReplaceAll bool    `json:"replace_all"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return ErrorResult(fmt.Sprintf("invalid arguments: %v", err)), nil
@@ -369,6 +424,13 @@ func (t *EditFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 	}
 	if in.OldText == "" {
 		return ErrorResult("old_text must not be empty"), nil
+	}
+	if in.NewText == nil {
+		return ErrorResult("new_text is required"), nil
+	}
+	newText := *in.NewText
+	if in.OldText == newText {
+		return ErrorResult("old_text and new_text are identical; no changes needed"), nil
 	}
 
 	var (
@@ -382,6 +444,9 @@ func (t *EditFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 		if err != nil {
 			return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
 		}
+		if info.IsDir() {
+			return ErrorResult(fmt.Sprintf("%s is a directory, not a file", in.Path)), nil
+		}
 		raw, err = ectx.Sandbox.ReadFile(in.Path, session.MaxAssetBytes)
 		if err != nil {
 			return ErrorResult(fmt.Sprintf("read %s: %v", in.Path, err)), nil
@@ -392,17 +457,29 @@ func (t *EditFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 		if err != nil {
 			return ErrorResult(err.Error()), nil
 		}
-		info, err = os.Stat(absPath)
-		if err != nil {
-			return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
-		}
-		raw, err = os.ReadFile(absPath)
+		raw, info, err = readBoundedRegularFile(absPath, session.MaxAssetBytes)
 		if err != nil {
 			return ErrorResult(fmt.Sprintf("read %s: %v", in.Path, err)), nil
 		}
 	}
+	if bytes.IndexByte(raw[:min(len(raw), 8192)], 0) >= 0 {
+		return ErrorResult(fmt.Sprintf("file %s appears to be a binary file and cannot be edited as text", in.Path)), nil
+	}
+
 	orig := string(raw)
-	count := strings.Count(orig, in.OldText)
+	oldText := in.OldText
+	replText := newText
+	count := strings.Count(orig, oldText)
+	// ReadFileTool normalizes CRLF -> LF for display; support LF edits seamlessly on CRLF files
+	// while preserving the file's CRLF line endings.
+	if count == 0 && strings.Contains(orig, "\r\n") && !strings.Contains(oldText, "\r\n") && strings.Contains(oldText, "\n") {
+		crlfOld := strings.ReplaceAll(oldText, "\n", "\r\n")
+		if c := strings.Count(orig, crlfOld); c > 0 {
+			oldText = crlfOld
+			replText = strings.ReplaceAll(strings.ReplaceAll(newText, "\r\n", "\n"), "\n", "\r\n")
+			count = c
+		}
+	}
 	if count == 0 {
 		return ErrorResult(fmt.Sprintf("old_text not found in %s", in.Path)), nil
 	}
@@ -412,9 +489,9 @@ func (t *EditFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 
 	var updated string
 	if in.ReplaceAll {
-		updated = strings.ReplaceAll(orig, in.OldText, in.NewText)
+		updated = strings.ReplaceAll(orig, oldText, replText)
 	} else {
-		updated = strings.Replace(orig, in.OldText, in.NewText, 1)
+		updated = strings.Replace(orig, oldText, replText, 1)
 	}
 	if ectx.Sandbox != nil {
 		if err := ectx.Sandbox.WriteFileAtomic(in.Path, []byte(updated), info.Mode().Perm()); err != nil {
@@ -448,6 +525,11 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		os.Remove(tmpName)
 		return err

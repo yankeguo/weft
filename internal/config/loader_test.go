@@ -355,6 +355,50 @@ Hi
 	}
 }
 
+func TestEffectiveThinkingValidationAndSecretSafeSummary(t *testing.T) {
+	// Effort override clears inherited BudgetTokens so Anthropic/Gemini honor the effort.
+	m := &ModelConfig{
+		Thinking: ThinkingConfig{Enabled: true, BudgetTokens: 8192, Explicit: true},
+	}
+	eff := m.EffectiveThinking(&ThinkingConfig{Enabled: true, Effort: EffortLow, Explicit: true})
+	if !eff.Enabled || eff.Effort != EffortLow || eff.BudgetTokens != 0 {
+		t.Fatalf("expected BudgetTokens cleared on effort override, got %+v", eff)
+	}
+
+	// Secret-safe TargetSummary must not leak expanded URL query tokens or secret args.
+	root := t.TempDir()
+	t.Setenv("MCP_SECRET_TOKEN", "super-secret-value-123")
+	writeFile(t, filepath.Join(root, "mcp_servers", "remote.md"), "---\ntransport: streamable-http\nurl: https://mcp.example.com/mcp?token=${MCP_SECRET_TOKEN}\n---\n")
+	writeFile(t, filepath.Join(root, "mcp_servers", "cli.md"), "---\ntransport: stdio\ncommand: tool\nargs:\n  - --token=${MCP_SECRET_TOKEN}\n---\n")
+	writeFile(t, filepath.Join(root, "models", "m.md"), "---\nprovider: openai\nmodel: gpt-5\ndefault: true\n---\n")
+	writeFile(t, filepath.Join(root, "agents", "badglob.md"), "---\ndescription: Bad glob\ndisallowed_tools:\n  - \"[unclosed\"\n---\nHi\n")
+
+	reg, err := Load(root)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if sum := reg.MCPServers["remote"].TargetSummary(); strings.Contains(sum, "super-secret-value-123") {
+		t.Fatalf("HTTP TargetSummary leaked secret: %q", sum)
+	}
+	if sum := reg.MCPServers["cli"].TargetSummary(); strings.Contains(sum, "super-secret-value-123") {
+		t.Fatalf("stdio TargetSummary leaked secret: %q", sum)
+	}
+
+	diags := reg.Validate()
+	if !HasErrors(diags) {
+		t.Fatalf("expected validation error for invalid disallowed_tools glob, got %v", diags)
+	}
+	foundGlobErr := false
+	for _, d := range diags {
+		if d.Severity == "error" && strings.Contains(d.Message, "invalid glob pattern") && strings.Contains(d.Message, "disallowed_tools") {
+			foundGlobErr = true
+		}
+	}
+	if !foundGlobErr {
+		t.Fatalf("missing invalid glob diagnostic in %v", diags)
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

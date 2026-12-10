@@ -6,13 +6,13 @@
 
 `weft` 是一个基于**文件系统即配置（Filesystem-as-Configuration）**理念、面向容器化部署设计的轻量化 Go AI 智能体。
 
-所有模型接入参数、Agent 角色设定、思考强度、图片能力与 Skill 扩展均以带 YAML Front Matter 的 Markdown 文件存放在单一根目录中；所有运行时持久化数据（多用户工作区、JSONL 会话日志与去重图片资产）统一收敛在 `./data/` 下，可直接将配置打包进容器镜像并挂载单一数据卷运行。
+所有模型接入参数、Agent 角色设定、思考强度、图片能力、Skill 扩展与 MCP 服务器均以带 YAML Front Matter 的 Markdown 文件存放在单一根目录中；所有运行时持久化数据（多用户工作区、JSONL 会话日志与去重图片资产）统一收敛在 `./data/` 下，可直接将配置打包进容器镜像并挂载单一数据卷运行。
 
 ## 核心特性
 
 - **文件系统即配置**：以 Markdown 文件定义模型（`./models/*.md`）、智能体（`./agents/*.md`）、技能（`./skills/*/SKILL.md`）与 MCP 服务器（`./mcp_servers/*.md`，原生支持 `stdio`、`sse`、`streamable-http`），支持 `${VAR}` / `${VAR:-default}` 变量插值与隔离式 `.env` 加载。
-- **轻量化自研多协议 LLM 层**：基于 Go 标准库 HTTP 与无行长限制 SSE 解析，原生支持 `openai`、`openai-responses`、`anthropic`（跨轮保留 `thinking.signature` / `redacted_thinking`）与 `gemini`（保留 `thinkingConfig` 与 `thoughtSignature`）。
-- **全屏终端 TUI**：基于 Bubble Tea + Glamour 实现实时 Markdown/代码高亮渲染、可折叠思考块（`Ctrl+T`）、工具/子智能体耗时卡片、内联工具审批卡片、可滚动斜杠命令及参数补全浮层；非 TTY 管道模式自动降级为纯文本输出。
+- **轻量化自研多协议 LLM 层**：基于 Go 标准库 HTTP 与流式 SSE 解析器（单事件上限 32 MiB），原生支持 `openai`、`openai-responses`、`anthropic`（跨轮保留 `thinking.signature` / `redacted_thinking`）与 `gemini`（保留 `thinkingConfig` 与 `thoughtSignature`）。
+- **全屏终端 TUI**：基于 Bubble Tea + Glamour 实现实时 Markdown/代码高亮渲染、可折叠思考块（`Ctrl+T`）、工具/子智能体耗时卡片、可展开内联工具审批卡片、可滚动斜杠命令及参数补全浮层；支持 `--no-tui` 或非 TTY 管道模式自动降级为纯文本输出。
 - **引导式 `weft setup` 配置模式**：内置统一模型选择界面与 `models.dev` 实时配置向导、启动前配置检查诊断卡片，以及 `/fix` 一键将问题注入对话快速修复。
 - **单容器内核级多用户隔离**：无需 `docker.sock` 或 `--privileged`，Linux 容器内自动启用按用户分 UID/GID 的系统级降权隔离 + Go `os.OpenRoot` 防软链逃逸 + `bash` 环境变量白名单清洗，配合 `./data/users/<user>/` 会话与去重图片资产隔离及 `ask | auto | readonly` 审批策略。
 

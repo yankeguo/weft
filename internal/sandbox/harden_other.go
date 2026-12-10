@@ -31,6 +31,9 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 	if mode == "" {
 		mode = DefaultMode()
 	}
+	if mode != ModeAuto && mode != ModeStrict && mode != ModeOff {
+		return nil, fmt.Errorf("invalid isolation mode %q (expected auto|strict|off)", mode)
+	}
 	if uctx == nil {
 		return nil, errors.New("user context is required")
 	}
@@ -40,13 +43,13 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 		return nil, fmt.Errorf("resolve root dir: %w", err)
 	}
 
-	if err := os.MkdirAll(uctx.WorkspaceDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create user dir %s: %w", uctx.WorkspaceDir, err)
-	}
-
 	if mode == ModeStrict {
 		_, reason := SupportsUIDIsolation()
 		return nil, fmt.Errorf("strict user isolation unavailable: %s (use --isolation auto or run in a Linux container)", reason)
+	}
+
+	if err := os.MkdirAll(uctx.WorkspaceDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create user dir %s: %w", uctx.WorkspaceDir, err)
 	}
 
 	notice := "UID isolation disabled (mode=off)"

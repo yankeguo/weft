@@ -2,7 +2,9 @@ package gemini
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -40,15 +42,14 @@ func (p *Provider) Stream(ctx context.Context, req *llm.GenerateRequest, emit fu
 		return nil, fmt.Errorf("gemini marshal request: %w", err)
 	}
 
-	headers := make(map[string]string, len(req.Model.Headers)+1)
-	for k, v := range req.Model.Headers {
-		headers[k] = v
-	}
+	defaults := make(map[string]string, 1)
 	if req.Model.APIKey != "" {
-		headers["x-goog-api-key"] = req.Model.APIKey
+		defaults["x-goog-api-key"] = req.Model.APIKey
 	}
+	headers := llm.BuildHeaders(defaults, req.Model.Headers)
 
-	modelID := url.PathEscape(req.Model.EffectiveModelID())
+	rawModelID := strings.TrimPrefix(req.Model.EffectiveModelID(), "models/")
+	modelID := url.PathEscape(rawModelID)
 	action := ":generateContent"
 	if req.Model.Streaming {
 		action = ":streamGenerateContent?alt=sse"
@@ -59,7 +60,7 @@ func (p *Provider) Stream(ctx context.Context, req *llm.GenerateRequest, emit fu
 	if err != nil {
 		return nil, err
 	}
-	defer httpResp.Body.Close()
+	defer llm.DrainAndClose(httpResp.Body)
 
 	thinking := req.EffectiveThinking()
 	if !req.Model.Streaming {
@@ -108,6 +109,9 @@ func buildPayload(req *llm.GenerateRequest) map[string]any {
 			for _, p := range msg.Parts {
 				switch p.Type {
 				case llm.PartThinking:
+					if p.SignatureProvider != "" && p.SignatureProvider != config.ProviderGemini {
+						continue
+					}
 					if p.Signature != "" {
 						tp := map[string]any{
 							"thought":          true,
@@ -274,33 +278,164 @@ func geminiImagePart(p llm.ContentPart) map[string]any {
 }
 
 func sanitizeGeminiSchema(raw json.RawMessage) any {
-	var v any
-	if err := json.Unmarshal(llm.SafeJSONArgs(raw), &v); err != nil {
+	var root map[string]any
+	if err := json.Unmarshal(llm.SafeJSONArgs(raw), &root); err != nil || root == nil {
 		return map[string]any{"type": "object"}
 	}
-	return cleanSchemaNode(v)
+	defs := collectSchemaDefs(root)
+	cleaned := cleanSchemaNode(root, defs, map[string]bool{})
+	if m, ok := cleaned.(map[string]any); ok {
+		if _, hasType := m["type"]; !hasType {
+			m["type"] = "object"
+		}
+		return m
+	}
+	return map[string]any{"type": "object"}
 }
 
-func cleanSchemaNode(v any) any {
+func collectSchemaDefs(root map[string]any) map[string]any {
+	defs := make(map[string]any)
+	for _, key := range []string{"$defs", "definitions"} {
+		if sub, ok := root[key].(map[string]any); ok {
+			for name, val := range sub {
+				defs["#/"+key+"/"+name] = val
+			}
+		}
+	}
+	return defs
+}
+
+func cleanSchemaNode(v any, defs map[string]any, visiting map[string]bool) any {
 	switch node := v.(type) {
 	case map[string]any:
+		// Dereference local $ref (#/$defs/... or #/definitions/...) when available.
+		if ref, ok := node["$ref"].(string); ok && ref != "" {
+			if target, found := defs[ref]; found && !visiting[ref] {
+				visiting[ref] = true
+				resolved := cleanSchemaNode(target, defs, visiting)
+				delete(visiting, ref)
+				if rm, ok := resolved.(map[string]any); ok {
+					// Preserve sibling description if provided alongside $ref.
+					if desc, hasDesc := node["description"]; hasDesc {
+						if _, has := rm["description"]; !has {
+							rm["description"] = desc
+						}
+					}
+					return rm
+				}
+				return resolved
+			}
+			// Unresolvable or cyclic $ref: degrade gracefully to generic object.
+			fallback := map[string]any{"type": "object"}
+			if desc, ok := node["description"]; ok {
+				fallback["description"] = desc
+			}
+			return fallback
+		}
+
+		// Collapse nullable anyOf / oneOf patterns (common in Pydantic/FastMCP/Zod schemas),
+		// e.g. {"anyOf": [{"type": "string"}, {"type": "null"}]} -> {"type": "string", "nullable": true}.
+		for _, unionKey := range []string{"anyOf", "oneOf"} {
+			if rawUnion, ok := node[unionKey].([]any); ok && len(rawUnion) > 0 {
+				var nonNull []map[string]any
+				sawNull := false
+				for _, branch := range rawUnion {
+					bm, ok := branch.(map[string]any)
+					if !ok {
+						continue
+					}
+					if t, _ := bm["type"].(string); t == "null" {
+						sawNull = true
+						continue
+					}
+					if cleaned, ok := cleanSchemaNode(bm, defs, visiting).(map[string]any); ok {
+						nonNull = append(nonNull, cleaned)
+					}
+				}
+				if len(nonNull) == 1 {
+					merged := make(map[string]any, len(nonNull[0])+2)
+					for k, val := range nonNull[0] {
+						merged[k] = val
+					}
+					if sawNull {
+						merged["nullable"] = true
+					}
+					if desc, ok := node["description"]; ok {
+						if _, has := merged["description"]; !has {
+							merged["description"] = desc
+						}
+					}
+					return merged
+				}
+			}
+		}
+
 		out := make(map[string]any, len(node))
 		for k, val := range node {
-			if k == "$schema" || k == "additionalProperties" {
+			switch k {
+			case "$schema", "$id", "$defs", "definitions", "additionalProperties",
+				"default", "title", "examples", "exclusiveMinimum", "exclusiveMaximum",
+				"patternProperties", "propertyNames", "unevaluatedProperties", "contentEncoding":
 				continue
+			case "const":
+				if _, hasEnum := out["enum"]; !hasEnum {
+					out["enum"] = []any{val}
+				}
+				continue
+			case "type":
+				// Handle JSON Schema type arrays like ["string", "null"].
+				if arr, ok := val.([]any); ok {
+					var chosen string
+					nullable := false
+					for _, elem := range arr {
+						if s, ok := elem.(string); ok {
+							if s == "null" {
+								nullable = true
+							} else if chosen == "" {
+								chosen = s
+							}
+						}
+					}
+					if chosen != "" {
+						out["type"] = chosen
+					}
+					if nullable {
+						out["nullable"] = true
+					}
+					continue
+				}
+				out["type"] = val
+			case "properties":
+				// Preserve exact property keys (do not strip user properties named "title" or "default").
+				if props, ok := val.(map[string]any); ok {
+					cleanProps := make(map[string]any, len(props))
+					for pk, pv := range props {
+						cleanProps[pk] = cleanSchemaNode(pv, defs, visiting)
+					}
+					out["properties"] = cleanProps
+				}
+			default:
+				out[k] = cleanSchemaNode(val, defs, visiting)
 			}
-			out[k] = cleanSchemaNode(val)
 		}
 		return out
 	case []any:
 		out := make([]any, len(node))
 		for i, item := range node {
-			out[i] = cleanSchemaNode(item)
+			out[i] = cleanSchemaNode(item, defs, visiting)
 		}
 		return out
 	default:
 		return v
 	}
+}
+
+func randomGeminiCallID(seq int) string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("gemini_call_%d", seq)
+	}
+	return fmt.Sprintf("gemini_call_%s_%d", hex.EncodeToString(b[:]), seq)
 }
 
 type geminiResponse struct {
@@ -309,6 +444,10 @@ type geminiResponse struct {
 		Message string `json:"message"`
 		Status  string `json:"status"`
 	} `json:"error"`
+	PromptFeedback *struct {
+		BlockReason        string `json:"blockReason"`
+		BlockReasonMessage string `json:"blockReasonMessage"`
+	} `json:"promptFeedback"`
 	Candidates []struct {
 		FinishReason string `json:"finishReason"`
 		Content      struct {
@@ -317,6 +456,7 @@ type geminiResponse struct {
 				Thought          bool   `json:"thought"`
 				ThoughtSignature string `json:"thoughtSignature"`
 				FunctionCall     *struct {
+					ID   string          `json:"id"`
 					Name string          `json:"name"`
 					Args json.RawMessage `json:"args"`
 				} `json:"functionCall"`
@@ -333,10 +473,15 @@ type geminiResponse struct {
 
 func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit func(llm.StreamEvent) error) (*llm.Response, error) {
 	acc := &geminiAccumulator{includeThoughts: includeThoughts}
+	sawDone := false
 
 	err := llm.ReadSSE(ctx, r, func(ev llm.SSEEvent) error {
 		data := strings.TrimSpace(ev.Data)
-		if data == "" || data == "[DONE]" {
+		if data == "" {
+			return nil
+		}
+		if data == "[DONE]" {
+			sawDone = true
 			return nil
 		}
 		var chunk geminiResponse
@@ -347,6 +492,9 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 	})
 	if err != nil {
 		return nil, err
+	}
+	if !sawDone && acc.stopReason == "" {
+		return nil, fmt.Errorf("gemini: stream ended unexpectedly before completion")
 	}
 	return acc.finish(emit)
 }
@@ -386,6 +534,13 @@ func (a *geminiAccumulator) consume(chunk *geminiResponse, emit func(llm.StreamE
 		}
 	}
 	if len(chunk.Candidates) == 0 {
+		if chunk.PromptFeedback != nil && chunk.PromptFeedback.BlockReason != "" {
+			msg := chunk.PromptFeedback.BlockReason
+			if chunk.PromptFeedback.BlockReasonMessage != "" {
+				msg += ": " + chunk.PromptFeedback.BlockReasonMessage
+			}
+			return fmt.Errorf("gemini prompt blocked (%s)", msg)
+		}
 		return nil
 	}
 	cand := chunk.Candidates[0]
@@ -407,14 +562,11 @@ func (a *geminiAccumulator) consume(chunk *geminiResponse, emit func(llm.StreamE
 			}
 			continue
 		}
-		if p.Text != "" {
-			a.textBuf.WriteString(p.Text)
-			if err := emit(llm.StreamEvent{Type: llm.EventTextDelta, Text: p.Text}); err != nil {
-				return err
-			}
-		}
 		if p.FunctionCall != nil {
-			id := fmt.Sprintf("gemini_call_%d", len(a.toolCalls)+1)
+			id := p.FunctionCall.ID
+			if id == "" {
+				id = randomGeminiCallID(len(a.toolCalls) + 1)
+			}
 			tc := llm.ToolCallPart(id, p.FunctionCall.Name, p.FunctionCall.Args)
 			tc.ThoughtSignature = p.ThoughtSignature
 			a.toolCalls = append(a.toolCalls, tc)
@@ -422,6 +574,17 @@ func (a *geminiAccumulator) consume(chunk *geminiResponse, emit func(llm.StreamE
 				return err
 			}
 			if err := emit(llm.StreamEvent{Type: llm.EventToolCallDone, ToolCallID: tc.ToolCallID, ToolName: tc.ToolName, ToolCall: &tc}); err != nil {
+				return err
+			}
+			continue
+		}
+		// Gemini 2.5/3 may attach a trailing thoughtSignature to text or empty parts.
+		if p.ThoughtSignature != "" {
+			a.thinkingSig = p.ThoughtSignature
+		}
+		if p.Text != "" {
+			a.textBuf.WriteString(p.Text)
+			if err := emit(llm.StreamEvent{Type: llm.EventTextDelta, Text: p.Text}); err != nil {
 				return err
 			}
 		}
@@ -432,14 +595,15 @@ func (a *geminiAccumulator) consume(chunk *geminiResponse, emit func(llm.StreamE
 func (a *geminiAccumulator) finish(emit func(llm.StreamEvent) error) (*llm.Response, error) {
 	var parts []llm.ContentPart
 	if a.thinkingBuf.Len() > 0 || a.thinkingSig != "" {
-		parts = append(parts, llm.ThinkingPart(a.thinkingBuf.String(), a.thinkingSig))
+		parts = append(parts, llm.ThinkingPartForProvider(a.thinkingBuf.String(), a.thinkingSig, config.ProviderGemini))
 	}
 	if a.textBuf.Len() > 0 {
 		parts = append(parts, llm.TextPart(a.textBuf.String()))
 	}
 	parts = append(parts, a.toolCalls...)
 
-	if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &a.usage}); err != nil {
+	u := a.usage
+	if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &u}); err != nil {
 		return nil, err
 	}
 	if err := emit(llm.StreamEvent{Type: llm.EventDone, StopReason: a.stopReason}); err != nil {

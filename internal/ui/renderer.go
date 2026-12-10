@@ -41,14 +41,16 @@ type TerminalRenderer struct {
 	Color     bool
 	ShowUsage bool
 
-	mu                 sync.Mutex
-	section            renderSection
-	outEndsNewline     bool
-	statusEndsNewline  bool
-	outHasText         bool
-	turnUsage          llm.Usage
-	hasTurnUsage       bool
-	toolStarts         map[string]time.Time
+	mu                sync.Mutex
+	section           renderSection
+	thinkingStyled    bool
+	outEndsNewline    bool
+	statusEndsNewline bool
+	outHasText        bool
+	turnUsage         llm.Usage
+	hasTurnUsage      bool
+	toolStarts        map[string]time.Time
+	subagentStarts    map[string]time.Time
 }
 
 // NewTerminalRenderer creates a renderer auto-detecting TTY color support.
@@ -64,11 +66,12 @@ func NewTerminalRenderer(out, statusOut io.Writer, showUsage bool) *TerminalRend
 		outEndsNewline:    true,
 		statusEndsNewline: true,
 		toolStarts:        make(map[string]time.Time),
+		subagentStarts:    make(map[string]time.Time),
 	}
 }
 
 func shouldUseColor(w io.Writer) bool {
-	if os.Getenv("NO_COLOR") != "" {
+	if os.Getenv("NO_COLOR") != "" || strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb") {
 		return false
 	}
 	f, ok := w.(*os.File)
@@ -105,6 +108,13 @@ func (r *TerminalRenderer) ensureStatusNewline() {
 	}
 }
 
+func (r *TerminalRenderer) closeThinkingStyle() {
+	if r.thinkingStyled {
+		_, _ = io.WriteString(r.StatusOut, ansiReset)
+		r.thinkingStyled = false
+	}
+}
+
 func (r *TerminalRenderer) OnThinkingDelta(text string) {
 	if text == "" {
 		return
@@ -115,13 +125,17 @@ func (r *TerminalRenderer) OnThinkingDelta(text string) {
 	if r.section != sectionThinking {
 		r.ensureStatusNewline()
 		_, _ = io.WriteString(r.StatusOut, r.style(ansiDim+ansiItalic, "thinking:")+"\n")
+		if r.Color {
+			_, _ = io.WriteString(r.StatusOut, ansiDim+ansiItalic)
+			r.thinkingStyled = true
+		}
 		r.section = sectionThinking
 		r.statusEndsNewline = true
 		if r.Out == r.StatusOut {
 			r.outEndsNewline = true
 		}
 	}
-	_, _ = io.WriteString(r.StatusOut, r.style(ansiDim+ansiItalic, text))
+	_, _ = io.WriteString(r.StatusOut, text)
 	r.statusEndsNewline = strings.HasSuffix(text, "\n")
 	if r.Out == r.StatusOut {
 		r.outEndsNewline = r.statusEndsNewline
@@ -136,6 +150,7 @@ func (r *TerminalRenderer) OnTextDelta(text string) {
 	defer r.mu.Unlock()
 
 	if r.section != sectionText {
+		r.closeThinkingStyle()
 		if r.section == sectionThinking || r.section == sectionTool {
 			r.ensureStatusNewline()
 			if r.Out == r.StatusOut {
@@ -163,6 +178,7 @@ func (r *TerminalRenderer) OnToolCallStart(id string, _ string, summary string) 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	r.closeThinkingStyle()
 	if r.toolStarts == nil {
 		r.toolStarts = make(map[string]time.Time)
 	}
@@ -204,6 +220,11 @@ func (r *TerminalRenderer) OnSubagentStart(targetAgent, task string, depth int) 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	r.closeThinkingStyle()
+	if r.subagentStarts == nil {
+		r.subagentStarts = make(map[string]time.Time)
+	}
+	r.subagentStarts[targetAgent] = time.Now()
 	r.ensureStatusNewline()
 	r.section = sectionTool
 	fmt.Fprintf(r.StatusOut, "%s %s\n",
@@ -220,10 +241,17 @@ func (r *TerminalRenderer) OnSubagentEnd(targetAgent string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	var durTag string
+	if started, ok := r.subagentStarts[targetAgent]; ok {
+		delete(r.subagentStarts, targetAgent)
+		if d := time.Since(started); d >= 50*time.Millisecond {
+			durTag = " " + r.style(ansiDim, "("+formatDuration(d)+")")
+		}
+	}
 	if err != nil {
-		fmt.Fprintf(r.StatusOut, "  %s subagent %s failed: %v\n", r.style(ansiRed, "✗"), targetAgent, err)
+		fmt.Fprintf(r.StatusOut, "  %s subagent %s failed: %v%s\n", r.style(ansiRed, "✗"), targetAgent, err, durTag)
 	} else {
-		fmt.Fprintf(r.StatusOut, "  %s subagent %s finished\n", r.style(ansiGreen, "✓"), targetAgent)
+		fmt.Fprintf(r.StatusOut, "  %s subagent %s finished%s\n", r.style(ansiGreen, "✓"), targetAgent, durTag)
 	}
 	r.statusEndsNewline = true
 	if r.Out == r.StatusOut {
@@ -242,6 +270,7 @@ func (r *TerminalRenderer) OnTurnEnd(_ string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	r.closeThinkingStyle()
 	r.ensureOutNewline()
 	r.ensureStatusNewline()
 	if r.ShowUsage && r.hasTurnUsage && (r.turnUsage.InputTokens > 0 || r.turnUsage.OutputTokens > 0) {
@@ -266,12 +295,14 @@ func (r *TerminalRenderer) OnTurnEnd(_ string) {
 	r.outEndsNewline = true
 	r.statusEndsNewline = true
 	clear(r.toolStarts)
+	clear(r.subagentStarts)
 }
 
 // Reset cleans up state after an interrupted turn.
 func (r *TerminalRenderer) Reset() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.closeThinkingStyle()
 	r.ensureOutNewline()
 	r.ensureStatusNewline()
 	r.section = sectionIdle
@@ -281,6 +312,7 @@ func (r *TerminalRenderer) Reset() {
 	r.outEndsNewline = true
 	r.statusEndsNewline = true
 	clear(r.toolStarts)
+	clear(r.subagentStarts)
 }
 
 func formatDuration(d time.Duration) string {

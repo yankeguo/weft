@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -357,5 +358,48 @@ func TestFSConfinementAndSymlinkEscape(t *testing.T) {
 		if strings.Contains(w, "leak-file") || strings.Contains(w, "leak-dir") || strings.Contains(w, "secret.txt") {
 			t.Fatalf("Walk exposed escaping symlink entry %q (walked=%v)", w, walked)
 		}
+	}
+
+	// 7. Operations after Close() must return errors cleanly without panicking.
+	if err := sb.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := sb.ReadFile("sub/hello.txt", 1024); err == nil {
+		t.Fatalf("expected ReadFile after Close to return error")
+	}
+	if err := sb.WriteFileAtomic("sub/after.txt", []byte("x"), 0o644); err == nil {
+		t.Fatalf("expected WriteFileAtomic after Close to return error")
+	}
+}
+
+func TestBashEnvPassSecurityAndNilIsolationScrubbing(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("WEFT_BASH_ENV_PASS", "LD_PRELOAD,BASH_ENV,*,[broken")
+	_, invalid, hasCatchAll := ValidateBashEnvPass(root)
+	if len(invalid) != 1 || invalid[0] != "[broken" || !hasCatchAll {
+		t.Fatalf("unexpected ValidateBashEnvPass result: invalid=%v hasCatchAll=%v", invalid, hasCatchAll)
+	}
+
+	// Even when explicitly listed, loader/shell injection vars stay blocked,
+	// and unlisted secrets stay scrubbed even when iso == nil.
+	t.Setenv("WEFT_BASH_ENV_PASS", "LD_PRELOAD,BASH_ENV,SAFE_CUSTOM")
+	t.Setenv("LD_PRELOAD", "/tmp/evil.so")
+	t.Setenv("BASH_ENV", "/tmp/evil.sh")
+	t.Setenv("SAFE_CUSTOM", "ok")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-secret")
+
+	cmd := exec.Command("/bin/sh", "-c", "true")
+	ConfigureCmd(cmd, nil, root)
+	sawSafe := false
+	for _, kv := range cmd.Env {
+		if strings.HasPrefix(kv, "LD_PRELOAD=") || strings.HasPrefix(kv, "BASH_ENV=") || strings.HasPrefix(kv, "ANTHROPIC_API_KEY=") {
+			t.Fatalf("dangerous or secret env leaked via ConfigureCmd(nil): %q", kv)
+		}
+		if kv == "SAFE_CUSTOM=ok" {
+			sawSafe = true
+		}
+	}
+	if !sawSafe {
+		t.Fatalf("expected SAFE_CUSTOM=ok to pass through WEFT_BASH_ENV_PASS")
 	}
 }

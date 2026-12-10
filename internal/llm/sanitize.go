@@ -7,15 +7,21 @@ import (
 	"strings"
 )
 
-// SafeJSONArgs ensures tool arguments are always valid JSON (defaulting to "{}").
+// SafeJSONArgs ensures tool arguments are always a valid JSON object (defaulting to "{}").
 func SafeJSONArgs(raw json.RawMessage) json.RawMessage {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || !json.Valid(trimmed) {
+	if !IsValidJSONObject(trimmed) {
 		return json.RawMessage(`{}`)
 	}
 	out := make(json.RawMessage, len(trimmed))
 	copy(out, trimmed)
 	return out
+}
+
+// IsValidJSONObject reports whether raw is a syntactically valid JSON object ({...}).
+func IsValidJSONObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid(trimmed)
 }
 
 // PrepareMessages clones messages and downgrades any PartImage items to text placeholders

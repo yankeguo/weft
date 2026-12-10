@@ -10,18 +10,20 @@ import (
 )
 
 // MarkdownRenderer wraps Glamour with zero-margin styling, dark/light selection
-// (without runtime OSC terminal queries), width caching, and streaming fence closure.
+// (without runtime OSC terminal queries), multi-width caching, and streaming fence closure.
 type MarkdownRenderer struct {
 	dark bool
 
-	mu       sync.Mutex
-	width    int
-	renderer *glamour.TermRenderer
+	mu        sync.Mutex
+	renderers map[int]*glamour.TermRenderer
 }
 
 // NewMarkdownRenderer creates a Markdown renderer using the given dark/light palette.
 func NewMarkdownRenderer(dark bool) *MarkdownRenderer {
-	return &MarkdownRenderer{dark: dark}
+	return &MarkdownRenderer{
+		dark:      dark,
+		renderers: make(map[int]*glamour.TermRenderer, 4),
+	}
 }
 
 // Render converts Markdown source into styled terminal ANSI wrapped cleanly to width.
@@ -50,8 +52,11 @@ func (m *MarkdownRenderer) Render(src string, width int) string {
 func (m *MarkdownRenderer) getRenderer(width int) (*glamour.TermRenderer, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.renderer != nil && m.width == width {
-		return m.renderer, nil
+	if m.renderers == nil {
+		m.renderers = make(map[int]*glamour.TermRenderer, 4)
+	}
+	if r, ok := m.renderers[width]; ok && r != nil {
+		return r, nil
 	}
 
 	styleCfg := buildMarkdownStyle(m.dark)
@@ -63,8 +68,12 @@ func (m *MarkdownRenderer) getRenderer(width int) (*glamour.TermRenderer, error)
 	if err != nil {
 		return nil, err
 	}
-	m.width = width
-	m.renderer = r
+	// Keep up to 6 cached widths so BlockSystem (width-2) and BlockAssistant (width)
+	// never thrash each other without letting repeated terminal resizes grow unboundedly.
+	if len(m.renderers) >= 6 {
+		clear(m.renderers)
+	}
+	m.renderers[width] = r
 	return r, nil
 }
 

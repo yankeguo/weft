@@ -2,13 +2,46 @@ package tui
 
 import (
 	"image/color"
+	"os"
+	"strconv"
+	"strings"
 
+	"charm.land/bubbles/v2/textarea"
 	"charm.land/lipgloss/v2"
 )
 
+// DetectDarkBackgroundFromEnv guesses whether the terminal uses a dark background
+// using COLORFGBG without blocking on an OSC 11 terminal query. Bubble Tea programs
+// refine this automatically once tea.BackgroundColorMsg arrives.
+func DetectDarkBackgroundFromEnv() bool {
+	raw := strings.TrimSpace(os.Getenv("COLORFGBG"))
+	if raw == "" {
+		return true
+	}
+	parts := strings.Split(raw, ";")
+	bgStr := strings.TrimSpace(parts[len(parts)-1])
+	bg, err := strconv.Atoi(bgStr)
+	if err != nil {
+		return true
+	}
+	// Standard ANSI light backgrounds: 7 (light gray) and 9..15 (bright colors/white).
+	if bg == 7 || (bg >= 9 && bg <= 15) {
+		return false
+	}
+	return true
+}
+
 // Theme holds adaptive dark/light styles shared across the weft TUI.
 type Theme struct {
-	Brand       lipgloss.Style
+	IsDark        bool
+	HeaderBg      color.Color
+	SetupHeaderBg color.Color
+	AccentColor   color.Color
+	SetupColor    color.Color
+	FgColor       color.Color
+	MutedColor    color.Color
+
+	Brand           lipgloss.Style
 	ModeBadge       lipgloss.Style
 	SetupBadge      lipgloss.Style
 	SetupOuterFrame lipgloss.Style
@@ -17,14 +50,14 @@ type Theme struct {
 	SetupRule       lipgloss.Style
 	SetupInputBox   lipgloss.Style
 	HeaderBar       lipgloss.Style
-	HeaderKey   lipgloss.Style
-	HeaderVal   lipgloss.Style
-	Muted       lipgloss.Style
-	SubtleRule  lipgloss.Style
-	BadgeVision lipgloss.Style
-	BadgeThink  lipgloss.Style
-	BadgeUsage  lipgloss.Style
-	BadgeImage  lipgloss.Style
+	HeaderKey       lipgloss.Style
+	HeaderVal       lipgloss.Style
+	Muted           lipgloss.Style
+	SubtleRule      lipgloss.Style
+	BadgeVision     lipgloss.Style
+	BadgeThink      lipgloss.Style
+	BadgeUsage      lipgloss.Style
+	BadgeImage      lipgloss.Style
 
 	UserLabel      lipgloss.Style
 	UserBar        lipgloss.Style
@@ -49,12 +82,14 @@ type Theme struct {
 	ErrorText   lipgloss.Style
 	SuccessText lipgloss.Style
 
-	ApprovalBox     lipgloss.Style
-	ApprovalTitle   lipgloss.Style
-	ApprovalKey     lipgloss.Style
-	ApprovalKeyDeny lipgloss.Style
-	DiffAdd         lipgloss.Style
-	DiffDel         lipgloss.Style
+	ApprovalBox         lipgloss.Style
+	ApprovalBoxDanger   lipgloss.Style
+	ApprovalTitle       lipgloss.Style
+	ApprovalDangerTitle lipgloss.Style
+	ApprovalKey         lipgloss.Style
+	ApprovalKeyDeny     lipgloss.Style
+	DiffAdd             lipgloss.Style
+	DiffDel             lipgloss.Style
 
 	PopupBox      lipgloss.Style
 	PopupItem     lipgloss.Style
@@ -88,10 +123,11 @@ func NewTheme(isDark bool) Theme {
 	amber := pick("#B45309", "#FBBF24")
 	green := pick("#15803D", "#4ADE80")
 	red := pick("#DC2626", "#F87171")
+	redBg := pick("#DC2626", "#DC2626")
 	cyan := pick("#0369A1", "#38BDF8")
 	border := pick("#D1D5DB", "#374151")
-	muted := pick("#6B7280", "#9CA3AF")
-	dimText := pick("#9CA3AF", "#6B7280")
+	muted := pick("#4B5563", "#9CA3AF")
+	dimText := pick("#6B7280", "#6B7280")
 	fg := pick("#111827", "#F3F4F6")
 	headerBg := pick("#F3F4F6", "#161B26")
 	badgeBg := pick("#E5E7EB", "#1F2937")
@@ -100,6 +136,14 @@ func NewTheme(isDark bool) Theme {
 	onRed := pick("#FFFFFF", "#FFFFFF")
 
 	return Theme{
+		IsDark:        isDark,
+		HeaderBg:      headerBg,
+		SetupHeaderBg: orangeBg,
+		AccentColor:   accent,
+		SetupColor:    orange,
+		FgColor:       fg,
+		MutedColor:    muted,
+
 		Brand: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(accent),
@@ -224,9 +268,16 @@ func NewTheme(isDark bool) Theme {
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(amber).
 			Padding(0, 1),
+		ApprovalBoxDanger: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(red).
+			Padding(0, 1),
 		ApprovalTitle: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(amber),
+		ApprovalDangerTitle: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(red),
 		ApprovalKey: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(onAccent).
@@ -235,7 +286,7 @@ func NewTheme(isDark bool) Theme {
 		ApprovalKeyDeny: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(onRed).
-			Background(red).
+			Background(redBg).
 			Padding(0, 1),
 		DiffAdd: lipgloss.NewStyle().
 			Foreground(green),
@@ -273,4 +324,31 @@ func NewTheme(isDark bool) Theme {
 			Bold(true).
 			Foreground(amber),
 	}
+}
+
+// TextareaStyles builds adaptive Bubbles v2 textarea styles with a clean transparent
+// cursor line so both light and dark terminals render crisply.
+func (t Theme) TextareaStyles(isSetup bool) textarea.Styles {
+	st := textarea.DefaultStyles(t.IsDark)
+	promptColor := t.AccentColor
+	if isSetup {
+		promptColor = t.SetupColor
+	}
+
+	st.Focused.Base = lipgloss.NewStyle().Foreground(t.FgColor)
+	st.Focused.Text = lipgloss.NewStyle().Foreground(t.FgColor)
+	st.Focused.CursorLine = lipgloss.NewStyle()
+	st.Focused.Prompt = lipgloss.NewStyle().Bold(true).Foreground(promptColor)
+	st.Focused.Placeholder = lipgloss.NewStyle().Foreground(t.MutedColor)
+	st.Focused.EndOfBuffer = lipgloss.NewStyle()
+
+	st.Blurred.Base = lipgloss.NewStyle().Foreground(t.MutedColor)
+	st.Blurred.Text = lipgloss.NewStyle().Foreground(t.MutedColor)
+	st.Blurred.CursorLine = lipgloss.NewStyle()
+	st.Blurred.Prompt = lipgloss.NewStyle().Foreground(t.MutedColor)
+	st.Blurred.Placeholder = lipgloss.NewStyle().Foreground(t.MutedColor)
+	st.Blurred.EndOfBuffer = lipgloss.NewStyle()
+
+	st.Cursor.Color = promptColor
+	return st
 }

@@ -105,6 +105,9 @@ Always be concise.
 	if err != nil {
 		t.Fatalf("weft run cli failed: %v", err)
 	}
+	if !strings.Contains(stdout, `"type":"session"`) || !strings.Contains(stdout, `"user":"cli"`) {
+		t.Fatalf("expected session NDJSON event in cli output:\n%s", stdout)
+	}
 	if _, err := os.Stat(filepath.Join(root, "data", "users", "cli", "workspace")); err != nil {
 		t.Fatalf("expected data/users/cli/workspace dir: %v", err)
 	}

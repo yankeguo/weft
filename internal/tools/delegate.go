@@ -3,7 +3,9 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -57,6 +59,14 @@ func (t *DelegateAgentTool) Execute(ctx context.Context, ectx *ExecContext, args
 		return ErrorResult(fmt.Sprintf("agent %q is not allowed to delegate to %q", ectx.Agent.Name, target)), nil
 	}
 	if _, ok := ectx.Subagents[target]; !ok {
+		avail := make([]string, 0, len(ectx.Subagents))
+		for k := range ectx.Subagents {
+			avail = append(avail, k)
+		}
+		slices.Sort(avail)
+		if len(avail) > 0 {
+			return ErrorResult(fmt.Sprintf("subagent %q not found (available: %s)", target, strings.Join(avail, ", "))), nil
+		}
 		return ErrorResult(fmt.Sprintf("subagent %q not found", target)), nil
 	}
 	maxDepth := ectx.MaxDepth
@@ -69,7 +79,13 @@ func (t *DelegateAgentTool) Execute(ctx context.Context, ectx *ExecContext, args
 
 	out, err := ectx.SubagentRunner.RunSubagent(ctx, target, task, ectx.Depth+1)
 	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return ErrorResult("[subagent interrupted]"), err
+		}
 		return ErrorResult(fmt.Sprintf("subagent %q failed: %v", target, err)), nil
+	}
+	if strings.TrimSpace(out) == "" {
+		return TextResult("(subagent returned empty response)"), nil
 	}
 	return TextResult(out), nil
 }

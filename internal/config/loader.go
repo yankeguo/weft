@@ -147,7 +147,9 @@ func loadModelsDir(reg *Registry, dir string, lookup func(string) (string, bool)
 		missing = append(missing, m2...)
 
 		headers := make(map[string]string, len(fm.Headers))
+		rawHeaders := make(map[string]string, len(fm.Headers))
 		for k, v := range fm.Headers {
+			rawHeaders[k] = v
 			ev, mh := dotenv.Expand(v, lookup)
 			missing = append(missing, mh...)
 			headers[k] = ev
@@ -234,6 +236,7 @@ func loadModelsDir(reg *Registry, dir string, lookup func(string) (string, bool)
 			RawAPIKey:      strings.TrimSpace(fm.APIKey),
 			MissingEnvVars: dedupeStrings(missing),
 			Headers:        headers,
+			RawHeaders:     rawHeaders,
 			Timeout:        timeout,
 			Default:        fm.Default,
 			Vision:         vision,
@@ -362,6 +365,13 @@ func loadSkillsDir(reg *Registry, dir string) {
 		if name == "" {
 			name = entry.Name()
 		}
+		if prev, exists := reg.Skills[name]; exists {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
+				Severity: "warning",
+				File:     skillFile,
+				Message:  fmt.Sprintf("duplicate skill name %q (overrides %s)", name, RelDisplayPath(reg.RootDir, prev.FilePath)),
+			})
+		}
 		files := listCompanionFiles(skillDir)
 		reg.Skills[name] = &SkillConfig{
 			Name:        name,
@@ -469,13 +479,16 @@ func loadMCPServersDir(reg *Registry, dir string, lookup func(string) (string, b
 		var missing []string
 		cmdExpanded, m1 := dotenv.Expand(strings.TrimSpace(fm.Command), lookup)
 		missing = append(missing, m1...)
-		urlExpanded, m2 := dotenv.Expand(strings.TrimSpace(fm.URL), lookup)
+		rawURL := strings.TrimSpace(fm.URL)
+		urlExpanded, m2 := dotenv.Expand(rawURL, lookup)
 		missing = append(missing, m2...)
 		workDirExpanded, m3 := dotenv.Expand(strings.TrimSpace(fm.WorkDir), lookup)
 		missing = append(missing, m3...)
 
 		argsExpanded := make([]string, 0, len(fm.Args))
+		rawArgs := make([]string, 0, len(fm.Args))
 		for _, a := range fm.Args {
+			rawArgs = append(rawArgs, a)
 			ea, ma := dotenv.Expand(a, lookup)
 			missing = append(missing, ma...)
 			argsExpanded = append(argsExpanded, ea)
@@ -508,10 +521,12 @@ func loadMCPServersDir(reg *Registry, dir string, lookup func(string) (string, b
 			Timeout:         timeout,
 			Command:         cmdExpanded,
 			Args:            argsExpanded,
+			RawArgs:         rawArgs,
 			Env:             envExpanded,
 			RawEnv:          rawEnv,
 			WorkDir:         workDirExpanded,
 			URL:             urlExpanded,
+			RawURL:          rawURL,
 			Headers:         headersExpanded,
 			RawHeaders:      rawHeaders,
 			Tools:           fm.Tools,

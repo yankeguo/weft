@@ -43,7 +43,19 @@ func (e *APIError) Error() string {
 // extractAPIErrorMessage parses common provider JSON error envelopes into a concise message.
 func extractAPIErrorMessage(body string) string {
 	trimmed := strings.TrimSpace(body)
-	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []json.RawMessage
+		if err := json.Unmarshal([]byte(trimmed), &arr); err == nil && len(arr) > 0 {
+			if msg := extractAPIErrorMessage(string(arr[0])); msg != "" {
+				return msg
+			}
+		}
+		return trimmed
+	}
+	if !strings.HasPrefix(trimmed, "{") {
 		return trimmed
 	}
 	var env map[string]any
@@ -57,17 +69,20 @@ func extractAPIErrorMessage(body string) string {
 				return s
 			}
 		case map[string]any:
-			var parts []string
+			var kind string
 			if typ, _ := v["type"].(string); strings.TrimSpace(typ) != "" {
-				parts = append(parts, strings.TrimSpace(typ))
+				kind = strings.TrimSpace(typ)
 			} else if status, _ := v["status"].(string); strings.TrimSpace(status) != "" {
-				parts = append(parts, strings.TrimSpace(status))
+				kind = strings.TrimSpace(status)
 			}
 			if m, _ := v["message"].(string); strings.TrimSpace(m) != "" {
-				if len(parts) > 0 {
-					return parts[0] + ": " + strings.TrimSpace(m)
+				if kind != "" {
+					return kind + ": " + strings.TrimSpace(m)
 				}
 				return strings.TrimSpace(m)
+			}
+			if kind != "" {
+				return kind
 			}
 		}
 	}
@@ -75,6 +90,29 @@ func extractAPIErrorMessage(body string) string {
 		return strings.TrimSpace(m)
 	}
 	return trimmed
+}
+
+// BuildHeaders merges default and override HTTP headers using canonical header names
+// so overrides deterministically win regardless of casing.
+func BuildHeaders(defaults, overrides map[string]string) map[string]string {
+	out := make(map[string]string, len(defaults)+len(overrides))
+	for k, v := range defaults {
+		out[http.CanonicalHeaderKey(k)] = v
+	}
+	for k, v := range overrides {
+		out[http.CanonicalHeaderKey(k)] = v
+	}
+	return out
+}
+
+// DrainAndClose drains a bounded tail from r before closing so Go's HTTP transport
+// can reuse persistent keep-alive connections after non-streaming JSON decodes.
+func DrainAndClose(r io.ReadCloser) {
+	if r == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(r, 64*1024))
+	_ = r.Close()
 }
 
 // Retryable reports whether the error status code warrants an automatic retry.
@@ -147,7 +185,7 @@ func DoJSONRequest(ctx context.Context, client *http.Client, provider, method, u
 		}
 
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyLen))
-		resp.Body.Close()
+		DrainAndClose(resp.Body)
 
 		apiErr := &APIError{
 			Provider:   provider,

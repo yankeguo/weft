@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/yankeguo/weft/internal/llm"
@@ -116,7 +117,10 @@ func (s *Session) SaveAsset(data []byte, mimeType, origName string) (string, err
 	fileName := hashPrefix + ext
 	fullPath := filepath.Join(s.AssetsDir(), fileName)
 
-	if _, err := os.Stat(fullPath); errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(fullPath); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("stat asset %s: %w", fullPath, err)
+		}
 		tmp, err := os.CreateTemp(s.AssetsDir(), ".asset-*")
 		if err != nil {
 			return "", fmt.Errorf("create temp asset: %w", err)
@@ -126,6 +130,11 @@ func (s *Session) SaveAsset(data []byte, mimeType, origName string) (string, err
 			tmp.Close()
 			os.Remove(tmpName)
 			return "", fmt.Errorf("write asset: %w", err)
+		}
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			return "", fmt.Errorf("sync asset: %w", err)
 		}
 		if err := tmp.Close(); err != nil {
 			os.Remove(tmpName)
@@ -140,7 +149,7 @@ func (s *Session) SaveAsset(data []byte, mimeType, origName string) (string, err
 	return assetsDirName + "/" + fileName, nil
 }
 
-// ReadAsset reads a stored asset by relative path (strictly confined to this session's assets dir).
+// ReadAsset reads a stored asset by relative path (strictly confined via os.OpenRoot to this session's assets dir).
 func (s *Session) ReadAsset(relPath string) ([]byte, error) {
 	cleanRel := filepath.Clean(filepath.FromSlash(relPath))
 	if filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, "..") {
@@ -152,7 +161,36 @@ func (s *Session) ReadAsset(relPath string) ([]byte, error) {
 	if err != nil || strings.HasPrefix(relToAssets, "..") || relToAssets == "." {
 		return nil, fmt.Errorf("asset path %q escapes session assets directory", relPath)
 	}
-	return os.ReadFile(fullPath)
+	root, err := os.OpenRoot(assetsRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open session assets root: %w", err)
+	}
+	defer root.Close()
+
+	f, err := root.OpenFile(filepath.ToSlash(relToAssets), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("asset %q is not a regular file", relPath)
+	}
+	if info.Size() > MaxAssetBytes {
+		return nil, fmt.Errorf("asset %q exceeds maximum allowed size of %d bytes", relPath, MaxAssetBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, MaxAssetBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxAssetBytes {
+		return nil, fmt.Errorf("asset %q exceeds maximum allowed size of %d bytes", relPath, MaxAssetBytes)
+	}
+	return data, nil
 }
 
 // PersistAssets saves any in-memory PartImage payloads into session assets and records AssetPath.
@@ -266,7 +304,8 @@ func (st *Store) Create(uctx *UserContext, meta Meta) (*Session, error) {
 	if err := ValidateUser(uctx.User); err != nil {
 		return nil, err
 	}
-	if meta.ID == "" {
+	autoID := meta.ID == ""
+	if autoID {
 		meta.ID = generateSessionID()
 	}
 	if err := ValidateSessionID(meta.ID); err != nil {
@@ -282,8 +321,20 @@ func (st *Store) Create(uctx *UserContext, meta Meta) (*Session, error) {
 	}
 	meta.UpdatedAt = now
 
-	sessDir := filepath.Join(uctx.SessionsDir, meta.ID)
-	if err := os.MkdirAll(sessDir, 0o700); err != nil {
+	if err := os.MkdirAll(uctx.SessionsDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create sessions dir: %w", err)
+	}
+	var sessDir string
+	for attempt := 0; attempt < 8; attempt++ {
+		sessDir = filepath.Join(uctx.SessionsDir, meta.ID)
+		err := os.Mkdir(sessDir, 0o700)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, os.ErrExist) && autoID && attempt+1 < 8 {
+			meta.ID = generateSessionID()
+			continue
+		}
 		return nil, fmt.Errorf("create session dir: %w", err)
 	}
 
@@ -296,6 +347,7 @@ func (st *Store) Create(uctx *UserContext, meta Meta) (*Session, error) {
 		Timestamp: now,
 		Meta:      &meta,
 	}); err != nil {
+		_ = os.RemoveAll(sessDir)
 		return nil, err
 	}
 	return sess, nil
@@ -310,47 +362,57 @@ func (st *Store) AppendMessage(sess *Session, msg llm.Message) error {
 	var titleUpdate string
 	if sess.Meta.Title == "" && msg.Role == llm.RoleUser {
 		if t := summarizeTitle(msg.TextContent()); t != "" {
-			sess.Meta.Title = t
 			titleUpdate = t
 		}
 	}
-	sess.Meta.UpdatedAt = now
-	sess.Messages = append(sess.Messages, msg)
-
-	return st.appendEvent(sess, Event{
+	if err := st.appendEvent(sess, Event{
 		Type:      EventMessage,
 		Timestamp: now,
 		Message:   &msg,
 		Title:     titleUpdate,
-	})
+	}); err != nil {
+		return err
+	}
+	if titleUpdate != "" {
+		sess.Meta.Title = titleUpdate
+	}
+	sess.Meta.UpdatedAt = now
+	sess.Messages = append(sess.Messages, msg)
+	return nil
 }
 
 // AppendAgentSwitch records an agent change (and its bound model) in the session log.
 func (st *Store) AppendAgentSwitch(sess *Session, agent, model string) error {
 	now := time.Now().UTC()
+	if err := st.appendEvent(sess, Event{
+		Type:      EventAgentSwitch,
+		Timestamp: now,
+		Agent:     agent,
+		Model:     model,
+	}); err != nil {
+		return err
+	}
 	sess.Meta.Agent = agent
 	if model != "" {
 		sess.Meta.Model = model
 	}
 	sess.Meta.UpdatedAt = now
-	return st.appendEvent(sess, Event{
-		Type:      EventAgentSwitch,
-		Timestamp: now,
-		Agent:     agent,
-		Model:     model,
-	})
+	return nil
 }
 
 // AppendUsage records token accounting for a turn.
 func (st *Store) AppendUsage(sess *Session, usage llm.Usage) error {
 	now := time.Now().UTC()
-	sess.Usage.Add(usage)
-	sess.Meta.UpdatedAt = now
-	return st.appendEvent(sess, Event{
+	if err := st.appendEvent(sess, Event{
 		Type:      EventUsage,
 		Timestamp: now,
 		Usage:     &usage,
-	})
+	}); err != nil {
+		return err
+	}
+	sess.Usage.Add(usage)
+	sess.Meta.UpdatedAt = now
+	return nil
 }
 
 func (st *Store) appendEvent(sess *Session, ev Event) error {
@@ -362,18 +424,19 @@ func (st *Store) appendEvent(sess *Session, ev Event) error {
 	if err != nil {
 		return fmt.Errorf("open session log: %w", err)
 	}
-	defer f.Close()
 	if _, err := f.Write(append(raw, '\n')); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("write session log: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close session log: %w", err)
 	}
 	return nil
 }
 
 // Load replays session.jsonl for the given user and session ID without reading binary assets.
 func (st *Store) Load(user, id string) (*Session, error) {
-	if user == "" {
-		user = DefaultUser
-	}
+	user = normalizeUser(user)
 	if err := ValidateUser(user); err != nil {
 		return nil, err
 	}
@@ -415,7 +478,11 @@ func (st *Store) Load(user, id string) (*Session, error) {
 				switch ev.Type {
 				case EventMeta:
 					if ev.Meta != nil {
+						prevUpdated := sess.Meta.UpdatedAt
 						sess.Meta = *ev.Meta
+						if prevUpdated.After(sess.Meta.UpdatedAt) {
+							sess.Meta.UpdatedAt = prevUpdated
+						}
 						if sess.Meta.ID == "" {
 							sess.Meta.ID = id
 						}
@@ -457,6 +524,7 @@ func (st *Store) Load(user, id string) (*Session, error) {
 
 // Latest returns the most recently updated session for user.
 func (st *Store) Latest(user string) (*Session, error) {
+	user = normalizeUser(user)
 	summaries, err := st.List(user)
 	if err != nil {
 		return nil, err
@@ -469,9 +537,7 @@ func (st *Store) Latest(user string) (*Session, error) {
 
 // List returns summaries for all sessions belonging to user, sorted newest-first.
 func (st *Store) List(user string) ([]Summary, error) {
-	if user == "" {
-		user = DefaultUser
-	}
+	user = normalizeUser(user)
 	if err := ValidateUser(user); err != nil {
 		return nil, err
 	}
@@ -531,13 +597,13 @@ func (st *Store) loadSummary(user, id string) (Summary, error) {
 	defer f.Close()
 
 	type lightEvent struct {
-		Type      EventType  `json:"type"`
-		Timestamp time.Time  `json:"timestamp"`
-		Meta      *Meta      `json:"meta,omitempty"`
-		Model     string     `json:"model,omitempty"`
-		Agent     string     `json:"agent,omitempty"`
-		Usage     *llm.Usage `json:"usage,omitempty"`
-		Title     string     `json:"title,omitempty"`
+		Type      EventType       `json:"type"`
+		Timestamp time.Time       `json:"timestamp"`
+		Meta      *Meta           `json:"meta,omitempty"`
+		Model     string          `json:"model,omitempty"`
+		Agent     string          `json:"agent,omitempty"`
+		Usage     *llm.Usage      `json:"usage,omitempty"`
+		Title     string          `json:"title,omitempty"`
 		HasMsg    json.RawMessage `json:"message,omitempty"`
 	}
 
@@ -565,7 +631,11 @@ func (st *Store) loadSummary(user, id string) (Summary, error) {
 				switch ev.Type {
 				case EventMeta:
 					if ev.Meta != nil {
+						prevUpdated := sess.Meta.UpdatedAt
 						sess.Meta = *ev.Meta
+						if prevUpdated.After(sess.Meta.UpdatedAt) {
+							sess.Meta.UpdatedAt = prevUpdated
+						}
 						if sess.Meta.ID == "" {
 							sess.Meta.ID = id
 						}
@@ -630,17 +700,18 @@ func (st *Store) ListUsers() ([]string, error) {
 	return users, nil
 }
 
-// Delete atomically removes an entire session directory including session.jsonl and assets/.
+// Delete removes an entire session directory including session.jsonl and assets/.
 func (st *Store) Delete(user, id string) error {
-	if user == "" {
-		user = DefaultUser
-	}
+	user = normalizeUser(user)
 	if err := ValidateUser(user); err != nil {
 		return err
 	}
 	if err := ValidateSessionID(id); err != nil {
 		return err
 	}
+	unlock := st.Lock(user, id)
+	defer unlock()
+
 	sessDir := filepath.Join(UsersRoot(st.RootDir), user, "sessions", id)
 	if _, err := os.Stat(sessDir); errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("session %s/%s not found", user, id)
@@ -648,10 +719,18 @@ func (st *Store) Delete(user, id string) error {
 	return os.RemoveAll(sessDir)
 }
 
+func normalizeUser(user string) string {
+	user = strings.TrimSpace(user)
+	if user == "" {
+		return DefaultUser
+	}
+	return user
+}
+
 func generateSessionID() string {
-	var b [2]byte
+	var b [4]byte
 	_, _ = rand.Read(b[:])
-	return fmt.Sprintf("%s-%s", time.Now().Format("20060102-150405"), hex.EncodeToString(b[:]))
+	return fmt.Sprintf("%s-%s", time.Now().UTC().Format("20060102-150405"), hex.EncodeToString(b[:]))
 }
 
 func inferAssetExtension(mimeType, origName string) string {
@@ -665,13 +744,26 @@ func inferAssetExtension(mimeType, origName string) string {
 	case "image/gif":
 		return ".gif"
 	}
-	if ext := strings.ToLower(filepath.Ext(origName)); ext != "" && len(ext) <= 10 {
+	if ext := strings.ToLower(filepath.Ext(origName)); isSafeExt(ext) {
 		return ext
 	}
-	if exts, err := mime.ExtensionsByType(mimeType); err == nil && len(exts) > 0 {
+	if exts, err := mime.ExtensionsByType(mimeType); err == nil && len(exts) > 0 && isSafeExt(exts[0]) {
 		return exts[0]
 	}
 	return ".bin"
+}
+
+func isSafeExt(ext string) bool {
+	if len(ext) < 2 || len(ext) > 10 || ext[0] != '.' {
+		return false
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
 }
 
 func summarizeTitle(text string) string {

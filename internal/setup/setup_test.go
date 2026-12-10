@@ -490,3 +490,49 @@ func TestSearchModelsDevTool(t *testing.T) {
 		t.Fatalf("expected wizard to show fallback notice and embedded provider, got:\n%s", view)
 	}
 }
+
+func TestWizardPasteAndEscDuringLoading(t *testing.T) {
+	cat := &modelsdev.Catalog{
+		Providers: map[string]modelsdev.Provider{
+			"openai": {
+				ID:     "openai",
+				Name:   "OpenAI",
+				NPM:    "@ai-sdk/openai",
+				Models: map[string]modelsdev.Model{"gpt-5": {ID: "gpt-5", Name: "GPT-5"}},
+			},
+			"anthropic": {
+				ID:     "anthropic",
+				Name:   "Anthropic",
+				NPM:    "@ai-sdk/anthropic",
+				Models: map[string]modelsdev.Model{"claude-sonnet-4-6": {ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6"}},
+			},
+		},
+	}
+	wiz := newModelWizard(context.Background(), t.TempDir(), nil, nil, "")
+	wiz.Update(tea.WindowSizeMsg{Width: 90, Height: 24})
+
+	// Press Enter on "+ Configure a new model" -> stepLoading, then Esc -> stepSelectModel.
+	wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if wiz.step != stepLoading {
+		t.Fatalf("expected stepLoading, got %v", wiz.step)
+	}
+	wiz.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if wiz.step != stepSelectModel {
+		t.Fatalf("expected Esc during loading to return to stepSelectModel, got %v", wiz.step)
+	}
+	// Late catalogLoadedMsg caches catalog without hijacking stepSelectModel.
+	wiz.Update(catalogLoadedMsg{catalog: cat})
+	if wiz.step != stepSelectModel || wiz.catalog == nil {
+		t.Fatalf("expected catalog cached while staying on stepSelectModel, step=%v cat=%v", wiz.step, wiz.catalog)
+	}
+
+	// Re-entering uses cached catalog immediately, and PasteMsg filters providers.
+	wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if wiz.step != stepProvider {
+		t.Fatalf("expected immediate stepProvider from cached catalog, got %v", wiz.step)
+	}
+	wiz.Update(tea.PasteMsg{Content: "anthro"})
+	if len(wiz.provFiltered) != 1 || wiz.provFiltered[0].ID != "anthropic" {
+		t.Fatalf("expected PasteMsg to filter to anthropic, got %+v", wiz.provFiltered)
+	}
+}

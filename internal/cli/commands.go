@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"charm.land/lipgloss/v2"
 	"golang.org/x/term"
@@ -24,6 +25,7 @@ import (
 	"github.com/yankeguo/weft/internal/session"
 	"github.com/yankeguo/weft/internal/setup"
 	"github.com/yankeguo/weft/internal/tools"
+	"github.com/yankeguo/weft/internal/tui"
 	"github.com/yankeguo/weft/internal/ui"
 )
 
@@ -32,6 +34,7 @@ func (a *App) cmdSetup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	interactive := a.isInteractiveTTY()
 	approvalMode := tools.ApprovalAsk
 	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("WEFT_APPROVAL"))); raw != "" {
 		switch tools.ApprovalMode(raw) {
@@ -40,7 +43,7 @@ func (a *App) cmdSetup(ctx context.Context) error {
 		default:
 			return fmt.Errorf("invalid WEFT_APPROVAL %q (expected ask|auto|readonly)", raw)
 		}
-	} else if !a.isStdinTTY() {
+	} else if !interactive {
 		approvalMode = tools.ApprovalReadOnly
 	}
 	return setup.Run(ctx, setup.Options{
@@ -48,7 +51,7 @@ func (a *App) cmdSetup(ctx context.Context) error {
 		Stdin:        a.Stdin,
 		Stdout:       a.Stdout,
 		Stderr:       a.Stderr,
-		IsTTY:        a.isStdinTTY(),
+		IsTTY:        interactive,
 		HTTPClient:   a.HTTPClient,
 		ApprovalMode: approvalMode,
 		Version:      a.version(),
@@ -102,6 +105,40 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s), %d mcp server(s)\n", len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers))
 
 	diags := reg.Validate()
+	if isoMode == sandbox.ModeStrict && !isoStatus.UIDActive {
+		diags = append(diags, config.Diagnostic{
+			Severity: "error",
+			Message:  fmt.Sprintf("strict isolation requested but unavailable: %s", isoStatus.Reason),
+		})
+	}
+	if isoStatus.LookupErr != "" {
+		diags = append(diags, config.Diagnostic{
+			Severity: "error",
+			Message:  fmt.Sprintf("uidmap check failed: %s", isoStatus.LookupErr),
+		})
+	}
+	if rawApproval := strings.TrimSpace(os.Getenv("WEFT_APPROVAL")); rawApproval != "" {
+		if _, aerr := (&commonFlags{Approval: rawApproval}).effectiveApproval(tools.ApprovalAsk); aerr != nil {
+			diags = append(diags, config.Diagnostic{
+				Severity: "error",
+				Message:  fmt.Sprintf("invalid WEFT_APPROVAL: %v", aerr),
+			})
+		}
+	}
+	if _, invalidPats, hasCatchAll := sandbox.ValidateBashEnvPass(reg.RootDir); len(invalidPats) > 0 || hasCatchAll {
+		for _, pat := range invalidPats {
+			diags = append(diags, config.Diagnostic{
+				Severity: "error",
+				Message:  fmt.Sprintf("%s contains invalid glob pattern %q", sandbox.EnvBashPass, pat),
+			})
+		}
+		if hasCatchAll {
+			diags = append(diags, config.Diagnostic{
+				Severity: "warning",
+				Message:  fmt.Sprintf("%s contains catch-all pattern \"*\"; this may expose LLM API keys to user bash commands", sandbox.EnvBashPass),
+			})
+		}
+	}
 	if len(diags) == 0 {
 		status := "Status: OK (no errors or warnings)"
 		if color {
@@ -157,14 +194,24 @@ func (a *App) cmdModels(base commonFlags, args []string) error {
 		return err
 	}
 
-	if fs.NArg() >= 2 && fs.Arg(0) == "show" {
-		name := fs.Arg(1)
-		m, ok := reg.Models[name]
-		if !ok {
-			return fmt.Errorf("model %q not found", name)
+	if fs.NArg() > 0 {
+		switch fs.Arg(0) {
+		case "list":
+			// fall through to listing
+		case "show":
+			if fs.NArg() < 2 {
+				return errors.New("usage: weft models show <name>")
+			}
+			name := fs.Arg(1)
+			m, ok := reg.Models[name]
+			if !ok {
+				return fmt.Errorf("model %q not found", name)
+			}
+			a.printModelDetail(m)
+			return nil
+		default:
+			return fmt.Errorf("unknown models action %q (expected list|show <name>)", fs.Arg(0))
 		}
-		a.printModelDetail(m)
-		return nil
 	}
 
 	names := reg.ModelNames()
@@ -205,6 +252,30 @@ func (a *App) printModelDetail(m *config.ModelConfig) {
 	fmt.Fprintf(a.Stdout, "Limits:         context_window=%d max_tokens=%d timeout=%s\n", m.ContextWindow, m.MaxTokens, m.EffectiveTimeout())
 	fmt.Fprintf(a.Stdout, "Thinking:       enabled=%v effort=%q budget_tokens=%d include_thoughts=%v\n",
 		m.Thinking.Enabled, m.Thinking.Effort, m.Thinking.BudgetTokens, m.Thinking.ShouldIncludeThoughts())
+	if m.Temperature != nil || m.TopP != nil || len(m.Stop) > 0 {
+		var sampling []string
+		if m.Temperature != nil {
+			sampling = append(sampling, fmt.Sprintf("temperature=%g", *m.Temperature))
+		}
+		if m.TopP != nil {
+			sampling = append(sampling, fmt.Sprintf("top_p=%g", *m.TopP))
+		}
+		if len(m.Stop) > 0 {
+			sampling = append(sampling, fmt.Sprintf("stop=%v", m.Stop))
+		}
+		fmt.Fprintf(a.Stdout, "Sampling:       %s\n", strings.Join(sampling, " "))
+	}
+	if len(m.Headers) > 0 {
+		keys := make([]string, 0, len(m.Headers))
+		for k := range m.Headers {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		fmt.Fprintln(a.Stdout, "Headers:")
+		for _, k := range keys {
+			fmt.Fprintf(a.Stdout, "  %s: %s\n", k, maskSensitiveKV(k, m.RawHeaders[k], m.Headers[k], m.MissingEnvVars))
+		}
+	}
 	if len(m.MissingEnvVars) > 0 {
 		fmt.Fprintf(a.Stdout, "Missing Env:    %s\n", strings.Join(m.MissingEnvVars, ", "))
 	}
@@ -231,25 +302,49 @@ func (a *App) cmdAgents(base commonFlags, args []string) error {
 	if err != nil {
 		return err
 	}
-	if fs.NArg() >= 2 && fs.Arg(0) == "show" {
-		ag, ok := reg.Agents[fs.Arg(1)]
-		if !ok {
-			return fmt.Errorf("agent %q not found", fs.Arg(1))
+	if fs.NArg() > 0 {
+		switch fs.Arg(0) {
+		case "list":
+			// fall through
+		case "show":
+			if fs.NArg() < 2 {
+				return errors.New("usage: weft agents show <name>")
+			}
+			ag, ok := reg.Agents[fs.Arg(1)]
+			if !ok {
+				return fmt.Errorf("agent %q not found", fs.Arg(1))
+			}
+			modelDisplay := ag.Model
+			if modelDisplay == "" {
+				if def := reg.DefaultModelName(); def != "" {
+					modelDisplay = def + " (inherits default)"
+				} else {
+					modelDisplay = "(inherits default)"
+				}
+			}
+			fmt.Fprintf(a.Stdout, "Name:        %s\n", ag.Name)
+			fmt.Fprintf(a.Stdout, "Default:     %v\n", ag.Default)
+			fmt.Fprintf(a.Stdout, "Source:      %s\n", ag.SourcePath)
+			fmt.Fprintf(a.Stdout, "Description: %s\n", ag.Description)
+			fmt.Fprintf(a.Stdout, "Model:       %s\n", modelDisplay)
+			if ag.Thinking != nil && ag.Thinking.Explicit {
+				fmt.Fprintf(a.Stdout, "Thinking:    %s\n", ag.Thinking.Label())
+			}
+			if ag.Temperature != nil {
+				fmt.Fprintf(a.Stdout, "Temperature: %g\n", *ag.Temperature)
+			}
+			fmt.Fprintf(a.Stdout, "Max Turns:   %d\n", ag.EffectiveMaxTurns())
+			fmt.Fprintf(a.Stdout, "Tools:       %v (disallowed: %v)\n", ag.Tools, ag.DisallowedTools)
+			fmt.Fprintf(a.Stdout, "Skills:      %v\n", ag.Skills)
+			fmt.Fprintf(a.Stdout, "MCP Servers: %s\n", formatMCPServersField(ag.MCPServers))
+			fmt.Fprintf(a.Stdout, "Subagents:   %v\n", ag.Subagents)
+			if ag.SystemPrompt != "" {
+				fmt.Fprintf(a.Stdout, "\nPrompt:\n%s\n", ag.SystemPrompt)
+			}
+			return nil
+		default:
+			return fmt.Errorf("unknown agents action %q (expected list|show <name>)", fs.Arg(0))
 		}
-		fmt.Fprintf(a.Stdout, "Name:        %s\n", ag.Name)
-		fmt.Fprintf(a.Stdout, "Default:     %v\n", ag.Default)
-		fmt.Fprintf(a.Stdout, "Source:      %s\n", ag.SourcePath)
-		fmt.Fprintf(a.Stdout, "Description: %s\n", ag.Description)
-		fmt.Fprintf(a.Stdout, "Model:       %s\n", ag.Model)
-		fmt.Fprintf(a.Stdout, "Max Turns:   %d\n", ag.EffectiveMaxTurns())
-		fmt.Fprintf(a.Stdout, "Tools:       %v (disallowed: %v)\n", ag.Tools, ag.DisallowedTools)
-		fmt.Fprintf(a.Stdout, "Skills:      %v\n", ag.Skills)
-		fmt.Fprintf(a.Stdout, "MCP Servers: %s\n", formatMCPServersField(ag.MCPServers))
-		fmt.Fprintf(a.Stdout, "Subagents:   %v\n", ag.Subagents)
-		if ag.SystemPrompt != "" {
-			fmt.Fprintf(a.Stdout, "\nPrompt:\n%s\n", ag.SystemPrompt)
-		}
-		return nil
 	}
 
 	names := reg.AgentNames()
@@ -304,19 +399,29 @@ func (a *App) cmdSkills(base commonFlags, args []string) error {
 	if err != nil {
 		return err
 	}
-	if fs.NArg() >= 2 && fs.Arg(0) == "show" {
-		sk, ok := reg.Skills[fs.Arg(1)]
-		if !ok {
-			return fmt.Errorf("skill %q not found", fs.Arg(1))
+	if fs.NArg() > 0 {
+		switch fs.Arg(0) {
+		case "list":
+			// fall through
+		case "show":
+			if fs.NArg() < 2 {
+				return errors.New("usage: weft skills show <name>")
+			}
+			sk, ok := reg.Skills[fs.Arg(1)]
+			if !ok {
+				return fmt.Errorf("skill %q not found", fs.Arg(1))
+			}
+			fmt.Fprintf(a.Stdout, "Name:        %s\n", sk.Name)
+			fmt.Fprintf(a.Stdout, "Description: %s\n", sk.Description)
+			fmt.Fprintf(a.Stdout, "Directory:   %s\n", sk.BaseDir)
+			if len(sk.Files) > 0 {
+				fmt.Fprintf(a.Stdout, "Files:       %s\n", strings.Join(sk.Files, ", "))
+			}
+			fmt.Fprintf(a.Stdout, "\n%s\n", sk.Body)
+			return nil
+		default:
+			return fmt.Errorf("unknown skills action %q (expected list|show <name>)", fs.Arg(0))
 		}
-		fmt.Fprintf(a.Stdout, "Name:        %s\n", sk.Name)
-		fmt.Fprintf(a.Stdout, "Description: %s\n", sk.Description)
-		fmt.Fprintf(a.Stdout, "Directory:   %s\n", sk.BaseDir)
-		if len(sk.Files) > 0 {
-			fmt.Fprintf(a.Stdout, "Files:       %s\n", strings.Join(sk.Files, ", "))
-		}
-		fmt.Fprintf(a.Stdout, "\n%s\n", sk.Body)
-		return nil
 	}
 
 	names := reg.SkillNames()
@@ -404,17 +509,27 @@ func (a *App) cmdMCP(ctx context.Context, base commonFlags, args []string) error
 		if !ok {
 			return fmt.Errorf("mcp server %q not found", fs.Arg(1))
 		}
-		uctx, err := session.ResolveUserContext(reg.RootDir, base.User)
-		if err != nil {
-			return err
+		if !srv.Enabled {
+			fmt.Fprintf(a.Stderr, "Note: MCP server %q has enabled: false; connecting for inspection only.\n", srv.Name)
 		}
-		isoMode, err := base.effectiveIsolation()
-		if err != nil {
-			return err
-		}
-		iso, err := sandbox.PrepareUser(reg.RootDir, uctx, isoMode)
-		if err != nil {
-			return err
+		var (
+			iso     *sandbox.UserIsolation
+			workDir string
+		)
+		if srv.Transport == config.MCPTransportStdio {
+			uctx, err := session.ResolveUserContext(reg.RootDir, base.User)
+			if err != nil {
+				return err
+			}
+			isoMode, err := base.effectiveIsolation()
+			if err != nil {
+				return err
+			}
+			iso, err = sandbox.PrepareUser(reg.RootDir, uctx, isoMode)
+			if err != nil {
+				return err
+			}
+			workDir = uctx.WorkspaceDir
 		}
 
 		runCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -423,7 +538,7 @@ func (a *App) cmdMCP(ctx context.Context, base commonFlags, args []string) error
 		client, err := mcp.ConnectOne(runCtx, srv, mcp.ConnectOptions{
 			HTTPClient: a.HTTPClient,
 			Isolation:  iso,
-			WorkDir:    uctx.WorkspaceDir,
+			WorkDir:    workDir,
 			ClientName: "weft",
 			ClientVer:  a.version(),
 		})
@@ -452,10 +567,9 @@ func (a *App) cmdMCP(ctx context.Context, base commonFlags, args []string) error
 		rows := make([][]string, 0, len(toolSpecs))
 		for _, spec := range toolSpecs {
 			rt := mcp.NewRemoteTool(client, spec)
-			desc := strings.ReplaceAll(strings.TrimSpace(spec.Description), "\n", " ")
-			if len(desc) > 80 {
-				desc = desc[:77] + "..."
-			}
+			desc := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(spec.Description), "\r\n", " "), "\n", " ")
+			desc = strings.ReplaceAll(desc, "\r", " ")
+			desc = truncateRunes(desc, 80)
 			rows = append(rows, []string{
 				rt.Name(),
 				spec.Name,
@@ -486,8 +600,8 @@ func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
 	switch srv.Transport {
 	case config.MCPTransportStdio:
 		fmt.Fprintf(a.Stdout, "Command:     %s\n", srv.Command)
-		if len(srv.Args) > 0 {
-			fmt.Fprintf(a.Stdout, "Args:        %v\n", srv.Args)
+		if args := srv.DisplayArgs(); len(args) > 0 {
+			fmt.Fprintf(a.Stdout, "Args:        %v\n", args)
 		}
 		if srv.WorkDir != "" {
 			fmt.Fprintf(a.Stdout, "WorkDir:     %s\n", srv.WorkDir)
@@ -500,11 +614,11 @@ func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
 			slices.Sort(keys)
 			fmt.Fprintln(a.Stdout, "Env:")
 			for _, k := range keys {
-				fmt.Fprintf(a.Stdout, "  %s = %s\n", k, maskSensitiveKV(k, srv.RawEnv[k], srv.Env[k]))
+				fmt.Fprintf(a.Stdout, "  %s = %s\n", k, maskSensitiveKV(k, srv.RawEnv[k], srv.Env[k], srv.MissingEnvVars))
 			}
 		}
 	default:
-		fmt.Fprintf(a.Stdout, "URL:         %s\n", srv.URL)
+		fmt.Fprintf(a.Stdout, "URL:         %s\n", srv.DisplayURL())
 		if len(srv.Headers) > 0 {
 			keys := make([]string, 0, len(srv.Headers))
 			for k := range srv.Headers {
@@ -513,7 +627,7 @@ func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
 			slices.Sort(keys)
 			fmt.Fprintln(a.Stdout, "Headers:")
 			for _, k := range keys {
-				fmt.Fprintf(a.Stdout, "  %s: %s\n", k, maskSensitiveKV(k, srv.RawHeaders[k], srv.Headers[k]))
+				fmt.Fprintf(a.Stdout, "  %s: %s\n", k, maskSensitiveKV(k, srv.RawHeaders[k], srv.Headers[k], srv.MissingEnvVars))
 			}
 		}
 	}
@@ -538,9 +652,16 @@ func formatMCPServersField(list []string) string {
 	return fmt.Sprintf("%v", list)
 }
 
-func maskSensitiveKV(key, raw, expanded string) string {
+func maskSensitiveKV(key, raw, expanded string, missingVars []string) string {
 	if strings.Contains(raw, "${") {
-		if expanded == "" {
+		unresolved := expanded == ""
+		for _, mv := range missingVars {
+			if strings.Contains(raw, "${"+mv+"}") || strings.Contains(raw, "${"+mv+":") || strings.Contains(raw, "${"+mv+"-") {
+				unresolved = true
+				break
+			}
+		}
+		if unresolved {
 			return raw + " (unresolved)"
 		}
 		return raw + " (resolved)"
@@ -552,12 +673,42 @@ func maskSensitiveKV(key, raw, expanded string) string {
 		}
 	}
 	trimmed := strings.TrimSpace(raw)
-	for _, prefix := range []string{"sk-", "AIza", "xai-", "gsk_", "ghp_", "Bearer "} {
+	for _, prefix := range []string{"sk-", "AIza", "xai-", "gsk_", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "Bearer ", "Basic "} {
 		if strings.HasPrefix(trimmed, prefix) {
 			return "****"
 		}
 	}
 	return expanded
+}
+
+func truncateRunes(s string, maxChars int) string {
+	runes := []rune(s)
+	if len(runes) <= maxChars {
+		return s
+	}
+	if maxChars <= 3 {
+		return string(runes[:maxChars])
+	}
+	return string(runes[:maxChars-3]) + "..."
+}
+
+func formatRelativeTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d/time.Minute))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d/time.Hour))
+	case d < 7*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d/(24*time.Hour)))
+	default:
+		return t.Local().Format("2006-01-02")
+	}
 }
 
 func (a *App) cmdSessions(base commonFlags, args []string) error {
@@ -583,8 +734,30 @@ func (a *App) cmdSessions(base commonFlags, args []string) error {
 	store := session.NewStore(reg.RootDir)
 
 	action := "list"
+	var posArgs []string
 	if fs.NArg() > 0 {
 		action = fs.Arg(0)
+		// Allow flags after the action word too (e.g. `weft sessions list --all-users`,
+		// `weft sessions show <id> -u alice`).
+		subFS := flag.NewFlagSet("sessions "+action, flag.ContinueOnError)
+		subFS.SetOutput(a.Stderr)
+		base.bindBase(subFS)
+		subFS.BoolVar(&allUsers, "all-users", allUsers, "List sessions across all users")
+		rem := fs.Args()[1:]
+		for len(rem) > 0 {
+			if err := subFS.Parse(rem); err != nil {
+				if errors.Is(err, flag.ErrHelp) {
+					fs.Usage()
+					return nil
+				}
+				return err
+			}
+			if subFS.NArg() == 0 {
+				break
+			}
+			posArgs = append(posArgs, subFS.Arg(0))
+			rem = subFS.Args()[1:]
+		}
 	}
 
 	switch action {
@@ -596,35 +769,59 @@ func (a *App) cmdSessions(base commonFlags, args []string) error {
 				return err
 			}
 		}
-		var rows [][]string
+		var allSums []session.Summary
 		for _, u := range users {
 			sums, err := store.List(u)
 			if err != nil {
 				return err
 			}
-			for _, s := range sums {
-				rows = append(rows, []string{
-					s.Meta.User,
-					s.Meta.ID,
-					s.Meta.Model,
-					s.Meta.Agent,
-					fmt.Sprintf("%d", s.MessageCount),
-					fmt.Sprintf("%d", s.AssetCount),
-					s.Meta.Title,
-				})
-			}
+			allSums = append(allSums, sums...)
 		}
-		if len(rows) == 0 {
+		if len(allSums) == 0 {
 			fmt.Fprintf(a.Stdout, "No sessions found under %s.\n", session.UsersRoot(reg.RootDir))
 			return nil
 		}
-		a.renderCLITable([]string{"USER", "SESSION ID", "MODEL", "AGENT", "MSGS", "ASSETS", "TITLE"}, rows)
+		slices.SortFunc(allSums, func(a, b session.Summary) int {
+			at := a.Meta.UpdatedAt
+			if at.IsZero() {
+				at = a.Meta.CreatedAt
+			}
+			bt := b.Meta.UpdatedAt
+			if bt.IsZero() {
+				bt = b.Meta.CreatedAt
+			}
+			if bt.After(at) {
+				return 1
+			}
+			if at.After(bt) {
+				return -1
+			}
+			return strings.Compare(b.Meta.ID, a.Meta.ID)
+		})
+		rows := make([][]string, 0, len(allSums))
+		for _, s := range allSums {
+			ts := s.Meta.UpdatedAt
+			if ts.IsZero() {
+				ts = s.Meta.CreatedAt
+			}
+			rows = append(rows, []string{
+				s.Meta.User,
+				s.Meta.ID,
+				s.Meta.Model,
+				s.Meta.Agent,
+				fmt.Sprintf("%d", s.MessageCount),
+				fmt.Sprintf("%d", s.AssetCount),
+				formatRelativeTime(ts),
+				s.Meta.Title,
+			})
+		}
+		a.renderCLITable([]string{"USER", "SESSION ID", "MODEL", "AGENT", "MSGS", "ASSETS", "UPDATED", "TITLE"}, rows)
 		return nil
 	case "show":
-		if fs.NArg() < 2 {
+		if len(posArgs) < 1 {
 			return errors.New("usage: weft sessions show <session-id>")
 		}
-		sess, err := store.Load(base.User, fs.Arg(1))
+		sess, err := store.Load(base.User, posArgs[0])
 		if err != nil {
 			return err
 		}
@@ -633,6 +830,9 @@ func (a *App) cmdSessions(base commonFlags, args []string) error {
 		fmt.Fprintf(a.Stdout, "WorkDir:  %s\n", sess.Meta.WorkDir)
 		fmt.Fprintf(a.Stdout, "Agent:    %s\n", sess.Meta.Agent)
 		fmt.Fprintf(a.Stdout, "Model:    %s\n", sess.Meta.Model)
+		if !sess.Meta.UpdatedAt.IsZero() {
+			fmt.Fprintf(a.Stdout, "Updated:  %s (%s)\n", sess.Meta.UpdatedAt.Local().Format(time.RFC3339), formatRelativeTime(sess.Meta.UpdatedAt))
+		}
 		fmt.Fprintf(a.Stdout, "Messages: %d, Assets: %d\n", len(sess.Messages), sess.AssetCount())
 		fmt.Fprintf(a.Stdout, "Usage:    in=%d out=%d thinking=%d cache_read=%d\n",
 			sess.Usage.InputTokens, sess.Usage.OutputTokens, sess.Usage.ThinkingTokens, sess.Usage.CacheReadTokens)
@@ -640,26 +840,30 @@ func (a *App) cmdSessions(base commonFlags, args []string) error {
 			fmt.Fprintf(a.Stdout, "\n[%d] %s:\n", i+1, m.Role)
 			for _, p := range m.Parts {
 				switch p.Type {
+				case llm.PartThinking:
+					if strings.TrimSpace(p.Thinking) != "" {
+						fmt.Fprintf(a.Stdout, "[thinking: %d chars]\n", len([]rune(strings.TrimSpace(p.Thinking))))
+					}
 				case llm.PartText:
 					fmt.Fprintln(a.Stdout, p.Text)
 				case llm.PartImage:
 					fmt.Fprintf(a.Stdout, "[image: %s (%s, %s)]\n", p.OrigName, p.MIMEType, p.AssetPath)
 				case llm.PartToolCall:
-					fmt.Fprintf(a.Stdout, "[tool_call: %s %s]\n", p.ToolName, string(p.ToolArguments))
+					fmt.Fprintf(a.Stdout, "[tool_call: %s %s]\n", p.ToolName, truncateRunes(string(p.ToolArguments), 140))
 				case llm.PartToolResult:
-					fmt.Fprintf(a.Stdout, "[tool_result: %s err=%v]\n", p.ToolName, p.IsError)
+					fmt.Fprintf(a.Stdout, "[tool_result: %s err=%v] %s\n", p.ToolName, p.IsError, tools.SummarizeParts(p.ToolResult, 140))
 				}
 			}
 		}
 		return nil
 	case "delete", "rm":
-		if fs.NArg() < 2 {
+		if len(posArgs) < 1 {
 			return errors.New("usage: weft sessions delete <session-id>")
 		}
-		if err := store.Delete(base.User, fs.Arg(1)); err != nil {
+		if err := store.Delete(base.User, posArgs[0]); err != nil {
 			return err
 		}
-		fmt.Fprintf(a.Stdout, "Deleted session %s/%s (including assets).\n", base.User, fs.Arg(1))
+		fmt.Fprintf(a.Stdout, "Deleted session %s/%s (including assets).\n", base.User, posArgs[0])
 		return nil
 	default:
 		return fmt.Errorf("unknown sessions action %q (expected list|show|delete)", action)
@@ -752,6 +956,14 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 	if err != nil {
 		return err
 	}
+	if base.Session != "" && base.Agent == "" && sess.Meta.Agent != "" {
+		if restored, rerr := reg.ResolveAgent(sess.Meta.Agent); rerr == nil {
+			if m, merr := reg.ResolveModel(restored); merr == nil {
+				ag = restored
+				model = m
+			}
+		}
+	}
 
 	var parts []llm.ContentPart
 	if prompt != "" {
@@ -766,12 +978,18 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 		parts = append(parts, imgPart)
 	}
 
-	var obs agent.Observer
+	var (
+		obs     agent.Observer
+		jsonObs *ui.JSONRenderer
+		termObs *ui.TerminalRenderer
+	)
 	switch strings.ToLower(strings.TrimSpace(outputFmt)) {
 	case "json":
-		obs = ui.NewJSONRenderer(a.Stdout)
+		jsonObs = ui.NewJSONRenderer(a.Stdout)
+		obs = jsonObs
 	case "text", "":
-		obs = ui.NewTerminalRenderer(a.Stdout, a.Stderr, true)
+		termObs = ui.NewTerminalRenderer(a.Stdout, a.Stderr, true)
+		obs = termObs
 	default:
 		return fmt.Errorf("invalid --output %q (expected text|json)", outputFmt)
 	}
@@ -799,6 +1017,10 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 	runCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
 
+	if jsonObs != nil {
+		jsonObs.EmitSession(uctx.User, sess.Meta.ID, ag.Name, model.Name)
+	}
+
 	_, err = runner.RunTurn(runCtx, agent.TurnRequest{
 		Session:          sess,
 		UserContext:      uctx,
@@ -807,6 +1029,14 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 		ThinkingOverride: thinkingOverride,
 		UserParts:        parts,
 	})
+	if err != nil {
+		if termObs != nil {
+			termObs.Reset()
+		}
+		if jsonObs != nil {
+			jsonObs.EmitError(err)
+		}
+	}
 	return err
 }
 
@@ -855,7 +1085,7 @@ func newCLIPalette(isDark bool) cliPalette {
 }
 
 func (a *App) useStdoutColor() bool {
-	if os.Getenv("NO_COLOR") != "" {
+	if os.Getenv("NO_COLOR") != "" || strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb") {
 		return false
 	}
 	f, ok := a.Stdout.(*os.File)
@@ -866,12 +1096,7 @@ func (a *App) useStdoutColor() bool {
 }
 
 func (a *App) hasDarkBackground() bool {
-	inF, okIn := a.Stdin.(*os.File)
-	outF, okOut := a.Stdout.(*os.File)
-	if !okIn || !okOut || !term.IsTerminal(int(inF.Fd())) || !term.IsTerminal(int(outF.Fd())) {
-		return true
-	}
-	return lipgloss.HasDarkBackground(inF, outF)
+	return tui.DetectDarkBackgroundFromEnv()
 }
 
 // renderCLITable renders a Unicode/CJK-safe aligned table with optional TTY styling.
@@ -968,6 +1193,21 @@ func (a *App) isStdinTTY() bool {
 		return false
 	}
 	return term.IsTerminal(int(f.Fd()))
+}
+
+func (a *App) isStdoutTTY() bool {
+	f, ok := a.Stdout.(*os.File)
+	if !ok {
+		return false
+	}
+	return term.IsTerminal(int(f.Fd()))
+}
+
+func (a *App) isInteractiveTTY() bool {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb") {
+		return false
+	}
+	return a.isStdinTTY() && a.isStdoutTTY()
 }
 
 func (a *App) readPipedStdin() (string, bool) {

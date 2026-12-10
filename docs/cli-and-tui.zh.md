@@ -31,12 +31,13 @@
 | `-s, --session <id\|last>` | — | 按会话 ID 或 `last` / `latest` 恢复已有会话。 |
 | `--thinking <effort>` | — | 临时覆盖思考强度（`none\|minimal\|low\|medium\|high\|xhigh\|max`）。 |
 | `--approval <mode>` | `WEFT_APPROVAL` | 有副作用工具审批策略：`ask \| auto \| readonly`。 |
-| `--isolation <mode>` | `WEFT_ISOLATION` | Linux 多 UID 系统级隔离模式：`auto`（默认，Linux UID 0 下自动开启）\| `strict`（不可用时快速失败）\| `off`。（`os.OpenRoot` 工作区监禁与 `bash` 环境变量白名单始终生效。） |
-| — | `WEFT_BASH_ENV_PASS` | 可选，逗号分隔的环境变量名或通配符模式（如 `GITHUB_TOKEN,JIRA_*`），用于显式放行特定外部服务密钥进入用户 `bash` 命令执行环境（优先读进程环境变量，回退读 `./.env`；`WEFT_*` 与沙箱保留变量始终禁止透传），适合 Skill 脚本访问外部服务。 |
+| `--isolation <mode>` | `WEFT_ISOLATION` | Linux 多 UID 系统级隔离模式：`auto`（默认，Linux UID 0 下自动开启）\| `strict`（不可用时快速失败）\| `off`；也支持写在子命令前。（`os.OpenRoot` 工作区监禁与 `bash` 环境变量白名单始终生效。） |
+| — | `WEFT_BASH_ENV_PASS` | 可选，逗号分隔的环境变量名或通配符模式（如 `GITHUB_TOKEN,JIRA_*`），用于显式放行特定外部服务密钥进入用户 `bash` 命令执行环境（优先读进程环境变量，回退读 `./.env`；`WEFT_*`、沙箱保留变量与加载器/Shell 注入变量始终禁止透传），适合 Skill 脚本访问外部服务。 |
 | `-y, --yes` | — | 自动放行所有有副作用工具（等价于 `--approval auto`）。 |
+| `--no-tui` | — | （仅 `weft` / `weft chat`）即使在 TTY 终端下也强制使用纯文本行交互 REPL。 |
 | `-i, --image <path>` | — | （仅 `weft run`）附加本地图片文件，可重复传入多次。 |
-| `--output <text\|json>` | — | （仅 `weft run`）输出可读文本或 NDJSON 事件流（`thinking_delta`、`text_delta`、`tool_start`、`tool_result`、`subagent_start`、`subagent_end`、`usage`、`turn_end`）。 |
-| — | `NO_COLOR` | 非空时禁用非 TUI CLI 输出中的 ANSI 颜色。 |
+| `--output <text\|json>` | — | （仅 `weft run`）输出可读文本或 NDJSON 事件流（`session`、`thinking_delta`、`text_delta`、`tool_start`、`tool_result`、`subagent_start`、`subagent_end`、`usage`、`turn_end`、`error`）。 |
+| — | `NO_COLOR` | 非空时禁用非 TUI CLI 输出中的 ANSI 颜色（同时遵循 `TERM=dumb`）。 |
 
 ### 常用示例
 
@@ -60,31 +61,32 @@ weft sessions --all-users
 
 ## 2. 全屏终端 TUI
 
-当标准输入为 TTY 时，`weft`（`chat`）与 `weft setup` 均会启动共享的 Bubble Tea 全屏终端界面：
+当标准输入与标准输出均为交互式 TTY（且未指定 `--no-tui`）时，`weft`（`chat`）与 `weft setup` 均会启动共享的 Bubble Tea 全屏终端界面：
 
-- **自适应深/浅色主题**：启动前一次性探测终端背景色，配合 Glamour 渲染完整 Markdown（标题、表格、列表、引用与 Chroma 语法高亮代码块），流式输出实时缓存无闪烁。
+- **自适应深/浅色主题**：先从环境（`COLORFGBG`）推断初始极性并自动响应终端背景色事件，同步适配 Glamour Markdown（标题、表格、列表、引用与 Chroma 语法高亮代码块）以及输入框配色，流式输出实时缓存无闪烁。
 - **单行顶部状态栏**：展示模式徽章（`CHAT` 或橙色 `⚠ SETUP MODE`）、当前 Agent 与绑定模型、能力标签（`vision`、`think:<effort>`）、当前用户/配置标识以及**实时累加的 Token 用量**（`↑in ↓out`），窄屏下自动渐进裁剪不折行。
 - **可滚动对话视口**：支持鼠标滚轮与键盘滚动、智能贴底、滚动百分比以及向上回看时的 `↓ New output (End)` 新输出提醒。
 - **可折叠思考块与工具计时卡片**：思考块默认折叠并显示字数与耗时（`Ctrl+T` 随时展开/收起）；工具与子智能体执行期间显示动画 Spinner 与实时耗时。
-- **内联审批卡片**：有副作用工具触发内联确认卡片，对 `edit_file` 差异预览进行红/绿着色，同时支持审批期间按 `PgUp`/`PgDn` 滚动回看上下文。
-- **命令与参数双补全浮层**：输入 `/` 弹出可滚动 8 行命令菜单；输入 `/agent `、`/thinking `、`/skill `、`/resume ` 时自动弹出对应参数候选。
+- **内联审批卡片**：有副作用工具触发内联确认卡片，对 `edit_file` 差异预览进行均衡的红/绿着色、支持 `e` 展开/收起长详情，对 `bash` 高危命令使用醒目红色边框并要求显式按 `y` 确认（防止误敲回车），同时支持审批期间用 `↑`/`↓`/`PgUp`/`PgDn` 滚动回看上下文。
+- **命令与参数双补全浮层**：输入 `/` 弹出可滚动 8 行命令菜单；输入 `/agent `、`/thinking `、`/skill `、`/resume ` 或 `/image ` 时自动弹出对应参数候选。
 
 ### 快捷键
 
 | 快捷键 | 功能 |
 | --- | --- |
 | `Enter` | 发送消息（或在补全浮层打开时补全/执行选中项） |
-| `Ctrl+J` / `Alt+Enter` | 多行输入换行（输入框随行数与软换行自动增高，最高 6 行） |
+| `Shift+Enter` / `Ctrl+J` / `Alt+Enter` | 多行输入换行（输入框随行数与软换行自动增高，最高显示 6 行，总行数不限） |
 | `Tab` | 补全当前高亮的斜杠命令或参数 |
-| `↑` / `↓` | 在补全浮层上下选择、浏览输入历史，或在生成期间滚动对话 |
+| `↑` / `↓` | 在补全浮层上下选择、在首/末行浏览输入历史，或在生成/审批期间滚动对话 |
 | `Ctrl+T` | 展开 / 收起思考块 |
-| `PgUp` / `PgDn` / `Ctrl+U` / 鼠标滚轮 | 滚动对话视口（审批卡片打开时同样可用） |
+| `PgUp` / `PgDn` / 鼠标滚轮 | 滚动对话视口（审批卡片打开时同样可用） |
+| `Ctrl+U` | 输入框为空时向上半页滚动（输入文本时删除至行首） |
 | `Home` / `End` | 跳至对话顶部 / 底部（输入框为空时生效） |
 | `Ctrl+L` | 跳至底部并重绘布局 |
-| `Esc` / `Ctrl+C` | 中断当前生成回合、关闭浮层、清空草稿，或空输入连按两次 `Ctrl+C` 退出 |
-| `Ctrl+D` | 空闲且输入为空时退出（否则向下半页滚动） |
+| `Esc` / `Ctrl+C` | 中断当前生成回合、关闭浮层、清空草稿，或连按两次 `Ctrl+C` 退出 |
+| `Ctrl+D` | 空闲且输入为空时退出（生成或审批期间向下半页滚动） |
 
-**内联审批卡片快捷键**：`y` / `Enter` 放行一次 · `a` 本会话始终放行该工具 · `n` / `Esc` 拒绝 · `PgUp`/`PgDn` 滚动查看上下文。
+**内联审批卡片快捷键**：`y` 放行一次（非 `bash` 工具也支持 `Enter`；`bash` 需显式按 `y`）· `a` 本会话始终放行该工具 · `n` / `Esc` 拒绝 · `e` 展开/收起详情 · `↑`/`↓`/`PgUp`/`PgDn`/`Ctrl+U`/`Ctrl+D` 滚动查看上下文。
 
 ---
 
@@ -98,8 +100,9 @@ weft sessions --all-users
 | `/thinking [effort]` | 查看或动态调整思考强度（`none\|minimal\|low\|medium\|high\|xhigh\|max`）。 |
 | `/skills` | 列出当前 Agent 可用的全部 Skill。 |
 | `/skill <name> [prompt]` | 加载指定 Skill，并可选立即附带提示词发起回合。 |
-| `/mcp` | 列出已配置的 MCP 服务器及其在当前 Agent 下的启用状态。 |
-| `/image <path> [prompt]` | 附加本地图片（附带提示词则立即发送，否则暂存供下一条消息携带）。 |
+| `/tools` | 列出当前 Agent 可用的内置工具与已连接的 MCP 工具。 |
+| `/mcp` | 列出已配置的 MCP 服务器及其在当前 Agent 下的实时连接状态（`connected`、`idle`、`disabled`、`not allowed`）与工具数。 |
+| `/image <path> [prompt] \| clear` | 附加本地图片（附带提示词则立即发送，否则暂存供下一条消息携带），或 `clear` 清空暂存图片。 |
 | `/reload` | 从启动根目录热重载 `./models`、`./agents`、`./skills`、`./mcp_servers` 与 `./.env`。 |
 | `/user` | 查看根目录、当前用户、工作区路径、会话目录与图片资产数。 |
 | `/sessions` | 列出当前用户已保存的会话。 |

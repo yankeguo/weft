@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"syscall"
 	"unsafe"
@@ -25,8 +26,11 @@ func RunIfPID1() (int, bool) {
 	exe, err := os.Executable()
 	if err != nil || exe == "" {
 		if len(os.Args) > 0 && os.Args[0] != "" {
-			exe = os.Args[0]
-		} else {
+			if resolved, lerr := exec.LookPath(os.Args[0]); lerr == nil && resolved != "" {
+				exe = resolved
+			}
+		}
+		if exe == "" {
 			exe = "/proc/self/exe"
 		}
 	}
@@ -38,12 +42,16 @@ func runInit(exe string, args []string) int {
 		args = []string{exe}
 	}
 
-	// Register signal handlers BEFORE spawning the child so no SIGCHLD or
-	// termination signal can ever be missed.
-	sigCh := make(chan os.Signal, 32)
+	// Register dedicated SIGCHLD and forwarded-signal channels BEFORE spawning the
+	// child so a burst of forwarded signals (e.g. SIGWINCH) can never saturate the
+	// channel and drop SIGCHLD.
+	chldCh := make(chan os.Signal, 1)
+	signal.Notify(chldCh, syscall.SIGCHLD)
+	defer signal.Stop(chldCh)
+
+	fwdCh := make(chan os.Signal, 32)
 	signal.Notify(
-		sigCh,
-		syscall.SIGCHLD,
+		fwdCh,
 		syscall.SIGTERM,
 		syscall.SIGINT,
 		syscall.SIGHUP,
@@ -52,7 +60,7 @@ func runInit(exe string, args []string) int {
 		syscall.SIGUSR2,
 		syscall.SIGWINCH,
 	)
-	defer signal.Stop(sigCh)
+	defer signal.Stop(fwdCh)
 
 	useForeground := hasControllingTTY(os.Stdin.Fd())
 	proc, err := startChild(exe, args, useForeground)
@@ -61,6 +69,9 @@ func runInit(exe string, args []string) int {
 		return 1
 	}
 	childPID := proc.Pid
+	defer func() {
+		_ = proc.Release()
+	}()
 
 	// Run one immediate non-blocking reap pass in case the child exited before
 	// we entered the event loop.
@@ -68,18 +79,22 @@ func runInit(exe string, args []string) int {
 		return code
 	}
 
-	for sig := range sigCh {
-		if sig == syscall.SIGCHLD {
+	for {
+		select {
+		case <-chldCh:
 			if code, exited := reapChildren(childPID); exited {
 				return code
 			}
-			continue
-		}
-		if s, ok := sig.(syscall.Signal); ok {
-			_ = syscall.Kill(childPID, s)
+		case sig := <-fwdCh:
+			if s, ok := sig.(syscall.Signal); ok {
+				if err := syscall.Kill(childPID, s); errors.Is(err, syscall.ESRCH) {
+					if code, exited := reapChildren(childPID); exited {
+						return code
+					}
+				}
+			}
 		}
 	}
-	return 0
 }
 
 func startChild(exe string, args []string, useForeground bool) (*os.Process, error) {
@@ -96,7 +111,12 @@ func startChild(exe string, args []string, useForeground bool) (*os.Process, err
 		if err == nil {
 			return proc, nil
 		}
-		// Fall back cleanly if the container TTY does not allow TIOCSPGRP.
+		// Fall back cleanly without Setpgid when TIOCSPGRP is denied so the child
+		// stays in the controlling TTY's foreground process group instead of
+		// receiving SIGTTIN/SIGTTOU on terminal reads or ioctls.
+		return os.StartProcess(exe, args, &os.ProcAttr{
+			Files: files,
+		})
 	}
 	return os.StartProcess(exe, args, &os.ProcAttr{
 		Files: files,

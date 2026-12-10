@@ -20,6 +20,7 @@ const (
 	defaultGrepLimit = 100
 	maxGrepLimit     = 500
 	maxGrepLineLen   = 300
+	maxGrepFileBytes = 16 * 1024 * 1024
 )
 
 var defaultIgnoredDirs = map[string]bool{
@@ -70,6 +71,9 @@ func (t *GlobTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 		return ErrorResult("pattern is required"), nil
 	}
 	pattern := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(in.Pattern), "./"))
+	if err := validateGlobPattern(pattern); err != nil {
+		return ErrorResult(fmt.Sprintf("invalid glob pattern %q: %v", in.Pattern, err)), nil
+	}
 	var matches []string
 	truncated := false
 
@@ -101,6 +105,9 @@ func (t *GlobTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 		if err != nil {
 			return ErrorResult(err.Error()), nil
 		}
+		if _, err := os.Stat(baseDir); err != nil {
+			return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
+		}
 		_ = filepath.WalkDir(baseDir, func(p string, d fs.DirEntry, err error) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -113,6 +120,14 @@ func (t *GlobTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 					return filepath.SkipDir
 				}
 				return nil
+			}
+			if !d.Type().IsRegular() {
+				if d.Type()&fs.ModeSymlink == 0 {
+					return nil
+				}
+				if st, serr := os.Stat(p); serr != nil || st.IsDir() || !st.Mode().IsRegular() {
+					return nil
+				}
 			}
 			rel, err := filepath.Rel(baseDir, p)
 			if err != nil {
@@ -130,6 +145,10 @@ func (t *GlobTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 		})
 	}
 
+	if cerr := ctx.Err(); cerr != nil {
+		return ErrorResult("[glob interrupted]"), cerr
+	}
+
 	slices.Sort(matches)
 	if len(matches) == 0 {
 		return TextResult(fmt.Sprintf("No files matched pattern %q.", in.Pattern)), nil
@@ -141,6 +160,18 @@ func (t *GlobTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 	return TextResult(out), nil
 }
 
+func validateGlobPattern(pattern string) error {
+	for _, seg := range strings.Split(pattern, "/") {
+		if seg == "" || seg == "**" {
+			continue
+		}
+		if _, err := path.Match(seg, ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // matchGlob matches a slash-separated relative path against a glob supporting "**".
 func matchGlob(pattern, name string) bool {
 	patSegs := strings.Split(pattern, "/")
@@ -148,34 +179,38 @@ func matchGlob(pattern, name string) bool {
 	return matchSegments(patSegs, nameSegs)
 }
 
+// matchSegments runs polynomial dynamic programming matching to avoid exponential
+// backtracking on patterns with multiple "**" wildcards.
 func matchSegments(pat, name []string) bool {
-	for len(pat) > 0 {
-		if pat[0] == "**" {
-			// Skip consecutive "**"
-			for len(pat) > 1 && pat[1] == "**" {
-				pat = pat[1:]
+	pLen, nLen := len(pat), len(name)
+	dp := make([]bool, nLen+1)
+	next := make([]bool, nLen+1)
+	dp[0] = true
+
+	for pi := 0; pi < pLen; pi++ {
+		clear(next)
+		p := pat[pi]
+		if p == "**" {
+			matched := false
+			for ni := 0; ni <= nLen; ni++ {
+				if dp[ni] {
+					matched = true
+				}
+				next[ni] = matched
 			}
-			if len(pat) == 1 {
-				return true
-			}
-			for i := 0; i <= len(name); i++ {
-				if matchSegments(pat[1:], name[i:]) {
-					return true
+		} else {
+			for ni := 0; ni < nLen; ni++ {
+				if !dp[ni] {
+					continue
+				}
+				if ok, err := path.Match(p, name[ni]); err == nil && ok {
+					next[ni+1] = true
 				}
 			}
-			return false
 		}
-		if len(name) == 0 {
-			return false
-		}
-		ok, err := path.Match(pat[0], name[0])
-		if err != nil || !ok {
-			return false
-		}
-		pat = pat[1:]
-		name = name[1:]
+		dp, next = next, dp
 	}
-	return len(name) == 0
+	return dp[nLen]
 }
 
 // GrepTool searches text files using Go regular expressions.
@@ -229,7 +264,7 @@ func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 	if err := json.Unmarshal(args, &in); err != nil {
 		return ErrorResult(fmt.Sprintf("invalid arguments: %v", err)), nil
 	}
-	if strings.TrimSpace(in.Pattern) == "" {
+	if in.Pattern == "" {
 		return ErrorResult("pattern is required"), nil
 	}
 	expr := in.Pattern
@@ -239,6 +274,13 @@ func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 	re, err := regexp.Compile(expr)
 	if err != nil {
 		return ErrorResult(fmt.Sprintf("invalid regex %q: %v", in.Pattern, err)), nil
+	}
+
+	globPat := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(in.Glob), "./"))
+	if globPat != "" {
+		if err := validateGlobPattern(globPat); err != nil {
+			return ErrorResult(fmt.Sprintf("invalid glob filter %q: %v", in.Glob, err)), nil
+		}
 	}
 
 	limit := in.MaxResults
@@ -256,8 +298,14 @@ func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 	scanOpenFile := func(f *os.File, displayPath string) error {
 		defer f.Close()
 
-		// Probe for binary files
-		var probe [512]byte
+		if info, err := f.Stat(); err == nil {
+			if !info.Mode().IsRegular() || info.Size() > maxGrepFileBytes {
+				return nil
+			}
+		}
+
+		// Probe for binary files (8 KiB matching ReadFileTool).
+		var probe [8192]byte
 		n, _ := f.Read(probe[:])
 		if bytes.IndexByte(probe[:n], 0) >= 0 {
 			return nil
@@ -289,7 +337,20 @@ func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 		return nil
 	}
 
-	globPat := filepath.ToSlash(strings.TrimSpace(in.Glob))
+	matchesGlobFilter := func(relSlash, baseName string) bool {
+		if globPat == "" {
+			return true
+		}
+		if matchGlob(globPat, relSlash) {
+			return true
+		}
+		if !strings.Contains(globPat, "/") {
+			if ok, err := path.Match(globPat, baseName); err == nil && ok {
+				return true
+			}
+		}
+		return false
+	}
 
 	if ectx.Sandbox != nil {
 		info, err := ectx.Sandbox.Stat("read", in.Path)
@@ -313,14 +374,8 @@ func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 					}
 					return nil
 				}
-				if globPat != "" {
-					matched := matchGlob(globPat, relSlash)
-					if !matched && !strings.Contains(globPat, "/") {
-						matched, _ = path.Match(globPat, d.Name())
-					}
-					if !matched {
-						return nil
-					}
+				if !matchesGlobFilter(relSlash, d.Name()) {
+					return nil
 				}
 				f, err := open()
 				if err != nil {
@@ -343,9 +398,11 @@ func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 			if err != nil || strings.HasPrefix(rel, "..") {
 				rel = targetPath
 			}
-			if f, err := os.Open(targetPath); err == nil {
-				_ = scanOpenFile(f, filepath.ToSlash(rel))
+			f, _, err := openRegularFile(targetPath)
+			if err != nil {
+				return ErrorResult(fmt.Sprintf("cannot open %s: %v", in.Path, err)), nil
 			}
+			_ = scanOpenFile(f, filepath.ToSlash(rel))
 		} else {
 			_ = filepath.WalkDir(targetPath, func(p string, d fs.DirEntry, err error) error {
 				if ctx.Err() != nil {
@@ -360,27 +417,28 @@ func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 					}
 					return nil
 				}
+				if !d.Type().IsRegular() && d.Type()&fs.ModeSymlink == 0 {
+					return nil
+				}
 				rel, err := filepath.Rel(targetPath, p)
 				if err != nil {
 					return nil
 				}
 				relSlash := filepath.ToSlash(rel)
-				if globPat != "" {
-					matched := matchGlob(globPat, relSlash)
-					if !matched && !strings.Contains(globPat, "/") {
-						matched, _ = path.Match(globPat, d.Name())
-					}
-					if !matched {
-						return nil
-					}
+				if !matchesGlobFilter(relSlash, d.Name()) {
+					return nil
 				}
-				f, err := os.Open(p)
+				f, _, err := openRegularFile(p)
 				if err != nil {
 					return nil
 				}
 				return scanOpenFile(f, relSlash)
 			})
 		}
+	}
+
+	if cerr := ctx.Err(); cerr != nil {
+		return ErrorResult("[grep interrupted]"), cerr
 	}
 
 	if len(results) == 0 {

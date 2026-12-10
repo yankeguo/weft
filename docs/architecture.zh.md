@@ -80,6 +80,7 @@ WORKDIR /weft
 COPY models/ ./models/
 COPY agents/ ./agents/
 COPY skills/ ./skills/
+COPY mcp_servers/ ./mcp_servers/
 
 VOLUME ["/weft/data"]
 ENTRYPOINT ["/usr/local/bin/weft"]
@@ -102,8 +103,8 @@ ENTRYPOINT ["/usr/local/bin/weft"]
 - 配置文件支持 `${VAR}`、`${VAR:-default}` 与 `${VAR-default}` 变量插值（`$$` 转义为字面量 `$`）。
 - 查找优先级：**进程环境变量优先**，缺失时回退至根目录 `./.env`。
 - `./.env` 仅解析进独立的内存映射表用于配置渲染，**不会**写入 `os.Environ()`。
-- 用户会话中的 `bash` 工具默认采用**环境变量白名单**运行（仅保留 `PATH`、独立 `HOME`/`TMPDIR` 与常规语言/代理/工具链变量），容器传入的 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 等密钥、`.env` 内容及 `WEFT_*` 变量默认**绝不会**被子进程继承。若某些 Skill 脚本需要在 `bash` 中访问外部服务密钥，可通过 `WEFT_BASH_ENV_PASS` 显式配置逗号分隔的变量名或通配符模式（如 `WEFT_BASH_ENV_PASS=GITHUB_TOKEN,JIRA_*`，按「进程环境变量优先、回退 `./.env`」解析；`WEFT_*` 控制变量与沙箱保留变量始终禁止覆盖/透传）。
-- `weft check` 与 `weft setup` 会自动检测疑似硬编码密钥（`sk-`、`AIza`、`xai-`、`gsk_`、`ghp_`、`Bearer `）以及未设置的环境变量并给出警告。
+- 用户会话中的 `bash` 工具默认采用**环境变量白名单**运行（仅保留 `PATH`、独立 `HOME`/`TMPDIR` 与常规语言/代理/工具链变量），容器传入的 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 等密钥、`.env` 内容及 `WEFT_*` 变量默认**绝不会**被子进程继承。若某些 Skill 脚本需要在 `bash` 中访问外部服务密钥，可通过 `WEFT_BASH_ENV_PASS` 显式配置逗号分隔的变量名或通配符模式（如 `WEFT_BASH_ENV_PASS=GITHUB_TOKEN,JIRA_*`，按「进程环境变量优先、回退 `./.env`」解析；`WEFT_*` 控制变量、沙箱保留变量以及 `LD_*`/`DYLD_*`/`ENV`/`BASH_ENV`/`IFS`/`CDPATH`/`GCONV_PATH` 等加载器/Shell 注入变量始终禁止覆盖/透传）。
+- `weft check` 与 `weft setup` 会自动检测模型与 MCP 配置中的疑似硬编码密钥（`sk-`、`AIza`、`xai-`、`gsk_`、`ghp_`、`github_pat_`、`glpat-`、`xoxb-`、`Bearer ` 等）及未设置环境变量，同时校验 `WEFT_BASH_ENV_PASS`、`WEFT_APPROVAL` 与 `--isolation strict` 可用性。
 
 ---
 
@@ -152,22 +153,22 @@ System Prompt 按固定确定顺序组装：
 1. `<runtime_context>` — 当前用户、工作目录、操作系统/架构、当前日期、当前 Agent 与绑定模型能力。
 2. 当前 Agent 的 Markdown 正文（`./agents/<name>.md`）。
 3. 可选的模型专属附加提示词（`./models/<name>.md` 正文，非空时追加）。
-4. `<available_skills>` — 当前 Agent 允许访问的 Skill 摘要清单（名称、描述与路径），运行时通过 `load_skill` 按需加载全文。
-5. `<mcp_servers>` — 当前 Agent 激活的 MCP 服务器描述、`./mcp_servers/<name>.md` 正文使用指引与服务端握手返回的 `instructions`。
-6. `<available_agents>` — 当前 Agent 的 `subagents:` 允许委派的子智能体摘要清单，通过 `delegate_agent` 调用。
+4. `<available_skills>` — 当前 Agent 允许访问的 Skill 摘要清单（名称、描述与路径；当 `model.tools` 与 `load_skill` 开启时注入），运行时通过 `load_skill` 按需加载全文。
+5. `<available_agents>` — 当前 Agent 的 `subagents:` 允许委派的子智能体摘要清单（当 `model.tools` 与 `delegate_agent` 开启时注入），通过 `delegate_agent` 调用。
+6. `<mcp_servers>` — 当前 Agent 激活的 MCP 服务器的 `./mcp_servers/<name>.md` 正文使用指引与服务端握手返回的 `instructions`（当 `model.tools` 开启时注入）。
 
 ---
 
 ## 5. 多协议自研 LLM 层
 
-`weft` 直接基于 Go 标准库 HTTP 与无行长限制 SSE 解析器（`bufio.Reader`）实现多协议接入（零第三方 LLM SDK 依赖），并在流开始前针对瞬态错误（`429`、`500`、`502`、`503`、`504`、`529`，遵循 `Retry-After`）执行指数退避重试。
+`weft` 直接基于 Go 标准库 HTTP 与流式 SSE 解析器（`bufio.Reader`，单事件上限 32 MiB）实现多协议接入（零第三方 LLM SDK 依赖），并在流开始前针对瞬态错误（`429`、`500`、`502`、`503`、`504`、`529`，遵循 `Retry-After`）执行指数退避重试。
 
 | 协议 (`provider`) | 接口端点 | 说明 |
 | --- | --- | --- |
-| `openai` | `<url>/chat/completions` | OpenAI Chat Completions；兼容 DeepSeek、OpenRouter、Groq、xAI、Mistral、Ollama、vLLM 及各类兼容网关。官方 `api.openai.com` 使用 `max_completion_tokens`，其余使用 `max_tokens`。 |
-| `openai-responses` | `<url>/responses` | OpenAI Responses API，支持 `instructions`、`reasoning`（`effort` + `summary: auto`）与函数调用。 |
+| `openai` | `<url>/chat/completions` | OpenAI Chat Completions；兼容 DeepSeek、OpenRouter、Groq、xAI、Mistral、Ollama、vLLM 及各类兼容网关。官方 `api.openai.com` 使用 `max_completion_tokens`（并在官方推理模型上自动省略 `temperature`/`top_p`），其余使用 `max_tokens`。 |
+| `openai-responses` | `<url>/responses` | OpenAI Responses API，支持 `instructions`、`reasoning`（`effort` + `summary: auto`）与函数调用；在官方推理模型上自动省略 `temperature`/`top_p`。 |
 | `anthropic` | `<url>/v1/messages` | Anthropic Messages API；跨轮保留 `thinking.signature` 与 `redacted_thinking`；支持 `budget_tokens` 与自适应 `output_config.effort`；开启思考时自动省略不兼容的 `temperature`/`top_p`。 |
-| `gemini` | `<url>/models/<model>:streamGenerateContent?alt=sse` | Google Gemini API；跨轮保留 `thinkingConfig`（`thinkingBudget` / `thinkingLevel`）与 `thoughtSignature`；自动清理工具 Schema 中不支持的 `$schema` 与 `additionalProperties`。 |
+| `gemini` | `<url>/models/<model>:streamGenerateContent?alt=sse` | Google Gemini API；跨轮保留 `thinkingConfig`（`thinkingBudget` / `thinkingLevel`）与 `thoughtSignature`；自动展开本地 `$ref`/`$defs`、扁平化可空 `anyOf`/`oneOf` 并清理不支持的 JSON Schema 字段（`$schema`、`additionalProperties` 等）。 |
 
 ### 多模态视觉能力保护
 
@@ -190,7 +191,7 @@ System Prompt 按固定确定顺序组装：
 | `load_skill` | 否 | 按需加载允许访问的 Skill 完整 `SKILL.md` 正文与伴随文件清单。 |
 | `delegate_agent` | 否 | 在隔离上下文中将子任务委派给允许的子智能体（内置最大递归深度 `3` 保护）。 |
 
-有副作用工具（`write_file`、`edit_file`、`bash`）受 `--approval` / `WEFT_APPROVAL` 策略控制：
+有副作用工具（`write_file`、`edit_file`、`bash`，以及按服务器 `approval` 策略判定为有副作用的 MCP 工具）受 `--approval` / `WEFT_APPROVAL` 策略控制：
 
 - `ask`（TTY 默认）— 交互确认（`y` 放行一次 / `a` 本会话始终放行该工具 / `n` 拒绝）。
 - `auto`（或 `-y` / `--yes`）— 自动放行全部有副作用工具。

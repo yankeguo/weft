@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 
 	"github.com/yankeguo/weft/internal/config"
 )
@@ -37,6 +39,7 @@ type FS struct {
 	workRoot    *os.Root
 	skills      []skillRoot
 	cred        Credential
+	closed      atomic.Bool
 }
 
 // OpenFS opens confined os.Root handles for workDir and all permitted on-disk skills.
@@ -100,7 +103,7 @@ func OpenFS(workDir string, skills map[string]*config.SkillConfig, cred Credenti
 
 // Close releases all underlying os.Root directory descriptors.
 func (s *FS) Close() error {
-	if s == nil {
+	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 	var firstErr error
@@ -108,14 +111,12 @@ func (s *FS) Close() error {
 		if err := s.workRoot.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		s.workRoot = nil
 	}
 	for i := range s.skills {
 		if s.skills[i].root != nil {
 			if err := s.skills[i].root.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
-			s.skills[i].root = nil
 		}
 	}
 	return firstErr
@@ -134,6 +135,9 @@ type resolvedTarget struct {
 }
 
 func (s *FS) resolve(op, rawPath string) (resolvedTarget, error) {
+	if s == nil || s.closed.Load() || s.workRoot == nil {
+		return resolvedTarget{}, os.ErrClosed
+	}
 	p := strings.TrimSpace(rawPath)
 	if p == "" || p == "." {
 		return resolvedTarget{
@@ -241,13 +245,14 @@ func (s *FS) ReadDir(rawPath string) ([]os.DirEntry, error) {
 	return f.ReadDir(-1)
 }
 
-// OpenRead opens a file read-only via os.Root (rejecting symlinks that escape the root).
+// OpenRead opens a regular file read-only via os.Root (rejecting symlinks that escape
+// the root and non-regular files such as FIFOs/sockets without blocking).
 func (s *FS) OpenRead(rawPath string) (*os.File, string, error) {
 	t, err := s.resolve("read", rawPath)
 	if err != nil {
 		return nil, "", err
 	}
-	f, err := t.root.Open(t.rel)
+	f, err := openRegularConfined(t.root, t.rel, rawPath)
 	if err != nil {
 		return nil, "", err
 	}
@@ -258,13 +263,13 @@ func (s *FS) OpenRead(rawPath string) (*os.File, string, error) {
 	return f, display, nil
 }
 
-// ReadFile reads a confined file up to maxBytes (0 = unlimited).
+// ReadFile reads a confined regular file up to maxBytes (0 = unlimited).
 func (s *FS) ReadFile(rawPath string, maxBytes int64) ([]byte, error) {
 	t, err := s.resolve("read", rawPath)
 	if err != nil {
 		return nil, err
 	}
-	f, err := t.root.Open(t.rel)
+	f, err := openRegularConfined(t.root, t.rel, rawPath)
 	if err != nil {
 		return nil, err
 	}
@@ -273,9 +278,6 @@ func (s *FS) ReadFile(rawPath string, maxBytes int64) ([]byte, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
-	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("%s is a directory", rawPath)
 	}
 	if maxBytes > 0 && info.Size() > maxBytes {
 		return nil, fmt.Errorf("file exceeds max size of %d bytes", maxBytes)
@@ -293,6 +295,27 @@ func (s *FS) ReadFile(rawPath string, maxBytes int64) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
+func openRegularConfined(root *os.Root, rel, rawPath string) (*os.File, error) {
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s is a directory", rawPath)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s is not a regular file", rawPath)
+	}
+	return f, nil
+}
+
 // WriteFileAtomic atomically writes data into the user's workspace using os.Root.
 // Newly created parent directories and the temp file are chowned to the user's UID/GID
 // via safe FD/Lchown calls so the user's bash processes own the resulting file.
@@ -307,6 +330,7 @@ func (s *FS) WriteFileAtomic(rawPath string, data []byte, perm os.FileMode) erro
 	if perm == 0 {
 		perm = 0o644
 	}
+	perm &= 0o777
 	if s.cred.Active {
 		// Restrictive default permission in multi-UID mode (owner rw, optional owner x).
 		perm &= 0o700
@@ -356,6 +380,10 @@ func (s *FS) WriteFileAtomic(rawPath string, data []byte, perm os.FileMode) erro
 			_ = f.Close()
 			return err
 		}
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
 	}
 	if err := f.Close(); err != nil {
 		return err
@@ -453,11 +481,15 @@ func (s *FS) Walk(rawPath string, fn func(relSlash string, d fs.DirEntry, open f
 			return nil
 		}
 
-		// Filter out symlinks whose target escapes the confined root.
+		// Filter out symlinks that escape the root or point to directories/non-regular files,
+		// as well as special non-regular files (FIFOs, sockets, device nodes).
 		if d.Type()&fs.ModeSymlink != 0 {
-			if _, err := t.root.Stat(filepath.FromSlash(p)); err != nil {
+			st, err := t.root.Stat(filepath.FromSlash(p))
+			if err != nil || st.IsDir() || !st.Mode().IsRegular() {
 				return nil
 			}
+		} else if !d.IsDir() && !d.Type().IsRegular() {
+			return nil
 		}
 
 		relSlash := p
@@ -467,7 +499,7 @@ func (s *FS) Walk(rawPath string, fn func(relSlash string, d fs.DirEntry, open f
 		relSlash = path.Clean(relSlash)
 
 		openFn := func() (*os.File, error) {
-			return t.root.Open(filepath.FromSlash(p))
+			return openRegularConfined(t.root, filepath.FromSlash(p), relSlash)
 		}
 		return fn(relSlash, d, openFn)
 	})

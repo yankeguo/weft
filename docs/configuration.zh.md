@@ -31,7 +31,7 @@ thinking:                        # 支持简写（如 thinking: high）或完整
   effort: medium                 # none | minimal | low | medium | high | xhigh | max
   budget_tokens: 0               # 可选显式思考预算（Anthropic / Gemini 2.5）
   include_thoughts: true         # 是否向界面流式输出思考内容（默认 true）
-temperature: 0.7                 # 可选（Anthropic 开启思考时会自动忽略）
+temperature: 0.7                 # 可选（Anthropic 开启思考与官方 OpenAI 推理模型会自动忽略）
 top_p: 0.95                      # 可选
 stop: []                         # 可选停止序列
 extra_body: {}                   # 合并到上游 JSON 请求顶层的自定义扩展字段
@@ -193,9 +193,10 @@ tools:
 
 ### MCP 字段说明
 
-- **工具命名规则**：远端工具统一注册为 `mcp__<server>__<tool>`（非字母数字字符归一化为 `_`，超过 64 字符时按确定性哈希截断）。
+- **兼容别名**：`type` / `protocol` 等价于 `transport`；`http` / `streamable_http` 等价于 `streamable-http`。
+- **工具命名规则**：远端工具统一注册为 `mcp__<server>__<tool>`（非字母数字字符归一化为 `_`，超过 64 字符或同名冲突时按确定性哈希截断消歧）。
 - **审批策略（`approval`）**：
-  - `ask`（默认）：若服务端将工具标注为 `annotations.readOnlyHint: true` 则视为只读免审批，其余工具触发审批。
+  - `ask`（默认）：若服务端将工具标注为 `annotations.readOnlyHint: true`（且未标注 `destructiveHint: true`）则视为只读免审批，其余工具触发审批。
   - `always`：该服务器所有工具均视为有副作用（`ask` 模式弹窗确认，`readonly` 模式拦截）。
   - `never`：该服务器所有工具均视为只读免审批。
 - **连接作用域（`scope`）**：
@@ -218,7 +219,7 @@ GEMINI_API_KEY=AIza...
 
 - 请务必将 `.env` 加入 `.gitignore`，切勿在 `./models/*.md` 中硬编码明文密钥。
 - 进程环境变量优先级始终高于 `./.env`。
-- `./.env` 仅用于内存配置插值，绝不会泄漏到 `bash` 工具子进程。
+- `./.env` 默认仅用于内存配置插值，绝不会泄漏到 `bash` 工具子进程（仅当显式配置 `WEFT_BASH_ENV_PASS` 时才透传匹配的外部服务变量；`WEFT_*`、沙箱保留变量与加载器/Shell 注入变量始终禁止透传）。
 
 ---
 
@@ -226,11 +227,12 @@ GEMINI_API_KEY=AIza...
 
 运行 `weft check`（或在 `weft setup` 中输入 `/check`）会自动检查：
 
-- YAML Front Matter 语法、受支持的 `provider` 协议以及 MCP 的 `transport` / `approval` / `scope` / `command` / `url` 合法性。
-- `./models/*.md` 与 `./mcp_servers/*.md` 中未设置的 `${VAR}` 环境变量引用及疑似硬编码密钥。
-- `timeout` 为正时长、`max_turns`/`budget_tokens` 非负，以及 Anthropic `max_tokens > budget_tokens`。
-- Agent 未指定 `model:` 且缺少 `default: true` 默认模型、多个 `default: true` 声明，以及无效的 `model`、`tools`、`skills`、`mcp_servers`、`subagents` 引用。
-- Skill 缺失 `description` 字段。
+- YAML Front Matter 语法、受支持的 `provider` 协议、合法的 HTTP(S) `url`，以及 MCP 的 `transport` / `approval` / `scope` / `command` / `url` 合法性。
+- `./models/*.md`（`api_key`/`headers`）与 `./mcp_servers/*.md`（`env`/`headers`/`args`）中未设置的 `${VAR}` 环境变量引用及疑似硬编码密钥。
+- `timeout` 为正时长、`context_window`/`max_tokens`/`max_turns`/`budget_tokens` 非负、`temperature`/`top_p` 范围合法，以及 Anthropic `max_tokens > budget_tokens`。
+- Agent 未指定 `model:` 且缺少 `default: true` 默认模型、多个 `default: true` 声明、`tools`/`disallowed_tools` 通配符语法，以及无效的 `model`、`tools`、`skills`、`mcp_servers`、`subagents` 引用。
+- Skill 缺失 `description` 字段或存在重名 Skill。
+- `WEFT_BASH_ENV_PASS` 通配符语法、`WEFT_APPROVAL` 取值与 `--isolation strict` 宿主隔离可用性（`weft check`）。
 
 ---
 

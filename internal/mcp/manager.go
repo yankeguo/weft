@@ -12,10 +12,26 @@ import (
 )
 
 type managedClient struct {
-	client    *Client
-	scope     string // config.MCPScopeUser | config.MCPScopeSession
-	user      string
-	sessionID string
+	serverName string
+	client     *Client
+	scope      string // config.MCPScopeUser | config.MCPScopeSession
+	user       string
+	sessionID  string
+}
+
+type connectFlight struct {
+	done   chan struct{}
+	client *Client
+	err    error
+}
+
+// ServerStatus captures live runtime state for a cached MCP server connection.
+type ServerStatus struct {
+	Name         string
+	Connected    bool
+	ToolCount    int
+	ServerInfo   ServerInfo
+	Instructions string
 }
 
 // Manager caches live MCP client connections across turns according to each
@@ -25,8 +41,10 @@ type Manager struct {
 	HTTPClient *http.Client
 	ClientVer  string
 
-	mu      sync.Mutex
-	clients map[string]*managedClient
+	mu         sync.Mutex
+	clients    map[string]*managedClient
+	inFlight   map[string]*connectFlight
+	generation uint64
 }
 
 // NewManager creates an empty MCP connection manager.
@@ -35,6 +53,7 @@ func NewManager(httpClient *http.Client, clientVer string) *Manager {
 		HTTPClient: httpClient,
 		ClientVer:  clientVer,
 		clients:    make(map[string]*managedClient),
+		inFlight:   make(map[string]*connectFlight),
 	}
 }
 
@@ -46,41 +65,136 @@ func cacheKey(cfg *config.MCPServerConfig, user, sessionID, workDir string) stri
 	return "user\x00" + cfg.Name + "\x00" + user + "\x00" + workDir
 }
 
-// PrepareTools connects (or reuses) every enabled MCP server in servers and returns
-// the adapted tools.Tool slice along with any server-advertised instructions.
+// PrepareTools connects (or reuses) every enabled MCP server in servers concurrently
+// and returns the adapted tools.Tool slice (in deterministic server order with
+// collision disambiguation) along with any server-advertised instructions.
 func (m *Manager) PrepareTools(
 	ctx context.Context,
 	servers []*config.MCPServerConfig,
 	iso *sandbox.UserIsolation,
 	user, sessionID, workDir string,
 ) ([]tools.Tool, map[string]string, error) {
-	if len(servers) == 0 {
+	var enabled []*config.MCPServerConfig
+	for _, cfg := range servers {
+		if cfg != nil && cfg.Enabled {
+			enabled = append(enabled, cfg)
+		}
+	}
+	if len(enabled) == 0 {
 		return nil, nil, nil
+	}
+
+	type connResult struct {
+		cfg    *config.MCPServerConfig
+		client *Client
+		key    string
+		err    error
+	}
+	results := make([]connResult, len(enabled))
+	if len(enabled) == 1 {
+		cfg := enabled[0]
+		c, err := m.getOrConnect(ctx, cfg, iso, user, sessionID, workDir)
+		results[0] = connResult{cfg: cfg, client: c, key: cacheKey(cfg, user, sessionID, workDir), err: err}
+	} else {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 6)
+		for i, cfg := range enabled {
+			wg.Add(1)
+			go func(idx int, scfg *config.MCPServerConfig) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				c, err := m.getOrConnect(ctx, scfg, iso, user, sessionID, workDir)
+				results[idx] = connResult{cfg: scfg, client: c, key: cacheKey(scfg, user, sessionID, workDir), err: err}
+			}(i, cfg)
+		}
+		wg.Wait()
+	}
+
+	for _, r := range results {
+		if r.err != nil {
+			return nil, nil, r.err
+		}
+	}
+
+	// Count candidate exposed names to detect and disambiguate any sanitization collisions.
+	nameCounts := make(map[string]int)
+	for _, r := range results {
+		for _, spec := range r.client.Tools() {
+			nameCounts[ExposedToolName(r.cfg.Name, spec.Name)]++
+		}
 	}
 
 	var (
 		out          []tools.Tool
 		instructions map[string]string
 	)
-	for _, cfg := range servers {
-		if cfg == nil || !cfg.Enabled {
-			continue
-		}
-		client, err := m.getOrConnect(ctx, cfg, iso, user, sessionID, workDir)
-		if err != nil {
-			return nil, nil, err
+	for _, r := range results {
+		key := r.key
+		client := r.client
+		onExpired := func() {
+			m.Invalidate(key, client)
 		}
 		for _, spec := range client.Tools() {
-			out = append(out, NewRemoteTool(client, spec))
+			exposed := ExposedToolName(r.cfg.Name, spec.Name)
+			if nameCounts[exposed] > 1 {
+				exposed = disambiguatedExposedToolName(r.cfg.Name, spec.Name)
+			}
+			out = append(out, newRemoteTool(client, spec, exposed, onExpired))
 		}
 		if ins := client.InitResult().Instructions; ins != "" {
 			if instructions == nil {
 				instructions = make(map[string]string)
 			}
-			instructions[cfg.Name] = ins
+			instructions[r.cfg.Name] = ins
 		}
 	}
 	return out, instructions, nil
+}
+
+// Invalidate removes and closes a cached client entry if it still matches target.
+func (m *Manager) Invalidate(key string, target *Client) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	var toClose *Client
+	if existing, ok := m.clients[key]; ok && (target == nil || existing.client == target) {
+		toClose = existing.client
+		delete(m.clients, key)
+	}
+	m.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+// Snapshot returns live connection status keyed by server name for the given (user, sessionID).
+func (m *Manager) Snapshot(user, sessionID string) map[string]ServerStatus {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	out := make(map[string]ServerStatus, len(m.clients))
+	for _, entry := range m.clients {
+		if entry.user != user {
+			continue
+		}
+		if entry.scope == config.MCPScopeSession && entry.sessionID != sessionID {
+			continue
+		}
+		alive := entry.client.Alive()
+		out[entry.serverName] = ServerStatus{
+			Name:         entry.serverName,
+			Connected:    alive,
+			ToolCount:    len(entry.client.Tools()),
+			ServerInfo:   entry.client.InitResult().ServerInfo,
+			Instructions: entry.client.InitResult().Instructions,
+		}
+	}
+	return out
 }
 
 func (m *Manager) getOrConnect(
@@ -92,41 +206,87 @@ func (m *Manager) getOrConnect(
 	scope := cfg.EffectiveScope()
 	key := cacheKey(cfg, user, sessionID, workDir)
 
-	m.mu.Lock()
-	if existing, ok := m.clients[key]; ok {
+	for {
+		m.mu.Lock()
+		if m.clients == nil {
+			m.clients = make(map[string]*managedClient)
+		}
+		if m.inFlight == nil {
+			m.inFlight = make(map[string]*connectFlight)
+		}
+		if existing, ok := m.clients[key]; ok {
+			if existing.client.Alive() {
+				m.mu.Unlock()
+				return existing.client, nil
+			}
+			// Evict dead/disconnected transport so the next turn reconnects cleanly.
+			dead := existing.client
+			delete(m.clients, key)
+			m.mu.Unlock()
+			_ = dead.Close()
+			continue
+		}
+		if flight, busy := m.inFlight[key]; busy {
+			m.mu.Unlock()
+			select {
+			case <-flight.done:
+				if flight.err != nil {
+					return nil, flight.err
+				}
+				if flight.client != nil && flight.client.Alive() {
+					return flight.client, nil
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		gen := m.generation
+		flight := &connectFlight{done: make(chan struct{})}
+		m.inFlight[key] = flight
 		m.mu.Unlock()
-		return existing.client, nil
-	}
-	m.mu.Unlock()
 
-	client, err := Connect(ctx, cfg, ConnectOptions{
-		HTTPClient: m.HTTPClient,
-		Isolation:  iso,
-		WorkDir:    workDir,
-		ClientName: "weft",
-		ClientVer:  m.ClientVer,
-	})
-	if err != nil {
-		return nil, err
-	}
+		client, err := Connect(ctx, cfg, ConnectOptions{
+			HTTPClient: m.HTTPClient,
+			Isolation:  iso,
+			WorkDir:    workDir,
+			ClientName: "weft",
+			ClientVer:  m.ClientVer,
+		})
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.clients == nil {
-		m.clients = make(map[string]*managedClient)
+		var staleToClose *Client
+		m.mu.Lock()
+		delete(m.inFlight, key)
+		if err == nil {
+			if m.generation != gen {
+				// Manager was closed or session invalidated while Connect was in flight.
+				staleToClose = client
+				client = nil
+				err = fmt.Errorf("mcp server %q: connection invalidated during shutdown", cfg.Name)
+			} else if existing, ok := m.clients[key]; ok && existing.client.Alive() {
+				staleToClose = client
+				client = existing.client
+			} else {
+				m.clients[key] = &managedClient{
+					serverName: cfg.Name,
+					client:     client,
+					scope:      scope,
+					user:       user,
+					sessionID:  sessionID,
+				}
+			}
+		}
+		flight.client = client
+		flight.err = err
+		close(flight.done)
+		m.mu.Unlock()
+
+		if staleToClose != nil {
+			_ = staleToClose.Close()
+		}
+		return client, err
 	}
-	if existing, ok := m.clients[key]; ok {
-		// Another goroutine raced and connected first; close our duplicate cleanly.
-		_ = client.Close()
-		return existing.client, nil
-	}
-	m.clients[key] = &managedClient{
-		client:    client,
-		scope:     scope,
-		user:      user,
-		sessionID: sessionID,
-	}
-	return client, nil
 }
 
 // CloseSession terminates all cached session-scoped MCP connections belonging to
@@ -146,13 +306,7 @@ func (m *Manager) CloseSession(user, sessionID string) error {
 	}
 	m.mu.Unlock()
 
-	var firstErr error
-	for _, c := range toClose {
-		if err := c.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+	return closeClientsConcurrently(toClose)
 }
 
 // Close terminates all active MCP client transports and clears the cache.
@@ -161,16 +315,43 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.mu.Lock()
-	clients := m.clients
+	m.generation++
+	toClose := make([]*Client, 0, len(m.clients))
+	for _, entry := range m.clients {
+		toClose = append(toClose, entry.client)
+	}
 	m.clients = make(map[string]*managedClient)
 	m.mu.Unlock()
 
-	var firstErr error
-	for _, entry := range clients {
-		if err := entry.client.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
+	return closeClientsConcurrently(toClose)
+}
+
+func closeClientsConcurrently(clients []*Client) error {
+	if len(clients) == 0 {
+		return nil
 	}
+	if len(clients) == 1 {
+		return clients[0].Close()
+	}
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	for _, c := range clients {
+		wg.Add(1)
+		go func(cl *Client) {
+			defer wg.Done()
+			if err := cl.Close(); err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+			}
+		}(c)
+	}
+	wg.Wait()
 	return firstErr
 }
 

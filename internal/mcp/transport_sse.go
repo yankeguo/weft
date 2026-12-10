@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -25,9 +26,14 @@ type sseTransport struct {
 	baseURL    *url.URL
 	headers    map[string]string
 	httpClient *http.Client
-	postURL    string
 
+	postMu     sync.RWMutex
+	postURL    string
+	sameOrigin bool
+
+	streamCtx    context.Context
 	streamCancel context.CancelFunc
+	closed       atomic.Bool
 	doneCh       chan struct{}
 	closeOnce    sync.Once
 
@@ -41,10 +47,17 @@ type sseTransport struct {
 func newSSETransport(ctx context.Context, cfg *config.MCPServerConfig, httpClient *http.Client) (*sseTransport, error) {
 	parsedURL, err := url.Parse(strings.TrimSpace(cfg.URL))
 	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
-		return nil, fmt.Errorf("mcp server %q: invalid SSE url %q", cfg.Name, cfg.URL)
+		return nil, fmt.Errorf("mcp server %q: invalid SSE url %q", cfg.Name, config.RedactURL(cfg.URL))
 	}
 	if httpClient == nil {
 		httpClient = llm.NewHTTPClient()
+	}
+	// Ensure long-lived SSE stream requests are not prematurely aborted by a client-level Timeout.
+	streamClient := httpClient
+	if streamClient.Timeout > 0 {
+		copied := *streamClient
+		copied.Timeout = 0
+		streamClient = &copied
 	}
 
 	streamCtx, cancel := context.WithCancel(context.Background())
@@ -60,33 +73,38 @@ func newSSETransport(ctx context.Context, cfg *config.MCPServerConfig, httpClien
 		req.Header.Set(k, v)
 	}
 
-	// Enforce caller ctx cancellation during initial HTTP connect handshake.
-	connectDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			cancel()
-		case <-connectDone:
-		}
-	}()
-
-	resp, err := httpClient.Do(req)
-	close(connectDone)
+	// Enforce caller ctx cancellation only during the initial HTTP connect handshake.
+	stopConnectCancel := context.AfterFunc(ctx, cancel)
+	resp, err := streamClient.Do(req)
+	wasCanceled := !stopConnectCancel()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("mcp server %q: connect SSE %s: %w", cfg.Name, parsedURL.String(), err)
+		return nil, fmt.Errorf("mcp server %q: connect SSE %s: %w", cfg.Name, config.RedactURL(parsedURL.String()), err)
+	}
+	if wasCanceled {
+		_ = resp.Body.Close()
+		cancel()
+		return nil, fmt.Errorf("mcp server %q: connect SSE canceled: %w", cfg.Name, ctx.Err())
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		_ = resp.Body.Close()
+		llm.DrainAndClose(resp.Body)
 		cancel()
 		return nil, fmt.Errorf("mcp server %q: SSE HTTP %d: %s", cfg.Name, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if ct := strings.TrimSpace(resp.Header.Get("Content-Type")); ct != "" {
+		if mediaType, _, merr := mime.ParseMediaType(ct); merr == nil && !strings.EqualFold(mediaType, "text/event-stream") {
+			llm.DrainAndClose(resp.Body)
+			cancel()
+			return nil, fmt.Errorf("mcp server %q: expected text/event-stream response, got %q", cfg.Name, mediaType)
+		}
 	}
 
 	t := &sseTransport{
 		baseURL:      parsedURL,
 		headers:      cfg.Headers,
 		httpClient:   httpClient,
+		streamCtx:    streamCtx,
 		streamCancel: cancel,
 		doneCh:       make(chan struct{}),
 		pending:      make(map[string]chan rpcResponsePayload),
@@ -97,8 +115,7 @@ func newSSETransport(ctx context.Context, cfg *config.MCPServerConfig, httpClien
 	go t.readSSELoop(streamCtx, resp.Body, endpointCh, endpointErrCh)
 
 	select {
-	case ep := <-endpointCh:
-		t.postURL = ep
+	case <-endpointCh:
 		return t, nil
 	case err := <-endpointErrCh:
 		_ = t.Close()
@@ -107,6 +124,33 @@ func newSSETransport(ctx context.Context, cfg *config.MCPServerConfig, httpClien
 		_ = t.Close()
 		return nil, fmt.Errorf("mcp server %q: timed out waiting for SSE endpoint event: %w", cfg.Name, ctx.Err())
 	}
+}
+
+func (t *sseTransport) Alive() bool {
+	if t == nil || t.closed.Load() {
+		return false
+	}
+	t.pendingMu.Lock()
+	alive := t.closedErr == nil
+	t.pendingMu.Unlock()
+	return alive
+}
+
+func (t *sseTransport) setPostURL(resolved string) {
+	sameOrigin := false
+	if parsed, err := url.Parse(resolved); err == nil && t.baseURL != nil {
+		sameOrigin = strings.EqualFold(parsed.Scheme, t.baseURL.Scheme) && strings.EqualFold(parsed.Host, t.baseURL.Host)
+	}
+	t.postMu.Lock()
+	t.postURL = resolved
+	t.sameOrigin = sameOrigin
+	t.postMu.Unlock()
+}
+
+func (t *sseTransport) getPostTarget() (string, bool) {
+	t.postMu.RLock()
+	defer t.postMu.RUnlock()
+	return t.postURL, t.sameOrigin
 }
 
 func (t *sseTransport) readSSELoop(ctx context.Context, body io.ReadCloser, endpointCh chan<- string, endpointErrCh chan<- error) {
@@ -126,6 +170,9 @@ func (t *sseTransport) readSSELoop(ctx context.Context, body io.ReadCloser, endp
 				if err != nil {
 					return err
 				}
+				// Publish postURL under lock BEFORE notifying caller so concurrent
+				// server pings can never race on t.postURL.
+				t.setPostURL(resolved)
 				endpointSent = true
 				endpointCh <- resolved
 			}
@@ -181,7 +228,11 @@ func resolveSSEEndpoint(base *url.URL, rawEndpoint string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid SSE endpoint %q: %w", rawEndpoint, err)
 	}
-	return base.ResolveReference(ref).String(), nil
+	resolved := base.ResolveReference(ref)
+	if (resolved.Scheme != "http" && resolved.Scheme != "https") || resolved.Host == "" {
+		return "", fmt.Errorf("invalid SSE endpoint %q: must resolve to http(s) URL", rawEndpoint)
+	}
+	return resolved.String(), nil
 }
 
 func (t *sseTransport) handleIncomingJSON(data []byte) {
@@ -193,13 +244,30 @@ func (t *sseTransport) handleIncomingJSON(data []byte) {
 	if err := json.Unmarshal(trimmed, &msg); err != nil {
 		return
 	}
-	if msg.Method == "ping" && len(msg.ID) > 0 && string(bytes.TrimSpace(msg.ID)) != "null" {
-		go func(id json.RawMessage) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
-			_, _, _ = t.postRaw(ctx, resp)
-		}(msg.ID)
+	if msg.Method != "" && len(msg.ID) > 0 && string(bytes.TrimSpace(msg.ID)) != "null" {
+		if postURL, _ := t.getPostTarget(); postURL == "" {
+			return
+		}
+		var replyPayload []byte
+		if msg.Method == "ping" {
+			replyPayload, _ = json.Marshal(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+		} else {
+			replyPayload, _ = json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"error": map[string]any{
+					"code":    -32601,
+					"message": fmt.Sprintf("method %q not supported by client", msg.Method),
+				},
+			})
+		}
+		if len(replyPayload) > 0 {
+			go func(payload []byte) {
+				ctx, cancel := context.WithTimeout(t.streamCtx, 5*time.Second)
+				defer cancel()
+				_, _, _ = t.postRaw(ctx, payload)
+			}(replyPayload)
+		}
 		return
 	}
 	key, hasID := normalizeIDKey(msg.ID)
@@ -224,28 +292,35 @@ func (t *sseTransport) handleIncomingJSON(data []byte) {
 }
 
 func (t *sseTransport) postRaw(ctx context.Context, payload []byte) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.postURL, bytes.NewReader(payload))
+	postURL, sameOrigin := t.getPostTarget()
+	if postURL == "" {
+		return 0, nil, errors.New("SSE POST endpoint not yet received")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, postURL, bytes.NewReader(payload))
 	if err != nil {
 		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	for k, v := range t.headers {
-		req.Header.Set(k, v)
+	// Only forward custom/auth headers to same-origin endpoints to prevent credential leakage.
+	if sameOrigin {
+		for k, v := range t.headers {
+			req.Header.Set(k, v)
+		}
 	}
 
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, fmt.Errorf("POST %s: %w", config.RedactURL(postURL), err)
 	}
-	defer resp.Body.Close()
+	defer llm.DrainAndClose(resp.Body)
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
 		return resp.StatusCode, nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, body, fmt.Errorf("POST %s: HTTP %d: %s", t.postURL, resp.StatusCode, strings.TrimSpace(string(body)))
+		return resp.StatusCode, body, fmt.Errorf("POST %s: HTTP %d: %s", config.RedactURL(postURL), resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return resp.StatusCode, body, nil
 }
@@ -300,6 +375,14 @@ func (t *sseTransport) Call(ctx context.Context, method string, params any) (jso
 		return resp.result, resp.err
 	case <-ctx.Done():
 		t.removePending(key)
+		go func(reqID int64, reason string) {
+			cctx, cancel := context.WithTimeout(t.streamCtx, 2*time.Second)
+			defer cancel()
+			_ = t.Notify(cctx, "notifications/cancelled", map[string]any{
+				"requestId": reqID,
+				"reason":    reason,
+			})
+		}(id, ctx.Err().Error())
 		return nil, ctx.Err()
 	}
 }
@@ -325,6 +408,7 @@ func (t *sseTransport) removePending(key string) {
 
 func (t *sseTransport) Close() error {
 	t.closeOnce.Do(func() {
+		t.closed.Store(true)
 		if t.streamCancel != nil {
 			t.streamCancel()
 		}

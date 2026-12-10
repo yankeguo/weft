@@ -71,12 +71,13 @@ type UserIsolation struct {
 
 // Status summarizes the effective isolation state for diagnostics (`weft check`).
 type Status struct {
-	Mode       Mode
-	UIDActive  bool
-	UID        uint32
-	GID        uint32
-	HasMapped  bool
-	Reason     string
+	Mode      Mode
+	UIDActive bool
+	UID       uint32
+	GID       uint32
+	HasMapped bool
+	Reason    string
+	LookupErr string
 }
 
 // InspectStatus reports what isolation level will apply for (rootDir, user, mode)
@@ -96,7 +97,11 @@ func InspectStatus(rootDir, user string, mode Mode) Status {
 		return st
 	}
 	st.UIDActive = true
-	if uid, ok, err := LookupUID(rootDir, user); err == nil && ok {
+	uid, ok, err := LookupUID(rootDir, user)
+	if err != nil {
+		st.LookupErr = err.Error()
+		st.Reason = "uidmap error: " + err.Error()
+	} else if ok {
 		st.UID = uid
 		st.GID = uid
 		st.HasMapped = true

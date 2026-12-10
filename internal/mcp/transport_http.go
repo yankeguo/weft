@@ -19,6 +19,8 @@ import (
 	"github.com/yankeguo/weft/internal/llm"
 )
 
+const maxHTTPResponseBytes = 32 * 1024 * 1024
+
 // streamableHTTPTransport implements the modern MCP Streamable HTTP transport (2025-03-26+):
 // POST JSON-RPC messages to a single endpoint, handling both application/json and
 // text/event-stream responses while propagating Mcp-Session-Id and MCP-Protocol-Version headers.
@@ -28,6 +30,7 @@ type streamableHTTPTransport struct {
 	httpClient *http.Client
 
 	nextID atomic.Int64
+	closed atomic.Bool
 
 	stateMu         sync.RWMutex
 	sessionID       string
@@ -38,7 +41,7 @@ type streamableHTTPTransport struct {
 func newStreamableHTTPTransport(cfg *config.MCPServerConfig, httpClient *http.Client) (*streamableHTTPTransport, error) {
 	u, err := url.Parse(strings.TrimSpace(cfg.URL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("mcp server %q: invalid streamable-http url %q", cfg.Name, cfg.URL)
+		return nil, fmt.Errorf("mcp server %q: invalid streamable-http url %q", cfg.Name, config.RedactURL(cfg.URL))
 	}
 	if httpClient == nil {
 		httpClient = llm.NewHTTPClient()
@@ -50,11 +53,17 @@ func newStreamableHTTPTransport(cfg *config.MCPServerConfig, httpClient *http.Cl
 	}, nil
 }
 
+func (t *streamableHTTPTransport) Alive() bool {
+	return t != nil && !t.closed.Load()
+}
+
 func (t *streamableHTTPTransport) applyHeaders(req *http.Request) {
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
 	for k, v := range t.headers {
 		req.Header.Set(k, v)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", "application/json, text/event-stream")
 	}
 	t.stateMu.RLock()
 	sid := t.sessionID
@@ -77,6 +86,9 @@ func (t *streamableHTTPTransport) captureResponseHeaders(resp *http.Response) {
 }
 
 func (t *streamableHTTPTransport) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if t.closed.Load() {
+		return nil, errors.New("streamable-http MCP transport closed")
+	}
 	id := t.nextID.Add(1)
 	key := intIDKey(id)
 
@@ -95,26 +107,40 @@ func (t *streamableHTTPTransport) Call(ctx context.Context, method string, param
 		return nil, err
 	}
 	t.applyHeaders(req)
+	hadSession := req.Header.Get("Mcp-Session-Id") != ""
 
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("POST %s: %w", t.endpoint, err)
+		return nil, fmt.Errorf("POST %s: %w", config.RedactURL(t.endpoint), err)
 	}
-	defer resp.Body.Close()
+	defer llm.DrainAndClose(resp.Body)
 
 	t.captureResponseHeaders(resp)
 
+	if resp.StatusCode == http.StatusNotFound && hadSession {
+		// Per MCP Streamable HTTP spec, HTTP 404 for an existing Mcp-Session-Id means
+		// the server expired/terminated the session and the client must re-initialize.
+		t.stateMu.Lock()
+		t.sessionID = ""
+		t.stateMu.Unlock()
+		t.closed.Store(true)
+		return nil, fmt.Errorf("POST %s: HTTP 404 (%w)", config.RedactURL(t.endpoint), ErrSessionExpired)
+	}
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("POST %s: HTTP %d: %s", t.endpoint, resp.StatusCode, strings.TrimSpace(string(rawErr)))
+		return nil, fmt.Errorf("POST %s: HTTP %d: %s", config.RedactURL(t.endpoint), resp.StatusCode, strings.TrimSpace(string(rawErr)))
 	}
 
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	var result json.RawMessage
 	if strings.EqualFold(mediaType, "text/event-stream") {
 		result, err = readRPCFromSSE(ctx, resp.Body, key)
-	} else {
+	} else if mediaType == "" || strings.EqualFold(mediaType, "application/json") || strings.HasSuffix(strings.ToLower(mediaType), "+json") {
 		result, err = readRPCFromJSON(resp.Body, key)
+	} else {
+		rawSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("POST %s: unexpected Content-Type %q: %s", config.RedactURL(t.endpoint), mediaType, strings.TrimSpace(string(rawSnippet)))
 	}
 	if err != nil {
 		return nil, err
@@ -132,6 +158,9 @@ func (t *streamableHTTPTransport) Call(ctx context.Context, method string, param
 }
 
 func (t *streamableHTTPTransport) Notify(ctx context.Context, method string, params any) error {
+	if t.closed.Load() {
+		return errors.New("streamable-http MCP transport closed")
+	}
 	payload, err := json.Marshal(rpcNotification{
 		JSONRPC: "2.0",
 		Method:  method,
@@ -149,25 +178,26 @@ func (t *streamableHTTPTransport) Notify(ctx context.Context, method string, par
 
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("POST %s (%s): %w", t.endpoint, method, err)
+		return fmt.Errorf("POST %s (%s): %w", config.RedactURL(t.endpoint), method, err)
 	}
-	defer resp.Body.Close()
+	defer llm.DrainAndClose(resp.Body)
 	t.captureResponseHeaders(resp)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("POST %s (%s): HTTP %d: %s", t.endpoint, method, resp.StatusCode, strings.TrimSpace(string(rawErr)))
+		return fmt.Errorf("POST %s (%s): HTTP %d: %s", config.RedactURL(t.endpoint), method, resp.StatusCode, strings.TrimSpace(string(rawErr)))
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	return nil
 }
 
 func (t *streamableHTTPTransport) Close() error {
 	t.closeOnce.Do(func() {
-		t.stateMu.RLock()
+		t.closed.Store(true)
+		t.stateMu.Lock()
 		sid := t.sessionID
 		ver := t.protocolVersion
-		t.stateMu.RUnlock()
+		t.sessionID = ""
+		t.stateMu.Unlock()
 		if sid == "" {
 			return
 		}
@@ -185,7 +215,7 @@ func (t *streamableHTTPTransport) Close() error {
 			req.Header.Set("MCP-Protocol-Version", ver)
 		}
 		if resp, err := t.httpClient.Do(req); err == nil {
-			_ = resp.Body.Close()
+			llm.DrainAndClose(resp.Body)
 		}
 	})
 	return nil
@@ -223,9 +253,12 @@ func readRPCFromSSE(ctx context.Context, r io.Reader, wantKey string) (json.RawM
 }
 
 func readRPCFromJSON(r io.Reader, wantKey string) (json.RawMessage, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, 8*1024*1024))
+	raw, err := io.ReadAll(io.LimitReader(r, maxHTTPResponseBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > maxHTTPResponseBytes {
+		return nil, fmt.Errorf("JSON-RPC response exceeded maximum size (%d bytes)", maxHTTPResponseBytes)
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {

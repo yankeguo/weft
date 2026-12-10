@@ -2,7 +2,9 @@ package openai
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -50,7 +52,7 @@ func (p *ChatProvider) Stream(ctx context.Context, req *llm.GenerateRequest, emi
 	if err != nil {
 		return nil, err
 	}
-	defer httpResp.Body.Close()
+	defer llm.DrainAndClose(httpResp.Body)
 
 	thinking := req.EffectiveThinking()
 	if !req.Model.Streaming {
@@ -60,14 +62,30 @@ func (p *ChatProvider) Stream(ctx context.Context, req *llm.GenerateRequest, emi
 }
 
 func buildOpenAIHeaders(m *config.ModelConfig) map[string]string {
-	headers := make(map[string]string, len(m.Headers)+1)
-	for k, v := range m.Headers {
-		headers[k] = v
-	}
+	defaults := make(map[string]string, 1)
 	if m.APIKey != "" {
-		headers["Authorization"] = "Bearer " + m.APIKey
+		defaults["Authorization"] = "Bearer " + m.APIKey
 	}
-	return headers
+	return llm.BuildHeaders(defaults, m.Headers)
+}
+
+func randomCallID(prefix string, idx int) string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%s_%d", prefix, idx)
+	}
+	return fmt.Sprintf("%s_%s_%d", prefix, hex.EncodeToString(b[:]), idx)
+}
+
+func formatOpenAIToolContent(texts []string, isError bool) string {
+	out := strings.Join(texts, "\n")
+	if isError && out != "" {
+		lower := strings.ToLower(strings.TrimSpace(out))
+		if !strings.HasPrefix(lower, "error:") && !strings.HasPrefix(lower, "[error") {
+			out = "Error: " + out
+		}
+	}
+	return out
 }
 
 func buildChatPayload(req *llm.GenerateRequest) (map[string]any, error) {
@@ -173,7 +191,7 @@ func buildChatPayload(req *llm.GenerateRequest) (map[string]any, error) {
 				wireMsgs = append(wireMsgs, map[string]any{
 					"role":         "tool",
 					"tool_call_id": part.ToolCallID,
-					"content":      strings.Join(textParts, "\n"),
+					"content":      formatOpenAIToolContent(textParts, part.IsError),
 				})
 			}
 			if len(extraImages) > 0 {
@@ -203,15 +221,19 @@ func buildChatPayload(req *llm.GenerateRequest) (map[string]any, error) {
 	}
 
 	thinking := req.EffectiveThinking()
-	if thinking.Enabled && thinking.Effort != "" && thinking.Effort != config.EffortNone {
+	reasoningActive := thinking.Enabled && thinking.Effort != "" && thinking.Effort != config.EffortNone
+	if reasoningActive {
 		payload["reasoning_effort"] = thinking.Effort
 	}
 
-	if temp := req.EffectiveTemperature(); temp != nil {
-		payload["temperature"] = *temp
-	}
-	if m.TopP != nil {
-		payload["top_p"] = *m.TopP
+	// Official OpenAI reasoning models reject temperature / top_p when reasoning_effort is active.
+	if !(isOfficialOpenAIURL(m.EffectiveURL()) && reasoningActive) {
+		if temp := req.EffectiveTemperature(); temp != nil {
+			payload["temperature"] = *temp
+		}
+		if m.TopP != nil {
+			payload["top_p"] = *m.TopP
+		}
 	}
 	if len(m.Stop) > 0 {
 		payload["stop"] = m.Stop
@@ -262,6 +284,7 @@ type chatStreamChunk struct {
 		Type    string `json:"type"`
 	} `json:"error"`
 	Choices []struct {
+		Index int `json:"index"`
 		Delta struct {
 			Content          string `json:"content"`
 			ReasoningContent string `json:"reasoning_content"`
@@ -303,13 +326,19 @@ func parseChatStream(ctx context.Context, r io.Reader, includeThoughts bool, emi
 		textBuf     strings.Builder
 		thinkingBuf strings.Builder
 		toolAccs    = make(map[int]*toolCallAcc)
+		nextSlot    int
 		usage       llm.Usage
 		stopReason  string
+		sawDone     bool
 	)
 
 	err := llm.ReadSSE(ctx, r, func(ev llm.SSEEvent) error {
 		data := strings.TrimSpace(ev.Data)
-		if data == "" || data == "[DONE]" {
+		if data == "" {
+			return nil
+		}
+		if data == "[DONE]" {
+			sawDone = true
 			return nil
 		}
 		var chunk chatStreamChunk
@@ -332,11 +361,18 @@ func parseChatStream(ctx context.Context, r io.Reader, includeThoughts bool, emi
 			if chunk.Usage.CompletionTokensDetails.ReasoningTokens > 0 {
 				usage.ThinkingTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
 			}
-			if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &usage}); err != nil {
+			u := usage
+			if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &u}); err != nil {
 				return err
 			}
 		}
-		for _, choice := range chunk.Choices {
+		for i, choice := range chunk.Choices {
+			if len(chunk.Choices) > 1 && choice.Index != 0 {
+				continue
+			}
+			if len(chunk.Choices) > 1 && i > 0 && choice.Index == 0 {
+				continue
+			}
 			if choice.FinishReason != "" {
 				stopReason = choice.FinishReason
 			}
@@ -359,10 +395,26 @@ func parseChatStream(ctx context.Context, r io.Reader, includeThoughts bool, emi
 				}
 			}
 			for _, tc := range choice.Delta.ToolCalls {
-				acc, ok := toolAccs[tc.Index]
+				slot := tc.Index
+				acc, ok := toolAccs[slot]
+				if ok && tc.ID != "" && acc.id != "" && tc.ID != acc.id {
+					// Some gateways omit tool_calls[].index, causing multiple calls to share index 0.
+					for {
+						if _, exists := toolAccs[nextSlot]; !exists {
+							slot = nextSlot
+							nextSlot++
+							break
+						}
+						nextSlot++
+					}
+					ok = false
+				}
 				if !ok {
 					acc = &toolCallAcc{}
-					toolAccs[tc.Index] = acc
+					toolAccs[slot] = acc
+					if slot >= nextSlot {
+						nextSlot = slot + 1
+					}
 				}
 				if tc.ID != "" {
 					acc.id = tc.ID
@@ -371,6 +423,9 @@ func parseChatStream(ctx context.Context, r io.Reader, includeThoughts bool, emi
 					acc.name = tc.Function.Name
 				}
 				if !acc.started && acc.name != "" {
+					if acc.id == "" {
+						acc.id = randomCallID("call", slot)
+					}
 					acc.started = true
 					if err := emit(llm.StreamEvent{
 						Type:       llm.EventToolCallStart,
@@ -398,12 +453,19 @@ func parseChatStream(ctx context.Context, r io.Reader, includeThoughts bool, emi
 	if err != nil {
 		return nil, err
 	}
+	if !sawDone && stopReason == "" {
+		return nil, fmt.Errorf("openai: stream ended unexpectedly before completion")
+	}
 
 	return finalizeChatResponse(thinkingBuf.String(), textBuf.String(), toolAccs, usage, stopReason, emit)
 }
 
 func parseChatNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamEvent) error) (*llm.Response, error) {
 	var body struct {
+		Error *struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
 		Choices []struct {
 			Message struct {
 				Content          string `json:"content"`
@@ -424,6 +486,9 @@ func parseChatNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamE
 	if err := json.NewDecoder(r).Decode(&body); err != nil {
 		return nil, fmt.Errorf("openai decode response: %w", err)
 	}
+	if body.Error != nil && body.Error.Message != "" {
+		return nil, fmt.Errorf("openai API error: %s", body.Error.Message)
+	}
 
 	var (
 		thinking   string
@@ -439,7 +504,8 @@ func parseChatNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamE
 			CacheReadTokens: body.Usage.PromptTokensDetails.CachedTokens,
 			ThinkingTokens:  body.Usage.CompletionTokensDetails.ReasoningTokens,
 		}
-		if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &usage}); err != nil {
+		u := usage
+		if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &u}); err != nil {
 			return nil, err
 		}
 	}
@@ -462,10 +528,14 @@ func parseChatNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamE
 			}
 		}
 		for i, tc := range ch.Message.ToolCalls {
-			acc := &toolCallAcc{id: tc.ID, name: tc.Function.Name, started: true}
+			id := tc.ID
+			if id == "" {
+				id = randomCallID("call", i)
+			}
+			acc := &toolCallAcc{id: id, name: tc.Function.Name, started: true}
 			acc.args.WriteString(tc.Function.Arguments)
 			toolAccs[i] = acc
-			if err := emit(llm.StreamEvent{Type: llm.EventToolCallStart, ToolCallID: tc.ID, ToolName: tc.Function.Name}); err != nil {
+			if err := emit(llm.StreamEvent{Type: llm.EventToolCallStart, ToolCallID: id, ToolName: tc.Function.Name}); err != nil {
 				return nil, err
 			}
 		}
@@ -493,9 +563,13 @@ func finalizeChatResponse(thinking, text string, toolAccs map[int]*toolCallAcc, 
 		acc := toolAccs[idx]
 		id := acc.id
 		if id == "" {
-			id = fmt.Sprintf("call_%d", idx)
+			id = randomCallID("call", idx)
 		}
-		part := llm.ToolCallPart(id, acc.name, json.RawMessage(acc.args.String()))
+		rawArgs := strings.TrimSpace(acc.args.String())
+		if rawArgs != "" && !llm.IsValidJSONObject(json.RawMessage(rawArgs)) {
+			return nil, fmt.Errorf("openai: truncated or invalid JSON arguments for tool %q", acc.name)
+		}
+		part := llm.ToolCallPart(id, acc.name, json.RawMessage(rawArgs))
 		parts = append(parts, part)
 		if err := emit(llm.StreamEvent{
 			Type:       llm.EventToolCallDone,

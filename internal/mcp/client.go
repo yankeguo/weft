@@ -1,12 +1,15 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/llm"
 	"github.com/yankeguo/weft/internal/sandbox"
 )
 
@@ -82,14 +85,27 @@ func Connect(ctx context.Context, cfg *config.MCPServerConfig, opts ConnectOptio
 		return nil, fmt.Errorf("mcp server %q: initialize failed: %w", cfg.Name, err)
 	}
 	if len(rawInit) > 0 {
-		_ = json.Unmarshal(rawInit, &c.initRes)
+		if err := json.Unmarshal(rawInit, &c.initRes); err != nil {
+			_ = tr.Close()
+			return nil, fmt.Errorf("mcp server %q: decode initialize result: %w", cfg.Name, err)
+		}
 	}
 
 	// Per MCP spec, send notifications/initialized after initialize completes.
-	_ = tr.Notify(connectCtx, "notifications/initialized", map[string]any{})
+	if err := tr.Notify(connectCtx, "notifications/initialized", nil); err != nil {
+		_ = tr.Close()
+		return nil, fmt.Errorf("mcp server %q: notifications/initialized failed: %w", cfg.Name, err)
+	}
 
 	listed, err := c.fetchAllTools(connectCtx)
 	if err != nil {
+		// If server advertised capabilities without tools and returned -32601 Method not found,
+		// treat as 0 tools rather than failing the connection.
+		var rErr *rpcError
+		if errors.As(err, &rErr) && rErr.Code == -32601 && !serverAdvertisesTools(c.initRes.Capabilities) {
+			c.tools = nil
+			return c, nil
+		}
 		_ = tr.Close()
 		return nil, fmt.Errorf("mcp server %q: tools/list failed: %w", cfg.Name, err)
 	}
@@ -97,11 +113,24 @@ func Connect(ctx context.Context, cfg *config.MCPServerConfig, opts ConnectOptio
 	return c, nil
 }
 
+func serverAdvertisesTools(rawCaps json.RawMessage) bool {
+	if len(rawCaps) == 0 {
+		return false
+	}
+	var caps map[string]json.RawMessage
+	if err := json.Unmarshal(rawCaps, &caps); err != nil {
+		return false
+	}
+	raw, ok := caps["tools"]
+	return ok && len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null"
+}
+
 func (c *Client) fetchAllTools(ctx context.Context) ([]ToolSpec, error) {
 	const maxPages = 50
 	var all []ToolSpec
 	cursor := ""
-	for range maxPages {
+	seenCursors := make(map[string]bool)
+	for pageNum := range maxPages {
 		var params any
 		if cursor != "" {
 			params = map[string]any{"cursor": cursor}
@@ -121,10 +150,17 @@ func (c *Client) fetchAllTools(ctx context.Context) ([]ToolSpec, error) {
 				all = append(all, spec)
 			}
 		}
-		if page.NextCursor == "" || page.NextCursor == cursor {
-			break
+		if page.NextCursor == "" {
+			return all, nil
 		}
+		if page.NextCursor == cursor || seenCursors[page.NextCursor] {
+			return all, nil
+		}
+		seenCursors[page.NextCursor] = true
 		cursor = page.NextCursor
+		if pageNum == maxPages-1 {
+			return nil, fmt.Errorf("tools/list pagination exceeded maximum of %d pages", maxPages)
+		}
 	}
 	return all, nil
 }
@@ -138,21 +174,33 @@ func (c *Client) InitResult() InitializeResult { return c.initRes }
 // Tools returns the filtered list of remote tools advertised by this server.
 func (c *Client) Tools() []ToolSpec { return c.tools }
 
-// CallTool invokes a remote MCP tool with JSON arguments.
+// Alive reports whether the underlying transport connection is still open and healthy.
+func (c *Client) Alive() bool {
+	if c == nil || c.transport == nil {
+		return false
+	}
+	return c.transport.Alive()
+}
+
+// CallTool invokes a remote MCP tool with JSON object arguments (preserving exact numeric precision).
 func (c *Client) CallTool(ctx context.Context, remoteName string, args json.RawMessage) (*CallToolResult, error) {
 	callCtx, cancel := context.WithTimeout(ctx, c.cfg.EffectiveTimeout())
 	defer cancel()
 
-	var argObj any = map[string]any{}
-	if len(args) > 0 {
-		if err := json.Unmarshal(args, &argObj); err != nil || argObj == nil {
-			argObj = map[string]any{}
+	trimmed := bytes.TrimSpace(args)
+	var argRaw json.RawMessage
+	if len(trimmed) == 0 {
+		argRaw = json.RawMessage(`{}`)
+	} else {
+		if !llm.IsValidJSONObject(trimmed) {
+			return nil, fmt.Errorf("invalid arguments for tool %q: expected JSON object", remoteName)
 		}
+		argRaw = trimmed
 	}
 
 	raw, err := c.transport.Call(callCtx, "tools/call", map[string]any{
 		"name":      remoteName,
-		"arguments": argObj,
+		"arguments": argRaw,
 	})
 	if err != nil {
 		return nil, err

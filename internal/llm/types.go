@@ -37,9 +37,10 @@ type ContentPart struct {
 	Text string `json:"text,omitempty"`
 
 	// Thinking/reasoning content (PartThinking)
-	Thinking     string `json:"thinking,omitempty"`
-	Signature    string `json:"signature,omitempty"`     // Anthropic signature / Gemini thoughtSignature
-	RedactedData string `json:"redacted_data,omitempty"` // Anthropic redacted_thinking payload
+	Thinking          string `json:"thinking,omitempty"`
+	Signature         string `json:"signature,omitempty"`          // Anthropic signature / Gemini thoughtSignature
+	SignatureProvider string `json:"signature_provider,omitempty"` // Originating provider protocol (prevents cross-provider replay errors)
+	RedactedData      string `json:"redacted_data,omitempty"`      // Anthropic redacted_thinking payload
 
 	// Image content (PartImage)
 	MIMEType  string `json:"mime_type,omitempty"`
@@ -63,6 +64,15 @@ func TextPart(text string) ContentPart {
 
 func ThinkingPart(thinking, signature string) ContentPart {
 	return ContentPart{Type: PartThinking, Thinking: thinking, Signature: signature}
+}
+
+func ThinkingPartForProvider(thinking, signature, provider string) ContentPart {
+	return ContentPart{
+		Type:              PartThinking,
+		Thinking:          thinking,
+		Signature:         signature,
+		SignatureProvider: provider,
+	}
 }
 
 func ImagePart(mimeType string, data []byte, origName string) ContentPart {

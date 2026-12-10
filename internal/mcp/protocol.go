@@ -3,7 +3,9 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -11,10 +13,15 @@ import (
 // Compatible with Streamable HTTP (2025-03-26+) and backwards-negotiated by 2024-11-05 servers.
 const DefaultProtocolVersion = "2025-03-26"
 
+// ErrSessionExpired indicates a remote MCP server rejected our Mcp-Session-Id (HTTP 404)
+// and the client must re-initialize a fresh session.
+var ErrSessionExpired = errors.New("MCP session expired")
+
 // Transport abstracts MCP JSON-RPC 2.0 message exchange over stdio, sse, or streamable-http.
 type Transport interface {
 	Call(ctx context.Context, method string, params any) (json.RawMessage, error)
 	Notify(ctx context.Context, method string, params any) error
+	Alive() bool
 	Close() error
 }
 
@@ -61,7 +68,7 @@ type rpcResponsePayload struct {
 	err    error
 }
 
-// normalizeIDKey canonicalizes JSON-RPC message IDs (int or string) for map lookup.
+// normalizeIDKey canonicalizes JSON-RPC message IDs (int, integral float, or string) for map lookup.
 func normalizeIDKey(raw json.RawMessage) (string, bool) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
@@ -70,6 +77,10 @@ func normalizeIDKey(raw json.RawMessage) (string, bool) {
 	var num int64
 	if err := json.Unmarshal([]byte(trimmed), &num); err == nil {
 		return fmt.Sprintf("n:%d", num), true
+	}
+	var fnum float64
+	if err := json.Unmarshal([]byte(trimmed), &fnum); err == nil && !math.IsNaN(fnum) && !math.IsInf(fnum, 0) && math.Trunc(fnum) == fnum && fnum >= math.MinInt64 && fnum <= math.MaxInt64 {
+		return fmt.Sprintf("n:%d", int64(fnum)), true
 	}
 	var str string
 	if err := json.Unmarshal([]byte(trimmed), &str); err == nil {
@@ -128,15 +139,19 @@ type EmbeddedResource struct {
 
 // ContentItem represents a single content block returned by tools/call.
 type ContentItem struct {
-	Type     string            `json:"type"`
-	Text     string            `json:"text,omitempty"`
-	Data     string            `json:"data,omitempty"`
-	MIMEType string            `json:"mimeType,omitempty"`
-	Resource *EmbeddedResource `json:"resource,omitempty"`
+	Type        string            `json:"type"`
+	Text        string            `json:"text,omitempty"`
+	Data        string            `json:"data,omitempty"`
+	MIMEType    string            `json:"mimeType,omitempty"`
+	URI         string            `json:"uri,omitempty"`
+	Name        string            `json:"name,omitempty"`
+	Description string            `json:"description,omitempty"`
+	Resource    *EmbeddedResource `json:"resource,omitempty"`
 }
 
 // CallToolResult is the decoded response from tools/call.
 type CallToolResult struct {
-	Content []ContentItem `json:"content"`
-	IsError bool          `json:"isError,omitempty"`
+	Content           []ContentItem   `json:"content"`
+	StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
+	IsError           bool            `json:"isError,omitempty"`
 }

@@ -26,7 +26,7 @@ type BashTool struct{}
 
 func (t *BashTool) Name() string { return "bash" }
 func (t *BashTool) Description() string {
-	return "Execute a shell command using /bin/sh -c and return combined stdout/stderr and exit code."
+	return "Execute a POSIX shell command using /bin/sh -c and return combined stdout/stderr and exit code."
 }
 func (t *BashTool) Mutating() bool { return true }
 func (t *BashTool) Parameters() json.RawMessage {
@@ -93,8 +93,16 @@ func (t *BashTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 	defer cancel()
 
 	shellCmd := sandbox.WrapShellCommand(in.Command, ectx.Isolation)
-	cmd := exec.Command("/bin/sh", "-c", shellCmd)
+	cmd := exec.CommandContext(runCtx, "/bin/sh", "-c", shellCmd)
 	sandbox.ConfigureCmd(cmd, ectx.Isolation, workDir)
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	// Ensure detached/setsid grandchildren holding stdout/stderr open cannot hang Wait() forever.
+	cmd.WaitDelay = 2 * time.Second
 
 	output := newHeadTailBuffer(maxBashOutputBytes)
 	cmd.Stdout = output
@@ -104,43 +112,50 @@ func (t *BashTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 		return ErrorResult(fmt.Sprintf("failed to start command: %v", err)), nil
 	}
 
-	doneCh := make(chan error, 1)
-	go func() {
-		doneCh <- cmd.Wait()
-	}()
+	waitErr := cmd.Wait()
+	text := sanitizeBashOutput(output.String())
 
-	var waitErr error
-	timedOut := false
-	select {
-	case waitErr = <-doneCh:
-	case <-runCtx.Done():
-		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		waitErr = <-doneCh
+	// Check parent cancellation/deadline BEFORE tool-local timeout so caller interruption
+	// is never misattributed to the per-command timeout.
+	if ctx.Err() != nil {
+		return ErrorResult("[command interrupted]"), ctx.Err()
 	}
-
-	text := output.String()
-	if timedOut {
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		if text != "" {
 			text += "\n"
 		}
 		text += fmt.Sprintf("[command timed out after %ds and process group was terminated]", timeoutSec)
 		return ErrorResult(text), nil
 	}
-	if ctx.Err() != nil {
-		return ErrorResult("[command interrupted]"), ctx.Err()
-	}
 
 	exitCode := 0
+	var killedSig syscall.Signal
 	if waitErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) {
 			exitCode = exitErr.ExitCode()
+			if ws, ok := exitErr.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				killedSig = ws.Signal()
+			}
+		} else if errors.Is(waitErr, exec.ErrWaitDelay) {
+			// Command exited cleanly, but a detached background child kept stdout/stderr open.
+			if text != "" {
+				text += "\n"
+			}
+			text += "[note: background child held output pipes open after command exited]"
 		} else {
 			return ErrorResult(fmt.Sprintf("command error: %v\n%s", waitErr, text)), nil
 		}
+	}
+
+	if killedSig != 0 {
+		marker := fmt.Sprintf("[killed by signal: %s]", killedSig.String())
+		if text == "" {
+			text = "(no output)\n" + marker
+		} else {
+			text = strings.TrimRight(text, "\n") + "\n" + marker
+		}
+		return ErrorResult(text), nil
 	}
 
 	if exitCode != 0 {
@@ -155,6 +170,13 @@ func (t *BashTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 		text = "(no output)"
 	}
 	return TextResult(text), nil
+}
+
+func sanitizeBashOutput(s string) string {
+	if !strings.ContainsRune(s, 0) {
+		return s
+	}
+	return strings.ReplaceAll(s, "\x00", "")
 }
 
 // headTailBuffer captures up to maxBytes of output in constant memory,

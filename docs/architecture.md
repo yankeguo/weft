@@ -80,6 +80,7 @@ WORKDIR /weft
 COPY models/ ./models/
 COPY agents/ ./agents/
 COPY skills/ ./skills/
+COPY mcp_servers/ ./mcp_servers/
 
 VOLUME ["/weft/data"]
 ENTRYPOINT ["/usr/local/bin/weft"]
@@ -102,8 +103,8 @@ When `weft` runs as the container's main process (`PID 1` on Linux, e.g. `ENTRYP
 - Configuration files support `${VAR}`, `${VAR:-default}`, and `${VAR-default}` interpolation (with `$$` escaping a literal `$`).
 - Lookup order is **OS environment variables first**, falling back to `./.env` in the weft root.
 - `./.env` is parsed strictly into an in-memory map for config expansion—it is **never** merged into `os.Environ()`.
-- Sandboxed `bash` tool subprocesses run with a strict **allowlist environment** (`PATH`, per-user `HOME`/`TMPDIR`, locale/proxy/toolchain variables)—API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.), `.env` values, and `WEFT_*` control variables are never inherited by default. When skills require external service credentials in `bash`, operators can explicitly allowlist variable names or glob patterns via `WEFT_BASH_ENV_PASS` (e.g. `WEFT_BASH_ENV_PASS=GITHUB_TOKEN,JIRA_*`, resolved from OS env with fallback to `./.env`; `WEFT_*` and reserved sandbox variables are always blocked).
-- `weft check` and `weft setup` warn when model files appear to contain hardcoded secrets (`sk-`, `AIza`, `xai-`, `gsk_`, `ghp_`, `Bearer `) or reference unset environment variables.
+- Sandboxed `bash` tool subprocesses run with a strict **allowlist environment** (`PATH`, per-user `HOME`/`TMPDIR`, locale/proxy/toolchain variables)—API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.), `.env` values, and `WEFT_*` control variables are never inherited by default. When skills require external service credentials in `bash`, operators can explicitly allowlist variable names or glob patterns via `WEFT_BASH_ENV_PASS` (e.g. `WEFT_BASH_ENV_PASS=GITHUB_TOKEN,JIRA_*`, resolved from OS env with fallback to `./.env`; `WEFT_*`, reserved sandbox variables, and loader/shell injection variables such as `LD_*`, `DYLD_*`, `ENV`, `BASH_ENV`, `IFS`, `CDPATH`, `GCONV_PATH` are always blocked).
+- `weft check` and `weft setup` warn when model or MCP files appear to contain hardcoded secrets (`sk-`, `AIza`, `xai-`, `gsk_`, `ghp_`, `github_pat_`, `glpat-`, `xoxb-`, `Bearer `, etc.) or reference unset environment variables, and validate `WEFT_BASH_ENV_PASS` / `WEFT_APPROVAL` / `--isolation strict` readiness.
 
 ---
 
@@ -152,22 +153,22 @@ System prompts are assembled in deterministic order:
 1. `<runtime_context>` — Active user, working directory, OS/arch, current date, active agent, and bound model capabilities.
 2. Agent Markdown body (`./agents/<name>.md`).
 3. Optional model Markdown addendum (`./models/<name>.md` body, if non-empty).
-4. `<available_skills>` — Progressive-disclosure summary (`name`, `description`, path) of skills permitted by the agent. Full instructions are loaded on demand via `load_skill`.
-5. `<mcp_servers>` — Active MCP server descriptions, Markdown usage guidance from `./mcp_servers/<name>.md`, and server-advertised `initialize` instructions.
-6. `<available_agents>` — Summary of subagents permitted by the agent's `subagents:` field, callable via `delegate_agent`.
+4. `<available_skills>` — Progressive-disclosure summary (`name`, `description`, path) of skills permitted by the agent (when `model.tools` and `load_skill` are enabled). Full instructions are loaded on demand via `load_skill`.
+5. `<available_agents>` — Summary of subagents permitted by the agent's `subagents:` field (when `model.tools` and `delegate_agent` are enabled), callable via `delegate_agent`.
+6. `<mcp_servers>` — Usage guidance from `./mcp_servers/<name>.md` Markdown bodies and server-advertised `initialize` instructions for active MCP servers (when `model.tools` is enabled).
 
 ---
 
 ## 5. Multi-Protocol LLM Layer
 
-`weft` implements native HTTP + SSE clients directly on Go's standard library (zero external LLM SDK dependencies), with an unlimited-line SSE reader (`bufio.Reader`) and pre-stream exponential backoff retries on transient HTTP statuses (`429`, `500`, `502`, `503`, `504`, `529`, honoring `Retry-After`).
+`weft` implements native HTTP + SSE clients directly on Go's standard library (zero external LLM SDK dependencies), with a streaming SSE reader (`bufio.Reader`, capped at 32 MiB per event) and pre-stream exponential backoff retries on transient HTTP statuses (`429`, `500`, `502`, `503`, `504`, `529`, honoring `Retry-After`).
 
 | Protocol | Endpoint | Notes |
 | --- | --- | --- |
-| `openai` | `<url>/chat/completions` | OpenAI Chat Completions; compatible with DeepSeek, OpenRouter, Groq, xAI, Mistral, Ollama, vLLM, and proxies. Uses `max_completion_tokens` for `api.openai.com` and `max_tokens` elsewhere. |
-| `openai-responses` | `<url>/responses` | OpenAI Responses API with `instructions`, `reasoning` (`effort` + `summary: auto`), and function calls. |
+| `openai` | `<url>/chat/completions` | OpenAI Chat Completions; compatible with DeepSeek, OpenRouter, Groq, xAI, Mistral, Ollama, vLLM, and proxies. Uses `max_completion_tokens` for `api.openai.com` (and omits `temperature`/`top_p` on official reasoning models) and `max_tokens` elsewhere. |
+| `openai-responses` | `<url>/responses` | OpenAI Responses API with `instructions`, `reasoning` (`effort` + `summary: auto`), and function calls; omits `temperature`/`top_p` on official reasoning models. |
 | `anthropic` | `<url>/v1/messages` | Anthropic Messages API; preserves `thinking.signature` and `redacted_thinking` across turns; supports both `budget_tokens` and adaptive `output_config.effort`; omits `temperature`/`top_p` when thinking is enabled. |
-| `gemini` | `<url>/models/<model>:streamGenerateContent?alt=sse` | Google Gemini API; preserves `thinkingConfig` (`thinkingBudget` / `thinkingLevel`) and `thoughtSignature` across multi-turn tool calls; strips unsupported JSON Schema keys (`$schema`, `additionalProperties`). |
+| `gemini` | `<url>/models/<model>:streamGenerateContent?alt=sse` | Google Gemini API; preserves `thinkingConfig` (`thinkingBudget` / `thinkingLevel`) and `thoughtSignature` across multi-turn tool calls; resolves local `$ref`/`$defs`, flattens nullable `anyOf`/`oneOf`, and strips unsupported JSON Schema keys (`$schema`, `additionalProperties`, etc.). |
 
 ### Multimodal Vision Protection
 
@@ -190,7 +191,7 @@ System prompts are assembled in deterministic order:
 | `load_skill` | No | Loads full `SKILL.md` instructions and companion file listing for a permitted skill. |
 | `delegate_agent` | No | Delegates a focused subtask to a permitted subagent in an isolated loop (guarded by max recursion depth `3`). |
 
-Mutating tools (`write_file`, `edit_file`, `bash`) are governed by `--approval` / `WEFT_APPROVAL`:
+Mutating tools (`write_file`, `edit_file`, `bash`, plus mutating MCP tools per each server's `approval` policy) are governed by `--approval` / `WEFT_APPROVAL`:
 
 - `ask` (default on TTY) — Prompts interactively (`y` allow once, `a` always allow tool for session, `n` deny).
 - `auto` (or `-y` / `--yes`) — Auto-approves mutating tools without prompting.

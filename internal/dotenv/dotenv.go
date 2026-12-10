@@ -19,7 +19,11 @@ func Parse(r io.Reader) (map[string]string, error) {
 	lineNum := 0
 	for scanner.Scan() {
 		lineNum++
-		line := strings.TrimSpace(scanner.Text())
+		text := scanner.Text()
+		if lineNum == 1 {
+			text = strings.TrimPrefix(text, "\xef\xbb\xbf")
+		}
+		line := strings.TrimSpace(text)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -140,17 +144,17 @@ func Expand(input string, lookup func(string) (string, bool)) (string, []string)
 }
 
 func evalExpr(expr string, lookup func(string) (string, bool)) (string, string) {
-	if idx := strings.Index(expr, ":-"); idx >= 0 {
-		name := strings.TrimSpace(expr[:idx])
-		def := expr[idx+2:]
-		if lookup != nil {
-			if v, ok := lookup(name); ok && v != "" {
-				return v, ""
-			}
-		}
-		return def, ""
-	}
 	if idx := strings.IndexByte(expr, '-'); idx >= 0 {
+		if idx > 0 && expr[idx-1] == ':' {
+			name := strings.TrimSpace(expr[:idx-1])
+			def := expr[idx+1:]
+			if lookup != nil {
+				if v, ok := lookup(name); ok && v != "" {
+					return v, ""
+				}
+			}
+			return def, ""
+		}
 		name := strings.TrimSpace(expr[:idx])
 		def := expr[idx+1:]
 		if lookup != nil {
@@ -173,6 +177,14 @@ func evalExpr(expr string, lookup func(string) (string, bool)) (string, string) 
 	return "", name
 }
 
+func validateQuoteTail(tail string) error {
+	trimmed := strings.TrimSpace(tail)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return nil
+	}
+	return fmt.Errorf("unexpected trailing characters %q after closing quote", trimmed)
+}
+
 func parseValue(raw string) (string, error) {
 	if raw == "" {
 		return "", nil
@@ -182,6 +194,9 @@ func parseValue(raw string) (string, error) {
 		end := strings.IndexByte(raw[1:], '\'')
 		if end == -1 {
 			return "", errors.New("unclosed single quote")
+		}
+		if err := validateQuoteTail(raw[1+end+1:]); err != nil {
+			return "", err
 		}
 		return raw[1 : 1+end], nil
 	case '"':
@@ -211,6 +226,9 @@ func parseValue(raw string) (string, error) {
 				continue
 			}
 			if ch == '"' {
+				if err := validateQuoteTail(raw[i+1:]); err != nil {
+					return "", err
+				}
 				return b.String(), nil
 			}
 			b.WriteByte(ch)

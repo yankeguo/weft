@@ -70,7 +70,7 @@ Every `weft` root directory follows a strict, container-friendly layout:
       budget_tokens: 0         # Optional explicit budget (Anthropic / Gemini 2.5)
       include_thoughts: true   # Stream thinking text to UI (default true)
     ```
-  - `temperature`, `top_p`, `stop` (optional sampling parameters; automatically omitted on Anthropic when thinking is enabled).
+  - `temperature`, `top_p`, `stop` (optional sampling parameters; automatically omitted on Anthropic when thinking is enabled and on official OpenAI reasoning models).
   - `extra_body` (optional map): arbitrary top-level JSON fields merged into the upstream API request payload.
 - **Markdown body** (optional): if non-empty, appended to the System Prompt whenever this model is active (useful for model-specific behavioral hints).
 
@@ -109,15 +109,15 @@ Every `weft` root directory follows a strict, container-friendly layout:
 
 - **Server name**: relative file path under `mcp_servers/` without `.md` (supports flat `mcp_servers/github.md` or nested `mcp_servers/corp/jira.md`).
 - **Front matter** (YAML between `---` fences):
-  - `transport` (required): one of:
+  - `transport` (required; aliases `type` / `protocol` also accepted): one of:
     - `stdio` — local subprocess communicating via newline-delimited JSON-RPC 2.0 over stdin/stdout (inherits Linux multi-UID user sandboxing in container mode).
     - `sse` — legacy MCP HTTP+SSE transport (2024-11-05): `GET` SSE stream (`event: endpoint`) + `POST` JSON-RPC messages.
-    - `streamable-http` — modern MCP Streamable HTTP transport (2025-03-26 / 2025-06-18): single HTTP endpoint supporting `application/json` and `text/event-stream` replies with `Mcp-Session-Id`.
+    - `streamable-http` (aliases `http` / `streamable_http`) — modern MCP Streamable HTTP transport (2025-03-26 / 2025-06-18): single HTTP endpoint supporting `application/json` and `text/event-stream` replies with `Mcp-Session-Id`.
   - `enabled` (bool, default `true`): set `false` to disable without deleting the file.
-  - `description` (optional string): concise description shown in CLI/TUI and system prompt.
+  - `description` (optional string): concise description shown in CLI/TUI listings.
   - `timeout` (optional duration, default `60s`): per-request timeout (e.g. `30s`, `2m`).
   - `approval` (optional string, default `ask`):
-    - `ask` — require approval unless the server annotates the tool with `annotations.readOnlyHint: true`.
+    - `ask` — require approval unless the server annotates the tool with `annotations.readOnlyHint: true` (and not `destructiveHint: true`).
     - `always` — always require approval (blocked under `--approval readonly`).
     - `never` — treat all tools on this server as read-only / non-mutating.
   - `scope` (optional string, default `user`):
@@ -132,14 +132,15 @@ Every `weft` root directory follows a strict, container-friendly layout:
   - **For `transport: sse` or `transport: streamable-http`**:
     - `url` (required `http://` or `https://` URL, supports `${VAR}`).
     - `headers` (optional map, supports `${VAR}`): HTTP headers such as `Authorization: Bearer ${API_TOKEN}`.
-- **Markdown body** (optional): usage guidance appended into `<mcp_servers>` in the system prompt whenever the server is active for an agent.
+- **Markdown body** (optional): usage guidance appended (alongside any runtime `initialize` instructions returned by the server) into `<mcp_servers>` in the system prompt whenever the server is active for an agent.
 - **Tool naming**: each exposed remote tool is registered as `mcp__<server>__<tool>` (non-alphanumeric characters normalized to `_`). Verify live connectivity and discovered tools with `weft mcp tools <name>`.
 
 ## 6. Secret & Container Best Practices
 
 - Never commit `.env` or `./data/` to Git, and never bake them into Docker images. Keep `.gitignore` covering `.env`, `data/`, `bin/` and `.dockerignore` covering `.git`, `.gitignore`, `.dockerignore`, `.env`, `.env.*`, `data/`, `bin/`, `Dockerfile`.
 - `.env` is read only into weft's isolated config lookup map and is never leaked into `bash` tool subprocesses by default. Real OS environment variables always take precedence over `.env` (ideal for Docker/Kubernetes).
-- If a skill's scripts require specific external service credentials in `bash` (e.g. `GITHUB_TOKEN`, `JIRA_*`), set `WEFT_BASH_ENV_PASS=GITHUB_TOKEN,JIRA_*` (comma-separated names or glob patterns; resolved from OS env with fallback to `./.env`). LLM API keys not listed in `WEFT_BASH_ENV_PASS`, reserved sandbox keys (`HOME`, `TMPDIR`, etc.), and `WEFT_*` control variables are never exposed.
+- If a skill's scripts require specific external service credentials in `bash` (e.g. `GITHUB_TOKEN`, `JIRA_*`), set `WEFT_BASH_ENV_PASS=GITHUB_TOKEN,JIRA_*` (comma-separated names or glob patterns; resolved from OS env with fallback to `./.env`). LLM API keys not listed in `WEFT_BASH_ENV_PASS`, reserved sandbox keys (`HOME`, `TMPDIR`, etc.), dynamic loader/shell injection variables (`LD_*`, `DYLD_*`, `ENV`, `BASH_ENV`, `IFS`, `CDPATH`, `GCONV_PATH`), and `WEFT_*` control variables are never exposed.
+- On Linux containers, `weft` automatically enables per-user multi-UID sandboxing when running as UID 0 (`WEFT_ISOLATION=auto` by default; set `WEFT_ISOLATION=strict` to fail fast if UID isolation is unavailable, or `off` to disable) and includes a built-in PID 1 zombie reaper + signal forwarder so `ENTRYPOINT ["/usr/local/bin/weft"]` needs no external `tini` or `dumb-init`.
 - Typical container layout (multi-stage fat image with `weft` as main process):
   ```dockerfile
   FROM ghcr.io/yankeguo/weft:latest AS weft

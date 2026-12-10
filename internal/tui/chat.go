@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -117,9 +118,9 @@ type DiagItem struct {
 
 // Run launches the full-screen Bubble Tea TUI for the provided Controller.
 func Run(ctx context.Context, ctrl Controller) error {
-	// Detect initial dark/light background once before entering Bubble Tea alt-screen;
-	// Bubble Tea v2 also delivers tea.BackgroundColorMsg dynamically via Init.
-	isDark := lipgloss.HasDarkBackground(os.Stdin, os.Stdout)
+	// Use a fast non-blocking COLORFGBG guess for frame 0; Bubble Tea v2 refines
+	// this dynamically via tea.RequestBackgroundColor -> tea.BackgroundColorMsg.
+	isDark := DetectDarkBackgroundFromEnv()
 
 	m := newChatModel(ctx, ctrl, isDark)
 	prog := tea.NewProgram(
@@ -135,15 +136,24 @@ func Run(ctx context.Context, ctrl Controller) error {
 
 // Messages delivered from background LLM/tool goroutines to the Bubble Tea update loop.
 type (
-	thinkingDeltaMsg  struct{ text string }
-	textDeltaMsg      struct{ text string }
-	toolStartMsg      struct{ id, name, summary string }
-	toolResultMsg     struct{ id, name, preview string; isError bool }
-	subagentStartMsg  struct{ target, task string; depth int }
-	subagentEndMsg    struct{ target string; err error }
-	usageUpdateMsg    struct{ usage llm.Usage }
-	turnFinishedMsg   struct{ err error }
-	streamRenderTick  struct{}
+	thinkingDeltaMsg struct{ text string }
+	textDeltaMsg     struct{ text string }
+	toolStartMsg     struct{ id, name, summary string }
+	toolResultMsg    struct {
+		id, name, preview string
+		isError           bool
+	}
+	subagentStartMsg struct {
+		target, task string
+		depth        int
+	}
+	subagentEndMsg struct {
+		target string
+		err    error
+	}
+	usageUpdateMsg   struct{ usage llm.Usage }
+	turnFinishedMsg  struct{ err error }
+	streamRenderTick struct{}
 )
 
 // tuiObserver forwards agent.Observer callbacks safely to tea.Program.Send.
@@ -226,11 +236,15 @@ type chatModel struct {
 	dirtyStream       bool
 	hasUnseenOutput   bool
 	lastCtrlCAt       time.Time
+	lastBusyCtrlCAt   time.Time
+	footerNotice      string
+	footerNoticeUntil time.Time
 	activeAssistIndex int
 	activeThinkIndex  int
 
 	// Pending inline approval prompt
-	pendingApproval *approvalRequestMsg
+	pendingApproval  *approvalRequestMsg
+	approvalExpanded bool
 
 	// Floating autocomplete popup state (slash commands OR command arguments)
 	popupMatches []SlashCommand
@@ -246,8 +260,11 @@ type chatModel struct {
 }
 
 func newChatModel(ctx context.Context, ctrl Controller, isDark bool) *chatModel {
+	isSetup := ctrl.Status().Mode == "setup"
+	theme := NewTheme(isDark)
+
 	ta := textarea.New()
-	if ctrl.Status().Mode == "setup" {
+	if isSetup {
 		ta.Placeholder = "Describe what to configure, or type /fix, /check..."
 	} else {
 		ta.Placeholder = "Ask anything, or type / for commands..."
@@ -256,10 +273,11 @@ func newChatModel(ctx context.Context, ctrl Controller, isDark bool) *chatModel 
 	ta.ShowLineNumbers = false
 	ta.CharLimit = 0
 	ta.SetHeight(1)
-	ta.MaxHeight = 6
+	ta.MaxHeight = 0 // Unlimited content lines; visible box height is clamped to 1..6 in syncInputHeightAndPopup.
+	ta.SetStyles(theme.TextareaStyles(isSetup))
 	ta.Focus()
-	// Use Enter to submit (we handle Enter in Update); Ctrl+J / Alt+Enter inserts newline.
-	ta.KeyMap.InsertNewline.SetKeys("ctrl+j", "alt+enter")
+	// Bare Enter submits (handled in handleKey); Shift+Enter, Alt+Enter, and Ctrl+J insert a newline.
+	ta.KeyMap.InsertNewline.SetKeys("ctrl+j", "alt+enter", "shift+enter")
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
@@ -267,7 +285,7 @@ func newChatModel(ctx context.Context, ctrl Controller, isDark bool) *chatModel 
 	m := &chatModel{
 		rootCtx:           ctx,
 		ctrl:              ctrl,
-		theme:             NewTheme(isDark),
+		theme:             theme,
 		md:                NewMarkdownRenderer(isDark),
 		input:             ta,
 		spin:              sp,
@@ -290,10 +308,13 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.BackgroundColorMsg:
 		isDark := msg.IsDark()
+		isSetup := m.ctrl.Status().Mode == "setup"
 		m.theme = NewTheme(isDark)
 		m.md = NewMarkdownRenderer(isDark)
+		m.input.SetStyles(m.theme.TextareaStyles(isSetup))
 		for i := range m.blocks {
 			m.blocks[i].cachedWidth = 0
+			m.blocks[i].cachedBodyLen = 0
 			m.blocks[i].cachedRender = ""
 		}
 		m.relayout(false)
@@ -428,6 +449,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case approvalRequestMsg:
 		req := msg
 		m.pendingApproval = &req
+		m.approvalExpanded = false
 		m.relayout(false)
 		return m, nil
 
@@ -439,8 +461,12 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.turnUsage = llm.Usage{}
 		m.cancelTurn = nil
 		m.pendingApproval = nil
+		m.approvalExpanded = false
+		m.lastBusyCtrlCAt = time.Time{}
 		m.dirtyStream = false
+		addedNotice := false
 		if msg.err != nil {
+			addedNotice = true
 			if errors.Is(msg.err, context.Canceled) {
 				m.blocks = append(m.blocks, Block{
 					Kind:    BlockNotice,
@@ -456,7 +482,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.input.Focus()
-		m.relayout(false)
+		m.relayoutWithFlag(false, addedNotice)
 		return m, textarea.Blink
 
 	case tea.MouseMsg:
@@ -466,6 +492,15 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.hasUnseenOutput = false
 		}
 		return m, cmd
+
+	case tea.PasteMsg:
+		if !m.busy && m.pendingApproval == nil {
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(msg)
+			m.syncInputHeightAndPopup()
+			return m, cmd
+		}
+		return m, nil
 
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
@@ -478,19 +513,41 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+func (m *chatModel) setFooterNotice(msg string, ttl time.Duration) {
+	m.footerNotice = msg
+	m.footerNoticeUntil = time.Now().Add(ttl)
+}
+
 func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	// 1. Inline tool approval card has top key priority (still allowing viewport scroll to inspect context).
+	// 1. Inline tool approval card has top key priority (still allowing viewport scroll & detail expand).
 	if m.pendingApproval != nil {
+		isBash := m.pendingApproval.req.ToolName == "bash"
 		switch strings.ToLower(msg.String()) {
-		case "y", "enter":
+		case "y":
 			m.resolveApproval(decisionAllowOnce)
+		case "enter":
+			if !isBash {
+				m.resolveApproval(decisionAllowOnce)
+			}
 		case "a":
 			m.resolveApproval(decisionAllowAlways)
+		case "e":
+			if strings.TrimSpace(m.pendingApproval.req.Detail) != "" {
+				m.approvalExpanded = !m.approvalExpanded
+				m.relayout(false)
+			}
 		case "n", "esc":
 			m.resolveApproval(decisionDeny)
+		case "up":
+			m.viewport.ScrollUp(2)
+		case "down":
+			m.viewport.ScrollDown(2)
+			if m.viewport.AtBottom() {
+				m.hasUnseenOutput = false
+			}
 		case "pgup", "ctrl+u":
 			m.viewport.HalfPageUp()
-		case "pgdown":
+		case "pgdown", "ctrl+d":
 			m.viewport.HalfPageDown()
 			if m.viewport.AtBottom() {
 				m.hasUnseenOutput = false
@@ -504,6 +561,12 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// Clear any transient notice on non-Ctrl+C input.
+	if msg.String() != "ctrl+c" && m.footerNotice != "" {
+		m.footerNotice = ""
+		m.footerNoticeUntil = time.Time{}
+	}
+
 	// 2. Global TUI shortcuts that work anytime (even while streaming!).
 	switch msg.String() {
 	case "ctrl+t":
@@ -515,9 +578,16 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.hasUnseenOutput = false
 		m.relayout(true)
 		return m, nil
-	case "pgup", "ctrl+u":
+	case "pgup":
 		m.viewport.HalfPageUp()
 		return m, nil
+	case "ctrl+u":
+		// Only scroll viewport with Ctrl+U when busy or input is empty; otherwise let
+		// textarea handle standard Unix readline delete-to-start-of-line.
+		if m.busy || m.input.Value() == "" {
+			m.viewport.HalfPageUp()
+			return m, nil
+		}
 	case "pgdown":
 		m.viewport.HalfPageDown()
 		if m.viewport.AtBottom() {
@@ -525,13 +595,13 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "end":
-		if strings.TrimSpace(m.input.Value()) == "" {
+		if m.busy || strings.TrimSpace(m.input.Value()) == "" {
 			m.viewport.GotoBottom()
 			m.hasUnseenOutput = false
 			return m, nil
 		}
 	case "home":
-		if strings.TrimSpace(m.input.Value()) == "" {
+		if m.busy || strings.TrimSpace(m.input.Value()) == "" {
 			m.viewport.GotoTop()
 			return m, nil
 		}
@@ -540,6 +610,11 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if m.cancelTurn != nil {
 				m.cancelTurn()
 			}
+			if !m.lastBusyCtrlCAt.IsZero() && time.Since(m.lastBusyCtrlCAt) < 2*time.Second {
+				return m, tea.Quit
+			}
+			m.lastBusyCtrlCAt = time.Now()
+			m.setFooterNotice("Cancelling turn... press Ctrl+C again to force quit", 2500*time.Millisecond)
 			return m, nil
 		}
 		if strings.TrimSpace(m.input.Value()) != "" {
@@ -551,11 +626,7 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 		m.lastCtrlCAt = time.Now()
-		m.blocks = append(m.blocks, Block{
-			Kind: BlockNotice,
-			Body: "Press Ctrl+C again, Ctrl+D, or type /exit to quit.",
-		})
-		m.refreshViewport(true, true)
+		m.setFooterNotice("Press Ctrl+C again, Ctrl+D, or /exit to quit", 2500*time.Millisecond)
 		return m, nil
 	case "esc":
 		if m.busy {
@@ -571,7 +642,7 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "ctrl+d":
-		if !m.busy && strings.TrimSpace(m.input.Value()) == "" {
+		if !m.busy && strings.TrimSpace(m.input.Value()) == "" && m.viewport.AtBottom() {
 			return m, tea.Quit
 		}
 		m.viewport.HalfPageDown()
@@ -582,15 +653,20 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.busy {
-		// While busy, allow arrow-key scrolling of the conversation!
-		switch msg.Code {
-		case tea.KeyUp:
+		// While busy, allow arrow-key and g/G scrolling of the conversation!
+		switch msg.String() {
+		case "up", "k":
 			m.viewport.ScrollUp(2)
-		case tea.KeyDown:
+		case "down", "j":
 			m.viewport.ScrollDown(2)
 			if m.viewport.AtBottom() {
 				m.hasUnseenOutput = false
 			}
+		case "g":
+			m.viewport.GotoTop()
+		case "G":
+			m.viewport.GotoBottom()
+			m.hasUnseenOutput = false
 		}
 		return m, nil
 	}
@@ -633,9 +709,9 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// 5. Prompt history browsing when input is a single line and no popup is open.
-	if !strings.ContainsRune(m.input.Value(), '\n') && !m.hasPopup() {
-		if msg.Code == tea.KeyUp && len(m.history) > 0 {
+	// 5. Prompt history browsing when cursor is at the first/last line and no popup is open.
+	if !m.hasPopup() {
+		if msg.Code == tea.KeyUp && m.input.Line() == 0 && len(m.history) > 0 {
 			if m.historyIdx == -1 {
 				m.historyDraft = m.input.Value()
 				m.historyIdx = len(m.history) - 1
@@ -647,7 +723,7 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.syncInputHeightAndPopup()
 			return m, nil
 		}
-		if msg.Code == tea.KeyDown && m.historyIdx != -1 {
+		if msg.Code == tea.KeyDown && m.historyIdx != -1 && m.input.Line() >= m.input.LineCount()-1 {
 			if m.historyIdx+1 < len(m.history) {
 				m.historyIdx++
 				m.input.SetValue(m.history[m.historyIdx])
@@ -661,8 +737,8 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// 6. Submit on bare Enter (Ctrl+J / Alt+Enter handled by textarea InsertNewline).
-	if msg.Code == tea.KeyEnter && !msg.Mod.Contains(tea.ModAlt) {
+	// 6. Submit on bare Enter only (Shift+Enter / Alt+Enter / Ctrl+J insert newlines via textarea).
+	if msg.Code == tea.KeyEnter && msg.Mod == 0 {
 		val := strings.TrimSpace(m.input.Value())
 		if len(m.popupMatches) > 0 && strings.HasPrefix(val, "/") && !strings.ContainsRune(val, ' ') {
 			chosen := m.popupMatches[m.popupIndex]
@@ -978,6 +1054,10 @@ func (m *chatModel) innerHeight(isSetup bool) int {
 }
 
 func (m *chatModel) relayout(forceBottom bool) {
+	m.relayoutWithFlag(forceBottom, false)
+}
+
+func (m *chatModel) relayoutWithFlag(forceBottom, newContent bool) {
 	if !m.ready || m.width <= 0 || m.height <= 0 {
 		return
 	}
@@ -1000,12 +1080,12 @@ func (m *chatModel) relayout(forceBottom bool) {
 	footerH := lipgloss.Height(m.renderFooter(st, iw))
 
 	vpHeight := ih - headerH - approvalH - popupH - inputH - footerH
-	if vpHeight < 3 {
-		vpHeight = 3
+	if vpHeight < 1 {
+		vpHeight = 1
 	}
 	m.viewport.SetWidth(iw)
 	m.viewport.SetHeight(vpHeight)
-	m.refreshViewport(forceBottom, false)
+	m.refreshViewport(forceBottom, newContent)
 }
 
 func (m *chatModel) refreshViewport(forceBottom, newContent bool) {
@@ -1025,12 +1105,20 @@ func (m *chatModel) refreshViewport(forceBottom, newContent bool) {
 }
 
 func (m *chatModel) View() tea.View {
-	var out string
+	var (
+		out   string
+		title = "weft"
+	)
 	if !m.ready {
 		out = "Initializing weft..."
 	} else {
 		st := m.ctrl.Status()
 		isSetup := st.Mode == "setup"
+		if isSetup {
+			title = "weft · setup"
+		} else if st.Agent != "" {
+			title = "weft · " + st.Agent
+		}
 		iw := m.innerWidth(isSetup)
 
 		var sections []string
@@ -1056,6 +1144,7 @@ func (m *chatModel) View() tea.View {
 	v := tea.NewView(out)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
+	v.WindowTitle = title
 	return v
 }
 
@@ -1066,25 +1155,49 @@ func (m *chatModel) renderHeader(st StatusSnapshot, iw int) string {
 	}
 	isSetup := st.Mode == "setup"
 
+	barBg := m.theme.HeaderBg
 	badge := m.theme.ModeBadge.Render("CHAT")
-	brandStyle := m.theme.Brand
+	brandStyle := m.theme.Brand.Background(barBg)
 	if isSetup {
+		barBg = m.theme.SetupHeaderBg
 		badge = m.theme.SetupBadge.Render("⚠ SETUP MODE")
-		brandStyle = m.theme.SetupNotice
+		brandStyle = m.theme.SetupNotice.Background(barBg)
 	}
+	bgSpace := lipgloss.NewStyle().Background(barBg)
+	mutedOnBar := m.theme.Muted.Background(barBg)
+	valOnBar := m.theme.HeaderVal.Background(barBg)
+	keyOnBar := m.theme.HeaderKey.Background(barBg)
+	usageOnBar := m.theme.BadgeUsage.Background(barBg)
+	setupNoticeOnBar := m.theme.SetupNotice.Background(barBg)
+	sp := bgSpace.Render(" ")
+	sp2 := bgSpace.Render("  ")
 
-	brandVer := brandStyle.Render("weft") + " " + m.theme.Muted.Render(ver)
+	brandVer := brandStyle.Render("weft") + sp + mutedOnBar.Render(ver)
 	brandShort := brandStyle.Render("weft")
 
-	var target string
-	if isSetup {
-		if st.Model != "" {
-			target = m.theme.HeaderVal.Render(st.Model)
+	renderTarget := func(maxW int) string {
+		var raw string
+		switch {
+		case isSetup:
+			raw = st.Model
+		case st.Agent != "" && st.Model != "":
+			raw = st.Agent + " · " + st.Model
+		case st.Agent != "":
+			raw = st.Agent
+		default:
+			raw = st.Model
 		}
-	} else if st.Agent != "" {
-		target = m.theme.HeaderVal.Render(st.Agent) + m.theme.Muted.Render(" · ") + m.theme.HeaderVal.Render(st.Model)
-	} else if st.Model != "" {
-		target = m.theme.HeaderVal.Render(st.Model)
+		if raw == "" {
+			return ""
+		}
+		if maxW > 0 && lipgloss.Width(raw) > maxW {
+			raw = truncateDisplayWidth(raw, maxW)
+		}
+		if !isSetup && strings.Contains(raw, " · ") {
+			a, mod, _ := strings.Cut(raw, " · ")
+			return valOnBar.Render(a) + mutedOnBar.Render(" · ") + valOnBar.Render(mod)
+		}
+		return valOnBar.Render(raw)
 	}
 
 	var optBadges []string
@@ -1102,17 +1215,18 @@ func (m *chatModel) renderHeader(st StatusSnapshot, iw int) string {
 
 	var rightPrimary, rightUsage string
 	if isSetup {
-		rightPrimary = m.theme.SetupNotice.Render("Editing weft root")
+		rightPrimary = setupNoticeOnBar.Render("Editing weft root")
 	} else if st.User != "" {
-		rightPrimary = m.theme.HeaderKey.Render("@" + st.User)
+		rightPrimary = keyOnBar.Render("@" + st.User)
 	}
 	if liveUsage.InputTokens > 0 || liveUsage.OutputTokens > 0 {
-		rightUsage = m.theme.BadgeUsage.Render(
+		rightUsage = usageOnBar.Render(
 			fmt.Sprintf("↑%s ↓%s", compactTokens(liveUsage.InputTokens), compactTokens(liveUsage.OutputTokens)),
 		)
 	}
 
-	// Build single-line header with graceful width-aware priority trimming so headerH is always 2.
+	// Build single-line header with continuous background and graceful width-aware trimming
+	// so headerH is always exactly 2 lines (bar + rule).
 	avail := max(20, iw-2)
 	joinNonEmpty := func(sep string, items ...string) string {
 		var out []string
@@ -1124,7 +1238,7 @@ func (m *chatModel) renderHeader(st StatusSnapshot, iw int) string {
 		return strings.Join(out, sep)
 	}
 
-	buildLeft := func(withVer, withBadges bool) string {
+	buildLeft := func(withVer, withBadges bool, targetMaxW int) string {
 		items := make([]string, 0, 5)
 		if withVer {
 			items = append(items, brandVer)
@@ -1132,21 +1246,20 @@ func (m *chatModel) renderHeader(st StatusSnapshot, iw int) string {
 			items = append(items, brandShort)
 		}
 		items = append(items, badge)
-		if target != "" {
-			items = append(items, target)
+		if tgt := renderTarget(targetMaxW); tgt != "" {
+			items = append(items, tgt)
 		}
 		if withBadges {
 			items = append(items, optBadges...)
 		}
-		return joinNonEmpty(" ", items...)
+		return joinNonEmpty(sp, items...)
 	}
 
-	left := buildLeft(true, true)
-	right := joinNonEmpty("  ", rightPrimary, rightUsage)
+	left := buildLeft(true, true, 0)
+	right := joinNonEmpty(sp2, rightPrimary, rightUsage)
 
 	if lipgloss.Width(left)+2+lipgloss.Width(right) > avail && rightUsage != "" {
-		// Try dropping version string first so usage stays visible when possible.
-		altLeft := buildLeft(false, true)
+		altLeft := buildLeft(false, true, 0)
 		if lipgloss.Width(altLeft)+2+lipgloss.Width(right) <= avail {
 			left = altLeft
 		} else {
@@ -1154,27 +1267,36 @@ func (m *chatModel) renderHeader(st StatusSnapshot, iw int) string {
 		}
 	}
 	if lipgloss.Width(left)+2+lipgloss.Width(right) > avail {
-		left = buildLeft(false, true)
+		left = buildLeft(false, true, 0)
 	}
 	if lipgloss.Width(left)+2+lipgloss.Width(right) > avail {
-		left = buildLeft(false, false)
+		left = buildLeft(false, false, 0)
 	}
 	if lipgloss.Width(left)+2+lipgloss.Width(right) > avail {
 		right = ""
 	}
 	if lipgloss.Width(left) > avail {
-		// Last-resort plain fallback for ultra-narrow terminals.
-		left = truncateDisplayWidth(brandShort+" "+badge, avail)
+		prefixW := lipgloss.Width(brandShort) + 1 + lipgloss.Width(badge) + 1
+		if rem := avail - prefixW; rem >= 8 {
+			left = buildLeft(false, false, rem)
+		} else if lipgloss.Width(brandShort)+1+lipgloss.Width(badge) <= avail {
+			left = brandShort + sp + badge
+		} else {
+			left = brandStyle.Render(truncateDisplayWidth("weft", avail))
+		}
 	}
 
 	line1 := left
 	if right != "" {
 		gap := avail - lipgloss.Width(left) - lipgloss.Width(right)
 		if gap >= 2 {
-			line1 = left + strings.Repeat(" ", gap) + right
+			line1 = left + bgSpace.Render(strings.Repeat(" ", gap)) + right
 		} else if gap >= 1 {
-			line1 = left + " " + right
+			line1 = left + sp + right
 		}
+	}
+	if pad := avail - lipgloss.Width(line1); pad > 0 {
+		line1 += bgSpace.Render(strings.Repeat(" ", pad))
 	}
 
 	headerStyle := m.theme.HeaderBar
@@ -1231,7 +1353,7 @@ func (m *chatModel) renderBlock(b *Block, width, iw int) string {
 			sb.WriteString(indent + m.theme.SystemLabel.Render(b.Title) + "\n")
 		}
 		bodyW := max(24, width-2)
-		if b.cachedWidth != bodyW || b.cachedRender == "" {
+		if b.cachedWidth != bodyW || b.cachedBodyLen != len(b.Body) || b.cachedRender == "" {
 			b.cachedRender = m.md.Render(b.Body, bodyW)
 			b.cachedWidth = bodyW
 			b.cachedBodyLen = len(b.Body)
@@ -1295,7 +1417,16 @@ func (m *chatModel) renderBlock(b *Block, width, iw int) string {
 		if !b.Done {
 			header = m.spin.View() + " " + header
 		}
-		wrapped := m.theme.ThinkBody.Width(max(20, width-2)).Render(strings.TrimSpace(b.Body))
+		wrapW := max(20, width-2)
+		var wrapped string
+		if b.cachedWidth == wrapW && b.cachedBodyLen == len(b.Body) && b.cachedRender != "" {
+			wrapped = b.cachedRender
+		} else {
+			wrapped = m.theme.ThinkBody.Width(wrapW).Render(strings.TrimSpace(b.Body))
+			b.cachedWidth = wrapW
+			b.cachedBodyLen = len(b.Body)
+			b.cachedRender = wrapped
+		}
 		return indent + m.theme.ThinkHeader.Render(header) + "\n" + indentLines(m.theme.ThinkBar.Render(wrapped), indent)
 
 	case BlockTool:
@@ -1383,42 +1514,120 @@ func (m *chatModel) renderBlock(b *Block, width, iw int) string {
 
 func (m *chatModel) renderApprovalCard(iw int) string {
 	req := m.pendingApproval.req
-	boxW := max(30, iw)
-	var sb strings.Builder
-	sb.WriteString(m.theme.ApprovalTitle.Render(fmt.Sprintf("Approval Required · %s", req.ToolName)))
-	sb.WriteString("\n")
-	sb.WriteString(m.theme.HeaderVal.Render(truncateSingleLine(req.Summary, max(24, boxW-4))))
-	if strings.TrimSpace(req.Detail) != "" && req.Detail != req.Summary {
-		sb.WriteString("\n" + m.styleApprovalDetail(req.Detail, boxW-4))
+	isBash := req.ToolName == "bash"
+	boxW := max(24, iw)
+	contentW := max(20, boxW-4)
+
+	titleStyle := m.theme.ApprovalTitle
+	boxStyle := m.theme.ApprovalBox
+	titleLabel := fmt.Sprintf("Approval Required · %s", req.ToolName)
+	if isBash {
+		titleStyle = m.theme.ApprovalDangerTitle
+		boxStyle = m.theme.ApprovalBoxDanger
+		titleLabel = "⚠ Shell Command Approval · bash"
 	}
+
+	var sb strings.Builder
+	sb.WriteString(titleStyle.Render(titleLabel))
+	sb.WriteString("\n")
+	sb.WriteString(m.theme.HeaderVal.Render(truncateSingleLine(req.Summary, contentW)))
+
+	hasExpandableDetail := false
+	if strings.TrimSpace(req.Detail) != "" && req.Detail != req.Summary {
+		maxLines := 10
+		if m.approvalExpanded {
+			maxLines = max(12, min(28, m.height-12))
+		} else if m.height > 0 && m.height < 22 {
+			maxLines = 6
+		}
+		detailStyled, truncated := m.styleApprovalDetail(req.Detail, maxLines, contentW)
+		hasExpandableDetail = truncated || m.approvalExpanded
+		sb.WriteString("\n" + detailStyled)
+	}
+
 	sb.WriteString("\n\n")
-	sb.WriteString(m.theme.ApprovalKey.Render("y / Enter") + " Allow once   ")
-	sb.WriteString(m.theme.ApprovalKey.Render("a") + " Always allow " + req.ToolName + "   ")
-	sb.WriteString(m.theme.ApprovalKeyDeny.Render("n / Esc") + " Deny")
-	return m.theme.ApprovalBox.Width(boxW).Render(sb.String())
+	allowKey := "y / Enter"
+	if isBash {
+		allowKey = "y"
+	}
+	toolLabel := truncateDisplayWidth(req.ToolName, max(12, contentW/3))
+	actions := m.theme.ApprovalKey.Render(allowKey) + " Allow once   " +
+		m.theme.ApprovalKey.Render("a") + " Always allow " + toolLabel + "   " +
+		m.theme.ApprovalKeyDeny.Render("n / Esc") + " Deny"
+	if hasExpandableDetail {
+		toggleLabel := "Expand"
+		if m.approvalExpanded {
+			toggleLabel = "Collapse"
+		}
+		actions += "   " + m.theme.FooterKey.Render("e") + m.theme.Muted.Render(" "+toggleLabel)
+	}
+	sb.WriteString(actions)
+	return boxStyle.Width(boxW).Render(sb.String())
 }
 
-func (m *chatModel) styleApprovalDetail(detail string, maxCols int) string {
-	truncated := truncateMultiLine(detail, 8, maxCols)
-	lines := strings.Split(truncated, "\n")
+func (m *chatModel) styleApprovalDetail(detail string, maxLines, maxCols int) (string, bool) {
+	rawLines := strings.Split(strings.ReplaceAll(detail, "\r\n", "\n"), "\n")
+	lines, truncated := balanceApprovalLines(rawLines, maxLines)
 	mode := 0 // 0=neutral, -1=old/del, +1=new/add
 	for i, l := range lines {
 		switch {
 		case l == "--- old ---":
 			mode = -1
-			lines[i] = m.theme.DiffDel.Render(l)
+			lines[i] = m.theme.DiffDel.Render(truncateDisplayWidth(l, maxCols))
 		case l == "+++ new +++":
 			mode = 1
-			lines[i] = m.theme.DiffAdd.Render(l)
+			lines[i] = m.theme.DiffAdd.Render(truncateDisplayWidth(l, maxCols))
+		case strings.HasPrefix(l, "... (") && strings.HasSuffix(l, "more lines)"):
+			lines[i] = m.theme.Muted.Render(truncateDisplayWidth(l, maxCols))
 		case mode == -1:
-			lines[i] = m.theme.DiffDel.Render("− " + l)
+			lines[i] = m.theme.DiffDel.Render("− " + truncateDisplayWidth(l, max(8, maxCols-2)))
 		case mode == 1:
-			lines[i] = m.theme.DiffAdd.Render("+ " + l)
+			lines[i] = m.theme.DiffAdd.Render("+ " + truncateDisplayWidth(l, max(8, maxCols-2)))
 		default:
-			lines[i] = m.theme.Muted.Render(l)
+			lines[i] = m.theme.Muted.Render(truncateDisplayWidth(l, maxCols))
 		}
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), truncated
+}
+
+// balanceApprovalLines caps approval detail lines while ensuring edit_file diffs
+// show both old and new hunks instead of truncating away the entire replacement.
+func balanceApprovalLines(lines []string, maxLines int) ([]string, bool) {
+	if len(lines) <= maxLines {
+		return append([]string(nil), lines...), false
+	}
+	newIdx := -1
+	if len(lines) > 0 && lines[0] == "--- old ---" {
+		for i := 1; i < len(lines); i++ {
+			if lines[i] == "+++ new +++" {
+				newIdx = i
+				break
+			}
+		}
+	}
+	if newIdx > 0 && maxLines >= 6 {
+		half := max(2, (maxLines-2)/2)
+		oldBody := lines[1:newIdx]
+		newBody := lines[newIdx+1:]
+		out := []string{"--- old ---"}
+		if len(oldBody) > half {
+			out = append(out, oldBody[:half]...)
+			out = append(out, fmt.Sprintf("... (%d more lines)", len(oldBody)-half))
+		} else {
+			out = append(out, oldBody...)
+		}
+		out = append(out, "+++ new +++")
+		if len(newBody) > half {
+			out = append(out, newBody[:half]...)
+			out = append(out, fmt.Sprintf("... (%d more lines)", len(newBody)-half))
+		} else {
+			out = append(out, newBody...)
+		}
+		return out, true
+	}
+	out := append([]string(nil), lines[:maxLines]...)
+	out = append(out, fmt.Sprintf("... (%d more lines)", len(lines)-maxLines))
+	return out, true
 }
 
 func (m *chatModel) renderSlashPopup(iw int) string {
@@ -1499,6 +1708,10 @@ func (m *chatModel) renderInputArea(st StatusSnapshot, iw int) string {
 }
 
 func (m *chatModel) renderFooter(st StatusSnapshot, iw int) string {
+	if m.footerNotice != "" && time.Now().Before(m.footerNoticeUntil) {
+		return " " + m.theme.ScrollNotice.Render(truncateDisplayWidth(m.footerNotice, max(12, iw-2)))
+	}
+
 	type hintPair struct {
 		key   string
 		label string
@@ -1506,17 +1719,23 @@ func (m *chatModel) renderFooter(st StatusSnapshot, iw int) string {
 	var pairs []hintPair
 	switch {
 	case m.pendingApproval != nil:
+		allowKey := "y/Enter"
+		if m.pendingApproval.req.ToolName == "bash" {
+			allowKey = "y"
+		}
 		pairs = []hintPair{
-			{"y/Enter", "allow"},
+			{allowKey, "allow"},
 			{"a", "always"},
 			{"n/Esc", "deny"},
-			{"PgUp/Dn", "scroll"},
+			{"e", "detail"},
+			{"↑/↓", "scroll"},
 		}
 	case m.busy:
 		pairs = []hintPair{
 			{"Esc/Ctrl+C", "interrupt"},
 			{"↑/↓", "scroll"},
 			{"Ctrl+T", "thinking"},
+			{"Ctrl+L", "bottom"},
 		}
 	case m.hasPopup():
 		pairs = []hintPair{
@@ -1528,7 +1747,7 @@ func (m *chatModel) renderFooter(st StatusSnapshot, iw int) string {
 	case st.Mode == "setup":
 		pairs = []hintPair{
 			{"Enter", "send"},
-			{"Ctrl+J", "newline"},
+			{"Shift+Enter", "newline"},
 			{"/fix", "resolve"},
 			{"/check", "validate"},
 			{"Ctrl+T", "thinking"},
@@ -1537,7 +1756,7 @@ func (m *chatModel) renderFooter(st StatusSnapshot, iw int) string {
 	default:
 		pairs = []hintPair{
 			{"Enter", "send"},
-			{"Ctrl+J", "newline"},
+			{"Shift+Enter", "newline"},
 			{"↑/↓", "history"},
 			{"Ctrl+T", "thinking"},
 			{"PgUp/Dn", "scroll"},
@@ -1548,7 +1767,7 @@ func (m *chatModel) renderFooter(st StatusSnapshot, iw int) string {
 
 	right := ""
 	if m.hasUnseenOutput && !m.viewport.AtBottom() {
-		right = m.theme.ScrollNotice.Render("↓ New output (End)") + " "
+		right = m.theme.ScrollNotice.Render("↓ New output (Ctrl+L)") + " "
 	} else if m.viewport.TotalLineCount() > m.viewport.Height() {
 		pct := int(m.viewport.ScrollPercent() * 100)
 		right = m.theme.Muted.Render(fmt.Sprintf("%d%% ", pct))
@@ -1597,28 +1816,57 @@ func (m *chatModel) loadHistory() {
 	if err != nil {
 		return
 	}
-	for _, line := range strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n") {
-		if s := strings.TrimSpace(line); s != "" {
+	rawLines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+	for _, line := range rawLines {
+		s := strings.TrimSpace(line)
+		if s == "" {
+			continue
+		}
+		if strings.HasPrefix(s, "\"") {
+			var decoded string
+			if err := json.Unmarshal([]byte(s), &decoded); err == nil {
+				s = decoded
+			}
+		}
+		if strings.TrimSpace(s) != "" {
 			m.history = append(m.history, s)
 		}
 	}
 	if len(m.history) > 500 {
 		m.history = m.history[len(m.history)-500:]
+		// Compact oversized history files on disk so they do not grow unboundedly.
+		var sb strings.Builder
+		for _, entry := range m.history {
+			sb.WriteString(encodeHistoryEntry(entry))
+			sb.WriteByte('\n')
+		}
+		_ = os.WriteFile(path, []byte(sb.String()), 0o600)
 	}
 }
 
+func encodeHistoryEntry(entry string) string {
+	if strings.ContainsAny(entry, "\n\r") || strings.HasPrefix(entry, "\"") {
+		if b, err := json.Marshal(entry); err == nil {
+			return string(b)
+		}
+	}
+	return entry
+}
+
 func (m *chatModel) recordHistory(entry string) {
-	// Store single-line summary in file history; keep full entry in memory.
 	if len(m.history) == 0 || m.history[len(m.history)-1] != entry {
 		m.history = append(m.history, entry)
 	}
+	if len(m.history) > 500 {
+		m.history = m.history[len(m.history)-500:]
+	}
 	path := m.ctrl.HistoryFile()
-	if path == "" || strings.ContainsRune(entry, '\n') {
+	if path == "" {
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
 	if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-		_, _ = fmt.Fprintln(f, entry)
+		_, _ = fmt.Fprintln(f, encodeHistoryEntry(entry))
 		_ = f.Close()
 	}
 }
@@ -1701,19 +1949,6 @@ func padDisplayRight(s string, targetW int) string {
 		return s
 	}
 	return s + strings.Repeat(" ", targetW-w)
-}
-
-func truncateMultiLine(s string, maxLines, maxCols int) string {
-	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-	if len(lines) > maxLines {
-		lines = append(lines[:maxLines], fmt.Sprintf("... (%d more lines)", len(lines)-maxLines))
-	}
-	for i, l := range lines {
-		if maxCols > 8 {
-			lines[i] = truncateDisplayWidth(l, maxCols)
-		}
-	}
-	return strings.Join(lines, "\n")
 }
 
 func compactTokens(n int) string {

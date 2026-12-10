@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -48,7 +49,15 @@ func (t *LoadSkillTool) Execute(_ context.Context, ectx *ExecContext, args json.
 		return ErrorResult(fmt.Sprintf("skill %q is not permitted for agent %q", name, ectx.Agent.Name)), nil
 	}
 	sk, ok := ectx.Skills[name]
-	if !ok {
+	if !ok || sk == nil {
+		avail := make([]string, 0, len(ectx.Skills))
+		for k := range ectx.Skills {
+			avail = append(avail, k)
+		}
+		slices.Sort(avail)
+		if len(avail) > 0 {
+			return ErrorResult(fmt.Sprintf("skill %q not found (available: %s)", name, strings.Join(avail, ", "))), nil
+		}
 		return ErrorResult(fmt.Sprintf("skill %q not found", name)), nil
 	}
 

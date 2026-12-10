@@ -22,20 +22,25 @@ import (
 	"github.com/yankeguo/weft/internal/sandbox"
 )
 
-const maxStdioStderrBytes = 4096
+const (
+	maxStdioStderrBytes = 4096
+	maxStdioFrameBytes  = 32 * 1024 * 1024
+)
 
 type stdioTransport struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stderr *tailRingBuffer
 
-	writeMu sync.Mutex
-	nextID  atomic.Int64
+	writeMu  sync.Mutex
+	nextID   atomic.Int64
+	replySem chan struct{}
 
 	pendingMu sync.Mutex
 	pending   map[string]chan rpcResponsePayload
 	closedErr error
 
+	closed    atomic.Bool
 	doneCh    chan struct{}
 	closeOnce sync.Once
 }
@@ -54,14 +59,17 @@ func newStdioTransport(cfg *config.MCPServerConfig, iso *sandbox.UserIsolation, 
 		}
 	}
 
-	cmd := exec.Command(cfg.Command, cfg.Args...)
-	if iso != nil {
-		sandbox.ConfigureCmd(cmd, iso, effectiveWorkDir)
-	} else {
-		cmd.Dir = effectiveWorkDir
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Env = os.Environ()
+	commandPath := cfg.Command
+	if customPath := cfg.Env["PATH"]; customPath != "" && !strings.ContainsRune(commandPath, os.PathSeparator) {
+		if found := lookPathIn(commandPath, customPath); found != "" {
+			commandPath = found
+		}
+	} else if !filepath.IsAbs(commandPath) && strings.ContainsRune(commandPath, os.PathSeparator) && effectiveWorkDir != "" {
+		commandPath = filepath.Join(effectiveWorkDir, commandPath)
 	}
+
+	cmd := exec.Command(commandPath, cfg.Args...)
+	sandbox.ConfigureCmd(cmd, iso, effectiveWorkDir)
 	if len(cfg.Env) > 0 {
 		cmd.Env = mergeEnvVars(cmd.Env, cfg.Env)
 	}
@@ -84,14 +92,57 @@ func newStdioTransport(cfg *config.MCPServerConfig, iso *sandbox.UserIsolation, 
 	}
 
 	t := &stdioTransport{
-		cmd:     cmd,
-		stdin:   stdin,
-		stderr:  stderrBuf,
-		pending: make(map[string]chan rpcResponsePayload),
-		doneCh:  make(chan struct{}),
+		cmd:      cmd,
+		stdin:    stdin,
+		stderr:   stderrBuf,
+		replySem: make(chan struct{}, 8),
+		pending:  make(map[string]chan rpcResponsePayload),
+		doneCh:   make(chan struct{}),
 	}
 	go t.readLoop(stdout)
 	return t, nil
+}
+
+func lookPathIn(name, pathEnv string) string {
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
+			return cand
+		}
+	}
+	return ""
+}
+
+func (t *stdioTransport) Alive() bool {
+	if t == nil || t.closed.Load() {
+		return false
+	}
+	t.pendingMu.Lock()
+	alive := t.closedErr == nil
+	t.pendingMu.Unlock()
+	return alive
+}
+
+func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
+	var buf bytes.Buffer
+	for {
+		chunk, isPrefix, err := br.ReadLine()
+		if len(chunk) > 0 {
+			if buf.Len()+len(chunk) > maxBytes {
+				return nil, fmt.Errorf("stdio MCP frame exceeds maximum size (%d bytes)", maxBytes)
+			}
+			buf.Write(chunk)
+		}
+		if err != nil {
+			return buf.Bytes(), err
+		}
+		if !isPrefix {
+			return buf.Bytes(), nil
+		}
+	}
 }
 
 func (t *stdioTransport) readLoop(stdout io.Reader) {
@@ -100,7 +151,7 @@ func (t *stdioTransport) readLoop(stdout io.Reader) {
 
 	var readErr error
 	for {
-		line, err := br.ReadBytes('\n')
+		line, err := readBoundedLine(br, maxStdioFrameBytes)
 		if len(line) > 0 {
 			t.handleLine(bytes.TrimSpace(line))
 		}
@@ -134,6 +185,17 @@ func (t *stdioTransport) readLoop(stdout io.Reader) {
 	t.pendingMu.Unlock()
 }
 
+func (t *stdioTransport) sendAsyncFrame(payload []byte) {
+	select {
+	case t.replySem <- struct{}{}:
+		go func() {
+			defer func() { <-t.replySem }()
+			_ = t.writeFrame(payload)
+		}()
+	default:
+	}
+}
+
 func (t *stdioTransport) handleLine(line []byte) {
 	if len(line) == 0 || line[0] != '{' {
 		// Ignore blank lines or non-JSON log lines written to stdout by noisy servers.
@@ -144,20 +206,34 @@ func (t *stdioTransport) handleLine(line []byte) {
 		return
 	}
 
-	// Respond to server-initiated ping requests cleanly.
-	if msg.Method == "ping" && len(msg.ID) > 0 && string(bytes.TrimSpace(msg.ID)) != "null" {
-		resp := map[string]any{
+	// Respond asynchronously to server-initiated requests so readLoop can never deadlock on writeMu.
+	if msg.Method != "" && len(msg.ID) > 0 && string(bytes.TrimSpace(msg.ID)) != "null" {
+		if msg.Method == "ping" {
+			resp := map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"result":  map[string]any{},
+			}
+			if b, err := json.Marshal(resp); err == nil {
+				t.sendAsyncFrame(b)
+			}
+			return
+		}
+		errResp := map[string]any{
 			"jsonrpc": "2.0",
 			"id":      msg.ID,
-			"result":  map[string]any{},
+			"error": map[string]any{
+				"code":    -32601,
+				"message": fmt.Sprintf("method %q not supported by client", msg.Method),
+			},
 		}
-		if b, err := json.Marshal(resp); err == nil {
-			_ = t.writeFrame(b)
+		if b, err := json.Marshal(errResp); err == nil {
+			t.sendAsyncFrame(b)
 		}
 		return
 	}
 
-	// Ignore notifications or server requests without matching client ID.
+	// Ignore notifications or messages without matching client ID.
 	key, hasID := normalizeIDKey(msg.ID)
 	if !hasID || msg.Method != "" {
 		return
@@ -181,8 +257,14 @@ func (t *stdioTransport) handleLine(line []byte) {
 }
 
 func (t *stdioTransport) writeFrame(payload []byte) error {
+	if t.closed.Load() {
+		return errors.New("stdio MCP transport closed")
+	}
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
+	if t.closed.Load() {
+		return errors.New("stdio MCP transport closed")
+	}
 	if _, err := t.stdin.Write(append(payload, '\n')); err != nil {
 		return err
 	}
@@ -226,6 +308,17 @@ func (t *stdioTransport) Call(ctx context.Context, method string, params any) (j
 		return resp.result, resp.err
 	case <-ctx.Done():
 		t.removePending(key)
+		// Best-effort MCP cancellation notification so the server can abort in-flight work.
+		if cancelBytes, merr := json.Marshal(rpcNotification{
+			JSONRPC: "2.0",
+			Method:  "notifications/cancelled",
+			Params: map[string]any{
+				"requestId": id,
+				"reason":    ctx.Err().Error(),
+			},
+		}); merr == nil {
+			t.sendAsyncFrame(cancelBytes)
+		}
 		return nil, ctx.Err()
 	}
 }
@@ -250,10 +343,19 @@ func (t *stdioTransport) removePending(key string) {
 
 func (t *stdioTransport) Close() error {
 	t.closeOnce.Do(func() {
-		t.writeMu.Lock()
+		t.closed.Store(true)
+		// Close stdin WITHOUT holding writeMu so a blocked writer cannot deadlock Close().
 		_ = t.stdin.Close()
-		t.writeMu.Unlock()
 
+		select {
+		case <-t.doneCh:
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+		if t.cmd.Process != nil {
+			// Graceful SIGTERM to the entire process group before escalating to SIGKILL.
+			_ = syscall.Kill(-t.cmd.Process.Pid, syscall.SIGTERM)
+		}
 		select {
 		case <-t.doneCh:
 			return
@@ -264,7 +366,7 @@ func (t *stdioTransport) Close() error {
 		}
 		select {
 		case <-t.doneCh:
-		case <-time.After(2 * time.Second):
+		case <-time.After(1500 * time.Millisecond):
 		}
 	})
 	return nil

@@ -105,3 +105,76 @@ func TestGeminiStreamAndThoughtSignature(t *testing.T) {
 		t.Fatalf("unexpected usage: %+v", resp.Usage)
 	}
 }
+
+func TestGeminiSchemaSanitizationAndCrossProviderSignatureIsolation(t *testing.T) {
+	// 1. Complex MCP-style schema with $defs/$ref, nullable anyOf, and a user property named "title".
+	rawSchema := json.RawMessage(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$defs": {
+			"Filter": {
+				"type": "object",
+				"properties": {
+					"title": {"type": "string", "minLength": 1}
+				},
+				"additionalProperties": false
+			}
+		},
+		"type": "object",
+		"properties": {
+			"filter": {"$ref": "#/$defs/Filter"},
+			"tag": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+			"mode": {"const": "fast"}
+		}
+	}`)
+	sanitized := sanitizeGeminiSchema(rawSchema)
+	b, _ := json.Marshal(sanitized)
+	s := string(b)
+	for _, forbidden := range []string{"$schema", "$defs", "$ref", "additionalProperties", "anyOf", `"const"`} {
+		if strings.Contains(s, forbidden) {
+			t.Fatalf("sanitized Gemini schema still contains %s: %s", forbidden, s)
+		}
+	}
+	if !strings.Contains(s, `"title":{"minLength":1,"type":"string"}`) {
+		t.Fatalf("expected user property named 'title' to be preserved: %s", s)
+	}
+	if !strings.Contains(s, `"nullable":true`) || !strings.Contains(s, `"enum":["fast"]`) {
+		t.Fatalf("expected nullable flattening and const->enum conversion: %s", s)
+	}
+
+	// 2. Truncated SSE stream without finishReason must return an error, and Anthropic signature must not be sent.
+	var capturedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n")
+	}))
+	defer srv.Close()
+
+	model := &config.ModelConfig{
+		Name:      "gemini-trunc",
+		Provider:  config.ProviderGemini,
+		URL:       srv.URL,
+		Model:     "models/gemini-2.5-pro",
+		APIKey:    "k",
+		Streaming: true,
+	}
+	req := &llm.GenerateRequest{
+		Model: model,
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart("hi")}},
+			{Role: llm.RoleAssistant, Parts: []llm.ContentPart{
+				llm.ThinkingPartForProvider("anthropic thought", "sig_ant_only", config.ProviderAnthropic),
+				llm.TextPart("ok"),
+			}},
+			{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart("next")}},
+		},
+	}
+	_, err := NewProvider(srv.Client()).Stream(context.Background(), req, nil)
+	if err == nil || !strings.Contains(err.Error(), "stream ended unexpectedly") {
+		t.Fatalf("expected truncated stream error, got: %v", err)
+	}
+	bodyBytes, _ := json.Marshal(capturedBody)
+	if strings.Contains(string(bodyBytes), "sig_ant_only") {
+		t.Fatalf("Gemini request must not echo Anthropic-owned thinking signature: %s", string(bodyBytes))
+	}
+}

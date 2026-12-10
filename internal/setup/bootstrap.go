@@ -304,7 +304,7 @@ func WriteModelDraft(rootDir string, d ModelDraft) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+	if err := atomicWriteFile(target, []byte(content), 0o644); err != nil {
 		return "", fmt.Errorf("write %s: %w", target, err)
 	}
 
@@ -336,7 +336,8 @@ func UpsertDotEnv(path, key, value string) error {
 	var lines []string
 	replaced := false
 	if len(existing) > 0 {
-		rawLines := strings.Split(strings.ReplaceAll(string(existing), "\r\n", "\n"), "\n")
+		rawText := strings.TrimPrefix(string(existing), "\xef\xbb\xbf")
+		rawLines := strings.Split(strings.ReplaceAll(rawText, "\r\n", "\n"), "\n")
 		for _, line := range rawLines {
 			trimmed := strings.TrimSpace(line)
 			check := trimmed
@@ -369,7 +370,7 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".weft-env-*")
+	tmp, err := os.CreateTemp(dir, ".weft-tmp-*")
 	if err != nil {
 		return err
 	}
@@ -380,6 +381,11 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		os.Remove(tmpName)
 		return err

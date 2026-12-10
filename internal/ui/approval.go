@@ -43,7 +43,11 @@ func (a *TerminalApprover) Approve(ctx context.Context, req tools.ApprovalReques
 
 	header := fmt.Sprintf("[Approve %s] %s", req.ToolName, req.Summary)
 	if a.Color {
-		header = ansiYellow + ansiBold + header + ansiReset
+		colorCode := ansiYellow + ansiBold
+		if req.ToolName == "bash" {
+			colorCode = ansiRed + ansiBold
+		}
+		header = colorCode + header + ansiReset
 	}
 	fmt.Fprintln(a.Out, header)
 	if strings.TrimSpace(req.Detail) != "" && req.Detail != req.Summary {
@@ -52,10 +56,10 @@ func (a *TerminalApprover) Approve(ctx context.Context, req tools.ApprovalReques
 	fmt.Fprintf(a.Out, "Allow %s? [y]es / [n]o / [a]lways for session: ", req.ToolName)
 
 	line, err := ReadLineUnbuffered(a.In)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
 	if err != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
 		return false, nil
 	}
 

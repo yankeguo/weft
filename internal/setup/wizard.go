@@ -20,6 +20,7 @@ import (
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/dotenv"
 	"github.com/yankeguo/weft/internal/modelsdev"
+	"github.com/yankeguo/weft/internal/tui"
 	"github.com/yankeguo/weft/internal/ui"
 )
 
@@ -157,17 +158,18 @@ type modelWizard struct {
 	existingModels     []*config.ModelConfig
 	hasExistingDefault bool
 
-	step           wizardStep
-	width          int
-	height         int
-	styles         wizardStyles
-	spin           spinner.Model
-	loadErr        string
-	errMsg         string
-	cancelled      bool
-	completed      bool
-	pickedExisting *config.ModelConfig
-	catalog        *modelsdev.Catalog
+	step            wizardStep
+	width           int
+	height          int
+	styles          wizardStyles
+	spin            spinner.Model
+	loadErr         string
+	loadingCanceled bool
+	errMsg          string
+	cancelled       bool
+	completed       bool
+	pickedExisting  *config.ModelConfig
+	catalog         *modelsdev.Catalog
 
 	// Step 0: Select existing model or launch new-model wizard
 	selectCursor int
@@ -207,16 +209,29 @@ type modelWizard struct {
 	apiKeyInput textinput.Model
 }
 
-func makeWizardInput(placeholder string, width int, password bool) textinput.Model {
+func makeWizardInput(placeholder string, width int, password bool, styles textinput.Styles) textinput.Model {
 	ti := textinput.New()
 	ti.Placeholder = placeholder
 	ti.Prompt = ""
 	ti.SetWidth(width)
+	ti.SetStyles(styles)
 	if password {
 		ti.EchoMode = textinput.EchoPassword
 		ti.EchoCharacter = '•'
 	}
 	return ti
+}
+
+func (m *modelWizard) applyTheme(isDark bool) {
+	m.styles = newWizardStyles(isDark)
+	inputStyles := textinput.DefaultStyles(isDark)
+	m.provSearch.SetStyles(inputStyles)
+	m.modSearch.SetStyles(inputStyles)
+	m.localNameInput.SetStyles(inputStyles)
+	m.modelIDInput.SetStyles(inputStyles)
+	m.baseURLInput.SetStyles(inputStyles)
+	m.envVarInput.SetStyles(inputStyles)
+	m.apiKeyInput.SetStyles(inputStyles)
 }
 
 func newModelWizard(ctx context.Context, rootDir string, existing []*config.ModelConfig, client *http.Client, apiURL string) *modelWizard {
@@ -234,6 +249,7 @@ func newModelWizardWithTheme(ctx context.Context, rootDir string, existing []*co
 	}
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
+	inputStyles := textinput.DefaultStyles(isDark)
 
 	return &modelWizard{
 		ctx:                ctx,
@@ -249,13 +265,13 @@ func newModelWizardWithTheme(ctx context.Context, rootDir string, existing []*co
 		styles:             newWizardStyles(isDark),
 		spin:               sp,
 		toolsOK:            true,
-		provSearch:         makeWizardInput("Type to filter providers (e.g. anthropic, openai, deepseek)...", 54, false),
-		modSearch:          makeWizardInput("Type to filter models (e.g. sonnet, gpt-5, r1)...", 48, false),
-		localNameInput:     makeWizardInput("e.g. claude-sonnet-4-6", 36, false),
-		modelIDInput:       makeWizardInput("upstream model ID", 36, false),
-		baseURLInput:       makeWizardInput("https://api.example.com/v1", 46, false),
-		envVarInput:        makeWizardInput("e.g. OPENAI_API_KEY", 30, false),
-		apiKeyInput:        makeWizardInput("paste API key (optional; saved to ./.env)", 44, true),
+		provSearch:         makeWizardInput("Type to filter providers (e.g. anthropic, openai, deepseek)...", 54, false, inputStyles),
+		modSearch:          makeWizardInput("Type to filter models (e.g. sonnet, gpt-5, r1)...", 48, false, inputStyles),
+		localNameInput:     makeWizardInput("e.g. claude-sonnet-4-6", 36, false, inputStyles),
+		modelIDInput:       makeWizardInput("upstream model ID", 36, false, inputStyles),
+		baseURLInput:       makeWizardInput("https://api.example.com/v1", 46, false, inputStyles),
+		envVarInput:        makeWizardInput("e.g. OPENAI_API_KEY", 30, false, inputStyles),
+		apiKeyInput:        makeWizardInput("paste API key (optional; saved to ./.env)", 44, true, inputStyles),
 	}
 }
 
@@ -271,6 +287,7 @@ func (m *modelWizard) startCatalogFetchCmd() tea.Cmd {
 		return textinput.Blink
 	}
 	m.step = stepLoading
+	m.loadingCanceled = false
 	m.loadErr = ""
 	return tea.Batch(
 		m.spin.Tick,
@@ -288,6 +305,18 @@ func (m *modelWizard) listHeight() int {
 	}
 	if h > 14 {
 		h = 14
+	}
+	return h
+}
+
+func (m *modelWizard) modelListHeight() int {
+	// Leave vertical space for the selected model details card so 24-row terminals do not clip.
+	h := m.height - 23
+	if h < 3 {
+		h = 3
+	}
+	if h > 10 {
+		h = 10
 	}
 	return h
 }
@@ -334,7 +363,7 @@ func (m *modelWizard) refreshModels() {
 	if m.modCursor >= len(m.modFiltered) {
 		m.modCursor = max(0, len(m.modFiltered)-1)
 	}
-	m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.listHeight())
+	m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.modelListHeight())
 }
 
 func (m *modelWizard) populateDraftFromSelection() {
@@ -437,7 +466,7 @@ func (m *modelWizard) draft() ModelDraft {
 func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.BackgroundColorMsg:
-		m.styles = newWizardStyles(msg.IsDark())
+		m.applyTheme(msg.IsDark())
 		return m, nil
 
 	case tea.WindowSizeMsg:
@@ -446,11 +475,36 @@ func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.syncInputWidths()
 		m.selectOffset = adjustScroll(m.selectCursor, m.selectOffset, m.listHeight())
 		m.provOffset = adjustScroll(m.provCursor, m.provOffset, m.listHeight())
-		m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.listHeight())
+		m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.modelListHeight())
 		return m, nil
 
 	case tea.MouseWheelMsg:
 		return m.handleMouseWheel(msg)
+
+	case tea.PasteMsg:
+		m.errMsg = ""
+		switch m.step {
+		case stepProvider:
+			prev := m.provSearch.Value()
+			var cmd tea.Cmd
+			m.provSearch, cmd = m.provSearch.Update(msg)
+			if m.provSearch.Value() != prev {
+				m.provCursor = 0
+				m.refreshProviders()
+			}
+			return m, cmd
+		case stepModel:
+			prev := m.modSearch.Value()
+			var cmd tea.Cmd
+			m.modSearch, cmd = m.modSearch.Update(msg)
+			if m.modSearch.Value() != prev {
+				m.modCursor = 0
+				m.refreshModels()
+			}
+			return m, cmd
+		default:
+			return m.forwardToActiveInput(msg)
+		}
 
 	case spinner.TickMsg:
 		var cmd tea.Cmd
@@ -467,6 +521,9 @@ func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.loadErr = "Unable to reach models.dev — using built-in snapshot."
 			}
 		}
+		if m.loadingCanceled {
+			return m, nil
+		}
 		m.step = stepProvider
 		m.provSearch.Focus()
 		m.refreshProviders()
@@ -481,6 +538,13 @@ func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch m.step {
 		case stepSelectModel:
 			return m.updateSelectModel(msg)
+		case stepLoading:
+			if msg.Code == tea.KeyEsc {
+				m.loadingCanceled = true
+				m.step = stepSelectModel
+				return m, nil
+			}
+			return m, nil
 		case stepProvider:
 			return m.updateProvider(msg)
 		case stepModel:
@@ -525,8 +589,12 @@ func (m *modelWizard) forwardToActiveInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *modelWizard) syncInputWidths() {
 	innerW := max(40, m.frameWidth()-6)
-	m.provSearch.SetWidth(max(20, innerW-20))
-	m.modSearch.SetWidth(max(16, innerW-40))
+	m.provSearch.SetWidth(max(18, innerW-20))
+	provLabelW := lipgloss.Width(m.selectedProv.Name)
+	if provLabelW > innerW/3 {
+		provLabelW = innerW / 3
+	}
+	m.modSearch.SetWidth(max(14, innerW-provLabelW-24))
 	fieldW := max(20, innerW-24)
 	m.localNameInput.SetWidth(min(44, fieldW))
 	m.modelIDInput.SetWidth(min(44, fieldW))
@@ -553,7 +621,7 @@ func (m *modelWizard) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cm
 		m.provOffset = adjustScroll(m.provCursor, m.provOffset, m.listHeight())
 	case stepModel:
 		m.modCursor = clampInt(m.modCursor+delta, 0, max(0, len(m.modFiltered)-1))
-		m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.listHeight())
+		m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.modelListHeight())
 	}
 	return m, nil
 }
@@ -642,6 +710,7 @@ func (m *modelWizard) updateProvider(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.modSearch.Focus()
 		m.modCursor = 0
 		m.modOffset = 0
+		m.syncInputWidths()
 		m.refreshModels()
 		m.step = stepModel
 		return m, textinput.Blink
@@ -673,22 +742,22 @@ func (m *modelWizard) updateModel(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case tea.KeyUp:
 		if m.modCursor > 0 {
 			m.modCursor--
-			m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.listHeight())
+			m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.modelListHeight())
 		}
 		return m, nil
 	case tea.KeyDown:
 		if m.modCursor+1 < len(m.modFiltered) {
 			m.modCursor++
-			m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.listHeight())
+			m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.modelListHeight())
 		}
 		return m, nil
 	case tea.KeyPgUp:
-		m.modCursor = max(0, m.modCursor-m.listHeight())
-		m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.listHeight())
+		m.modCursor = max(0, m.modCursor-m.modelListHeight())
+		m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.modelListHeight())
 		return m, nil
 	case tea.KeyPgDown:
-		m.modCursor = min(max(0, len(m.modFiltered)-1), m.modCursor+m.listHeight())
-		m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.listHeight())
+		m.modCursor = min(max(0, len(m.modFiltered)-1), m.modCursor+m.modelListHeight())
+		m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.modelListHeight())
 		return m, nil
 	case tea.KeyEnter:
 		if len(m.modFiltered) == 0 {
@@ -760,6 +829,12 @@ func (m *modelWizard) updateConfig(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if strings.TrimSpace(m.modelIDInput.Value()) == "" {
 			m.errMsg = "Upstream model ID is required."
 			m.cfgFocus = 1
+			return m, m.focusConfigField()
+		}
+		if rawURL := strings.TrimSpace(m.baseURLInput.Value()); rawURL != "" &&
+			!strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") && !strings.Contains(rawURL, "${") {
+			m.errMsg = "Base URL must start with http:// or https:// (or use ${VAR})."
+			m.cfgFocus = 3
 			return m, m.focusConfigField()
 		}
 		m.localNameInput.Blur()
@@ -862,7 +937,7 @@ func (m *modelWizard) View() tea.View {
 	case stepLoading:
 		fmt.Fprintf(&body, "%s Fetching model catalog from %s...\n",
 			m.styles.selected.Render(m.spin.View()), m.apiURLOrDefault())
-		body.WriteString("\n" + m.styles.help.Render("Ctrl+C to cancel"))
+		body.WriteString("\n" + m.styles.help.Render("Esc back · Ctrl+C cancel"))
 	case stepProvider:
 		body.WriteString(m.viewProvider())
 	case stepModel:
@@ -883,6 +958,7 @@ func (m *modelWizard) makeView(content string) tea.View {
 	v := tea.NewView(content)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
+	v.WindowTitle = "weft setup"
 	return v
 }
 
@@ -1047,13 +1123,14 @@ func (m *modelWizard) viewProvider() string {
 func (m *modelWizard) viewModel() string {
 	var sb strings.Builder
 	innerW := max(40, m.frameWidth()-6)
+	provLabel := truncateDisplay(m.selectedProv.Name, max(12, innerW/3))
 	searchBox := m.styles.activeBox.Width(innerW).Render(
-		m.styles.selected.Render(m.selectedProv.Name) + m.styles.subtitle.Render("  /  Filter: ") + m.modSearch.View() +
+		m.styles.selected.Render(provLabel) + m.styles.subtitle.Render("  /  Filter: ") + m.modSearch.View() +
 			"  " + m.styles.subtitle.Render(fmt.Sprintf("(%d)", len(m.modFiltered))),
 	)
 	sb.WriteString(searchBox + "\n\n")
 
-	h := m.listHeight()
+	h := m.modelListHeight()
 	end := min(len(m.modFiltered), m.modOffset+h)
 	idCol := min(36, max(20, innerW*4/9))
 	limCol := 9
@@ -1129,8 +1206,21 @@ func (m *modelWizard) viewModel() string {
 func (m *modelWizard) viewConfig() string {
 	var sb strings.Builder
 	defaultHint := "mark default: true in front matter"
+	defaultWarn := false
 	if m.hasExistingDefault {
-		defaultHint = "another default model already exists (←/→ toggle)"
+		if m.markDefault {
+			defaultHint = "⚠ another default model already exists (weft check will warn)"
+			defaultWarn = true
+		} else {
+			defaultHint = "another default model already exists (←/→ toggle)"
+		}
+	}
+	localName := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m.localNameInput.Value()), ".md"))
+	localHint := "saved as ./models/" + localName + ".md"
+	localWarn := false
+	if localName != "" && m.modelFileExists(localName) {
+		localHint = "⚠ will overwrite existing ./models/" + localName + ".md"
+		localWarn = true
 	}
 	boolPill := func(v bool) string {
 		if v {
@@ -1143,14 +1233,15 @@ func (m *modelWizard) viewConfig() string {
 		label string
 		val   string
 		hint  string
+		warn  bool
 	}{
-		{0, "Model file name", m.localNameInput.View(), "saved as ./models/" + strings.TrimSpace(m.localNameInput.Value()) + ".md"},
-		{1, "Upstream model ID", m.modelIDInput.View(), "API model identifier"},
-		{2, "Protocol", "◀ " + wizardProtocols[m.protoIdx] + " ▶", "←/→ switch protocol"},
-		{3, "Base URL", m.baseURLInput.View(), "API endpoint base URL"},
-		{4, "Set as default", boolPill(m.markDefault), defaultHint},
-		{5, "Vision (images)", boolPill(m.vision), "←/→ or Space to toggle"},
-		{6, "Thinking effort", "◀ " + wizardEfforts[m.effortIdx] + " ▶", "←/→ switch effort"},
+		{0, "Model file name", m.localNameInput.View(), localHint, localWarn},
+		{1, "Upstream model ID", m.modelIDInput.View(), "API model identifier", false},
+		{2, "Protocol", "◀ " + wizardProtocols[m.protoIdx] + " ▶", "←/→ switch protocol", false},
+		{3, "Base URL", m.baseURLInput.View(), "API endpoint base URL", false},
+		{4, "Set as default", boolPill(m.markDefault), defaultHint, defaultWarn},
+		{5, "Vision (images)", boolPill(m.vision), "←/→ or Space to toggle", false},
+		{6, "Thinking effort", "◀ " + wizardEfforts[m.effortIdx] + " ▶", "←/→ switch effort", false},
 	}
 
 	const labelCol = 18
@@ -1165,8 +1256,12 @@ func (m *modelWizard) viewConfig() string {
 		}
 		labelStyled := m.styles.fieldLabel.Render(padRightDisplay(r.label, labelCol))
 		sb.WriteString(cursor + labelStyled + " : " + val + "\n")
-		if m.cfgFocus == r.idx && r.hint != "" {
-			sb.WriteString(strings.Repeat(" ", labelCol+5) + m.styles.subtitle.Render(r.hint) + "\n")
+		if (m.cfgFocus == r.idx || r.warn) && r.hint != "" {
+			hintStyle := m.styles.subtitle
+			if r.warn {
+				hintStyle = m.styles.badgeWarn
+			}
+			sb.WriteString(strings.Repeat(" ", labelCol+5) + hintStyle.Render(r.hint) + "\n")
 		}
 	}
 
@@ -1207,8 +1302,16 @@ func (m *modelWizard) viewCredentials() string {
 
 	sb.WriteString("\n")
 	preview, _ := RenderModelMarkdown(m.draft())
-	sb.WriteString(m.styles.subtitle.Render(fmt.Sprintf("Preview — ./models/%s.md:", strings.TrimSpace(m.localNameInput.Value()))) + "\n")
-	sb.WriteString(m.styles.activeBox.Width(max(40, m.frameWidth()-6)).Render(strings.TrimRight(preview, "\n")) + "\n\n")
+	previewLines := strings.Split(strings.TrimRight(preview, "\n"), "\n")
+	maxPreviewLines := max(3, m.height-18)
+	if len(previewLines) > maxPreviewLines {
+		omitted := len(previewLines) - maxPreviewLines + 1
+		previewLines = append(previewLines[:maxPreviewLines-1], fmt.Sprintf("... (%d more lines)", omitted))
+	}
+	previewBody := strings.Join(previewLines, "\n")
+	localName := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m.localNameInput.Value()), ".md"))
+	sb.WriteString(m.styles.subtitle.Render(fmt.Sprintf("Preview — ./models/%s.md:", localName)) + "\n")
+	sb.WriteString(m.styles.activeBox.Width(max(40, m.frameWidth()-6)).Render(previewBody) + "\n\n")
 
 	btn := "  [ Save model & enter Setup TUI ]"
 	if m.credFocus == 2 {
@@ -1234,7 +1337,7 @@ func RunSetupModelSelector(
 	if !isTTY {
 		return runLineSetupModelSelector(existing, in, out)
 	}
-	isDark := lipgloss.HasDarkBackground(os.Stdin, os.Stdout)
+	isDark := tui.DetectDarkBackgroundFromEnv()
 	wiz := newModelWizardWithTheme(ctx, rootDir, existing, client, apiURL, isDark)
 	prog := tea.NewProgram(
 		wiz,
@@ -1298,6 +1401,23 @@ func runLineSetupModelSelector(models []*config.ModelConfig, in io.Reader, out i
 		}
 	}
 	return nil, fmt.Errorf("invalid model selection %q", choice)
+}
+
+func (m *modelWizard) modelFileExists(localName string) bool {
+	norm := strings.Trim(filepath.ToSlash(strings.TrimSuffix(strings.TrimSpace(localName), ".md")), "/")
+	if norm == "" {
+		return false
+	}
+	for _, em := range m.existingModels {
+		if em.Name == norm {
+			return true
+		}
+	}
+	if m.rootDir == "" || strings.Contains(norm, "..") || strings.ContainsAny(norm, "\\\x00") {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(m.rootDir, "models", filepath.FromSlash(norm)+".md"))
+	return err == nil
 }
 
 func (m *modelWizard) renderScrollStatus(cursor, offset, end, total int) string {

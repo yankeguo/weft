@@ -45,15 +45,13 @@ func (p *Provider) Stream(ctx context.Context, req *llm.GenerateRequest, emit fu
 		return nil, fmt.Errorf("anthropic marshal request: %w", err)
 	}
 
-	headers := map[string]string{
+	defaults := map[string]string{
 		"anthropic-version": defaultAnthropicVersion,
 	}
-	for k, v := range req.Model.Headers {
-		headers[k] = v
-	}
 	if req.Model.APIKey != "" {
-		headers["x-api-key"] = req.Model.APIKey
+		defaults["x-api-key"] = req.Model.APIKey
 	}
+	headers := llm.BuildHeaders(defaults, req.Model.Headers)
 
 	baseURL := req.Model.EffectiveURL()
 	endpoint := baseURL + "/v1/messages"
@@ -65,7 +63,7 @@ func (p *Provider) Stream(ctx context.Context, req *llm.GenerateRequest, emit fu
 	if err != nil {
 		return nil, err
 	}
-	defer httpResp.Body.Close()
+	defer llm.DrainAndClose(httpResp.Body)
 
 	thinking := req.EffectiveThinking()
 	if !req.Model.Streaming {
@@ -114,6 +112,9 @@ func buildPayload(req *llm.GenerateRequest) map[string]any {
 			for _, part := range msg.Parts {
 				switch part.Type {
 				case llm.PartThinking:
+					if part.SignatureProvider != "" && part.SignatureProvider != config.ProviderAnthropic {
+						continue
+					}
 					if part.RedactedData != "" {
 						blocks = append(blocks, map[string]any{
 							"type": "redacted_thinking",
@@ -288,6 +289,7 @@ type blockAcc struct {
 	redactedData string
 	inputJSON    strings.Builder
 	startInput   json.RawMessage
+	stopped      bool
 }
 
 type anthropicUsage struct {
@@ -333,9 +335,10 @@ func (a *blockAcc) resolvedToolArgs() json.RawMessage {
 
 func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit func(llm.StreamEvent) error) (*llm.Response, error) {
 	var (
-		blocks     = make(map[int]*blockAcc)
-		usage      llm.Usage
-		stopReason string
+		blocks         = make(map[int]*blockAcc)
+		usage          llm.Usage
+		stopReason     string
+		sawMessageStop bool
 	)
 
 	err := llm.ReadSSE(ctx, r, func(ev llm.SSEEvent) error {
@@ -436,11 +439,17 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 			}
 			switch raw.Delta.Type {
 			case "text_delta":
+				if acc.blockType == "" {
+					acc.blockType = "text"
+				}
 				if raw.Delta.Text != "" {
 					acc.text.WriteString(raw.Delta.Text)
 					return emit(llm.StreamEvent{Type: llm.EventTextDelta, Text: raw.Delta.Text})
 				}
 			case "thinking_delta":
+				if acc.blockType == "" {
+					acc.blockType = "thinking"
+				}
 				if raw.Delta.Thinking != "" {
 					acc.thinking.WriteString(raw.Delta.Thinking)
 					if includeThoughts {
@@ -448,8 +457,14 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 					}
 				}
 			case "signature_delta":
+				if acc.blockType == "" {
+					acc.blockType = "thinking"
+				}
 				acc.signature.WriteString(raw.Delta.Signature)
 			case "input_json_delta":
+				if acc.blockType == "" {
+					acc.blockType = "tool_use"
+				}
 				if raw.Delta.PartialJSON != "" {
 					acc.inputJSON.WriteString(raw.Delta.PartialJSON)
 					return emit(llm.StreamEvent{
@@ -461,20 +476,29 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 				}
 			}
 		case "content_block_stop":
-			if acc, ok := blocks[raw.Index]; ok && acc.blockType == "tool_use" {
-				part := llm.ToolCallPart(acc.id, acc.name, acc.resolvedToolArgs())
-				return emit(llm.StreamEvent{
-					Type:       llm.EventToolCallDone,
-					ToolCallID: part.ToolCallID,
-					ToolName:   part.ToolName,
-					ToolCall:   &part,
-				})
+			if acc, ok := blocks[raw.Index]; ok {
+				acc.stopped = true
+				if acc.blockType == "tool_use" {
+					rawArgs := acc.resolvedToolArgs()
+					if !llm.IsValidJSONObject(rawArgs) {
+						return fmt.Errorf("anthropic: invalid JSON arguments for tool %q", acc.name)
+					}
+					part := llm.ToolCallPart(acc.id, acc.name, rawArgs)
+					return emit(llm.StreamEvent{
+						Type:       llm.EventToolCallDone,
+						ToolCallID: part.ToolCallID,
+						ToolName:   part.ToolName,
+						ToolCall:   &part,
+					})
+				}
 			}
 		case "message_delta":
 			if raw.Delta != nil && raw.Delta.StopReason != "" {
 				stopReason = raw.Delta.StopReason
 			}
 			mergeAnthropicUsage(&usage, raw.Usage)
+		case "message_stop":
+			sawMessageStop = true
 		case "error":
 			msg := "stream error"
 			if raw.Error != nil && raw.Error.Message != "" {
@@ -486,6 +510,9 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 	})
 	if err != nil {
 		return nil, err
+	}
+	if !sawMessageStop && stopReason == "" {
+		return nil, fmt.Errorf("anthropic: stream ended unexpectedly before completion")
 	}
 
 	indices := make([]int, 0, len(blocks))
@@ -500,23 +527,32 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 		switch acc.blockType {
 		case "thinking":
 			if acc.thinking.Len() > 0 || acc.signature.Len() > 0 {
-				parts = append(parts, llm.ThinkingPart(acc.thinking.String(), acc.signature.String()))
+				parts = append(parts, llm.ThinkingPartForProvider(acc.thinking.String(), acc.signature.String(), config.ProviderAnthropic))
 			}
 		case "redacted_thinking":
 			parts = append(parts, llm.ContentPart{
-				Type:         llm.PartThinking,
-				RedactedData: acc.redactedData,
+				Type:              llm.PartThinking,
+				SignatureProvider: config.ProviderAnthropic,
+				RedactedData:      acc.redactedData,
 			})
 		case "text":
 			if acc.text.Len() > 0 {
 				parts = append(parts, llm.TextPart(acc.text.String()))
 			}
 		case "tool_use":
-			parts = append(parts, llm.ToolCallPart(acc.id, acc.name, acc.resolvedToolArgs()))
+			if !acc.stopped {
+				return nil, fmt.Errorf("anthropic: stream ended before tool_use block %q completed", acc.name)
+			}
+			rawArgs := acc.resolvedToolArgs()
+			if !llm.IsValidJSONObject(rawArgs) {
+				return nil, fmt.Errorf("anthropic: truncated or invalid JSON arguments for tool %q", acc.name)
+			}
+			parts = append(parts, llm.ToolCallPart(acc.id, acc.name, rawArgs))
 		}
 	}
 
-	if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &usage}); err != nil {
+	u := usage
+	if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &u}); err != nil {
 		return nil, err
 	}
 	if err := emit(llm.StreamEvent{Type: llm.EventDone, StopReason: stopReason}); err != nil {
@@ -531,8 +567,13 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 
 func parseNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamEvent) error) (*llm.Response, error) {
 	var body struct {
+		Type       string `json:"type"`
 		StopReason string `json:"stop_reason"`
-		Content    []struct {
+		Error      *struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Content []struct {
 			Type      string          `json:"type"`
 			Text      string          `json:"text"`
 			Thinking  string          `json:"thinking"`
@@ -547,13 +588,23 @@ func parseNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamEvent
 	if err := json.NewDecoder(r).Decode(&body); err != nil {
 		return nil, fmt.Errorf("anthropic decode response: %w", err)
 	}
+	if body.Type == "error" || body.Error != nil {
+		msg := "API error"
+		if body.Error != nil && body.Error.Message != "" {
+			msg = body.Error.Message
+			if body.Error.Type != "" {
+				msg = body.Error.Type + ": " + msg
+			}
+		}
+		return nil, fmt.Errorf("anthropic: %s", msg)
+	}
 
 	var parts []llm.ContentPart
 	for _, blk := range body.Content {
 		switch blk.Type {
 		case "thinking":
 			if blk.Thinking != "" || blk.Signature != "" {
-				parts = append(parts, llm.ThinkingPart(blk.Thinking, blk.Signature))
+				parts = append(parts, llm.ThinkingPartForProvider(blk.Thinking, blk.Signature, config.ProviderAnthropic))
 			}
 			if includeThoughts && blk.Thinking != "" {
 				if err := emit(llm.StreamEvent{Type: llm.EventThinkingDelta, Thinking: blk.Thinking}); err != nil {
@@ -561,7 +612,11 @@ func parseNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamEvent
 				}
 			}
 		case "redacted_thinking":
-			parts = append(parts, llm.ContentPart{Type: llm.PartThinking, RedactedData: blk.Data})
+			parts = append(parts, llm.ContentPart{
+				Type:              llm.PartThinking,
+				SignatureProvider: config.ProviderAnthropic,
+				RedactedData:      blk.Data,
+			})
 		case "text":
 			if blk.Text != "" {
 				parts = append(parts, llm.TextPart(blk.Text))
@@ -583,7 +638,8 @@ func parseNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamEvent
 
 	var usage llm.Usage
 	mergeAnthropicUsage(&usage, &body.Usage)
-	if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &usage}); err != nil {
+	u := usage
+	if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &u}); err != nil {
 		return nil, err
 	}
 	if err := emit(llm.StreamEvent{Type: llm.EventDone, StopReason: body.StopReason}); err != nil {

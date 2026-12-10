@@ -31,12 +31,13 @@ Run all commands from a weft root directory (containing `./models`, `./agents`, 
 | `-s, --session <id\|last>` | — | Resume an existing session by ID or `last` / `latest`. |
 | `--thinking <effort>` | — | Override thinking effort (`none\|minimal\|low\|medium\|high\|xhigh\|max`). |
 | `--approval <mode>` | `WEFT_APPROVAL` | Mutating tool approval policy: `ask \| auto \| readonly`. |
-| `--isolation <mode>` | `WEFT_ISOLATION` | Linux multi-UID OS isolation mode: `auto` (default, activates automatically as Linux UID 0) \| `strict` (fail fast if unavailable) \| `off`. (`os.OpenRoot` workspace confinement and clean bash env always remain active.) |
-| — | `WEFT_BASH_ENV_PASS` | Optional comma-separated variable names or glob patterns (e.g. `GITHUB_TOKEN,JIRA_*`) explicitly passed to sandboxed `bash` commands (OS env > `./.env`; `WEFT_*` and sandbox-reserved keys are always blocked). Useful for skills requiring external service credentials. |
+| `--isolation <mode>` | `WEFT_ISOLATION` | Linux multi-UID OS isolation mode: `auto` (default, activates automatically as Linux UID 0) \| `strict` (fail fast if unavailable) \| `off`. Can also appear before the subcommand. (`os.OpenRoot` workspace confinement and clean bash env always remain active.) |
+| — | `WEFT_BASH_ENV_PASS` | Optional comma-separated variable names or glob patterns (e.g. `GITHUB_TOKEN,JIRA_*`) explicitly passed to sandboxed `bash` commands (OS env > `./.env`; `WEFT_*`, sandbox-reserved keys, and loader/shell injection vars are always blocked). Useful for skills requiring external service credentials. |
 | `-y, --yes` | — | Auto-approve all mutating tool calls (alias for `--approval auto`). |
+| `--no-tui` | — | (`weft` / `weft chat` only) Force plain line-oriented REPL even when attached to a TTY. |
 | `-i, --image <path>` | — | (`weft run` only) Attach a local image file (repeatable). |
-| `--output <text\|json>` | — | (`weft run` only) Emit human text or NDJSON event stream (`thinking_delta`, `text_delta`, `tool_start`, `tool_result`, `subagent_start`, `subagent_end`, `usage`, `turn_end`). |
-| — | `NO_COLOR` | Disables ANSI colors in non-TUI CLI outputs when non-empty. |
+| `--output <text\|json>` | — | (`weft run` only) Emit human text or NDJSON event stream (`session`, `thinking_delta`, `text_delta`, `tool_start`, `tool_result`, `subagent_start`, `subagent_end`, `usage`, `turn_end`, `error`). |
+| — | `NO_COLOR` | Disables ANSI colors in non-TUI CLI outputs when non-empty (also respects `TERM=dumb`). |
 
 ### Examples
 
@@ -60,31 +61,32 @@ weft sessions --all-users
 
 ## 2. Full-Screen Terminal TUI
 
-When stdin is a TTY, both `weft` (`chat`) and `weft setup` launch a shared full-screen Bubble Tea TUI featuring:
+When stdin and stdout are an interactive TTY (and `--no-tui` is not set), both `weft` (`chat`) and `weft setup` launch a shared full-screen Bubble Tea TUI featuring:
 
-- **Adaptive Dark/Light Theme**: Detects terminal background once at startup and styles Glamour Markdown (headings, tables, lists, blockquotes, and Chroma syntax-highlighted code blocks) without runtime OSC flicker.
+- **Adaptive Dark/Light Theme**: Infers initial dark/light polarity from the environment (`COLORFGBG`) and reacts automatically to terminal background updates, adapting both Glamour Markdown (headings, tables, lists, blockquotes, Chroma code blocks) and input field colors cleanly.
 - **Single-Line Status Header**: Displays mode badge (`CHAT` or orange `⚠ SETUP MODE`), active agent & bound model, capability pills (`vision`, `think:<effort>`), active user / setup indicator, and **real-time token counters** (`↑in ↓out`) that tick live across multi-turn tool calls.
 - **Scrollable Conversation Viewport**: Mouse wheel & keyboard scrolling with smart bottom-sticking, scroll percentage, and a `↓ New output (End)` indicator when scrolled up during generation.
 - **Collapsible Thinking & Timed Tool Cards**: Thinking blocks start collapsed with char count and elapsed time (`Ctrl+T` toggles expand/collapse); running tools and subagents show animated spinners and live durations.
-- **Inline Approval Cards**: Mutating tools render an inline confirmation card with syntax-tinted `edit_file` diff previews (`-` / `+`) while still allowing `PgUp`/`PgDn` scrolling to inspect context.
-- **Floating Command & Argument Autocomplete**: Typing `/` opens a scrollable 8-row popup for commands; typing `/agent `, `/thinking `, `/skill `, or `/resume ` pops up matching argument candidates.
+- **Inline Approval Cards**: Mutating tools render an inline confirmation card with balanced, syntax-tinted `edit_file` diff previews (`-` / `+`), expandable details (`e`), high-contrast danger styling for `bash` (requiring explicit `y` instead of bare `Enter`), and `↑`/`↓`/`PgUp`/`PgDn` scrolling to inspect context.
+- **Floating Command & Argument Autocomplete**: Typing `/` opens a scrollable 8-row popup for commands; typing `/agent `, `/thinking `, `/skill `, `/resume `, or `/image ` pops up matching argument candidates.
 
 ### Keyboard Shortcuts
 
 | Key | Action |
 | --- | --- |
 | `Enter` | Send message (or execute/fill selected popup completion) |
-| `Ctrl+J` / `Alt+Enter` | Insert newline in multi-line input (auto-grows up to 6 lines) |
+| `Shift+Enter` / `Ctrl+J` / `Alt+Enter` | Insert newline in multi-line input (auto-grows up to 6 visible lines; unlimited total lines) |
 | `Tab` | Complete highlighted slash command or argument |
-| `↑` / `↓` | Navigate autocomplete popup, browse prompt history, or scroll viewport while busy |
+| `↑` / `↓` | Navigate autocomplete popup, browse prompt history (from first/last line of input), or scroll viewport while busy / in approval |
 | `Ctrl+T` | Expand / collapse thinking blocks |
-| `PgUp` / `PgDn` / `Ctrl+U` / Mouse Wheel | Scroll conversation viewport (also works while an approval card is open) |
+| `PgUp` / `PgDn` / Mouse Wheel | Scroll conversation viewport (also works while an approval card is open) |
+| `Ctrl+U` | Scroll half-page up when input is empty (or delete to start of line while editing) |
 | `Home` / `End` | Jump to top / bottom of conversation (when input is empty) |
 | `Ctrl+L` | Jump to bottom and redraw |
 | `Esc` / `Ctrl+C` | Interrupt active turn, close popup, clear draft input, or press `Ctrl+C` twice to quit |
-| `Ctrl+D` | Quit when idle with empty input (otherwise half-page down) |
+| `Ctrl+D` | Quit when idle with empty input (or half-page down while busy / in approval) |
 
-**Inside an inline approval card**: `y` / `Enter` allow once · `a` always allow tool for this session · `n` / `Esc` deny · `PgUp`/`PgDn` scroll context.
+**Inside an inline approval card**: `y` allow once (`Enter` also confirms non-`bash` tools; `bash` requires explicit `y`) · `a` always allow tool for this session · `n` / `Esc` deny · `e` expand/collapse detail · `↑`/`↓`/`PgUp`/`PgDn`/`Ctrl+U`/`Ctrl+D` scroll context.
 
 ---
 
@@ -98,8 +100,9 @@ When stdin is a TTY, both `weft` (`chat`) and `weft setup` launch a shared full-
 | `/thinking [effort]` | Inspect or dynamically override thinking effort (`none\|minimal\|low\|medium\|high\|xhigh\|max`). |
 | `/skills` | List skills permitted for the active agent. |
 | `/skill <name> [prompt]` | Load a skill into the turn and optionally send a prompt immediately. |
-| `/mcp` | List configured MCP servers and their active status for the current agent. |
-| `/image <path> [prompt]` | Attach a local image (sends immediately if prompt is provided, else queues for next message). |
+| `/tools` | List built-in and connected MCP tools permitted for the active agent. |
+| `/mcp` | List configured MCP servers and their live connection status (`connected`, `idle`, `disabled`, `not allowed`) and tool counts. |
+| `/image <path> [prompt] \| clear` | Attach a local image (sends immediately if prompt is provided, else queues for next message), or `clear` queued attachments. |
 | `/reload` | Hot-reload `./models`, `./agents`, `./skills`, `./mcp_servers`, and `./.env` from the startup weft root. |
 | `/user` | Show root dir, active user, workspace, session directory, and asset count. |
 | `/sessions` | List saved sessions for the current user. |

@@ -254,6 +254,7 @@ type ModelConfig struct {
 	RawAPIKey      string
 	MissingEnvVars []string
 	Headers        map[string]string
+	RawHeaders     map[string]string
 	Timeout        time.Duration
 	Default        bool
 	Vision         bool
@@ -331,11 +332,19 @@ func (m *ModelConfig) EffectiveThinking(override *ThinkingConfig) ThinkingConfig
 	res := m.Thinking
 	res.Explicit = true
 	res.Enabled = override.Enabled
-	if override.Effort != "" {
+	if override.Effort != "" && override.BudgetTokens == 0 {
 		res.Effort = override.Effort
-	}
-	if override.BudgetTokens > 0 {
+		res.BudgetTokens = 0
+	} else if override.BudgetTokens > 0 && override.Effort == "" {
 		res.BudgetTokens = override.BudgetTokens
+		res.Effort = ""
+	} else {
+		if override.Effort != "" {
+			res.Effort = override.Effort
+		}
+		if override.BudgetTokens > 0 {
+			res.BudgetTokens = override.BudgetTokens
+		}
 	}
 	if override.IncludeThoughts != nil {
 		res.IncludeThoughts = override.IncludeThoughts
@@ -454,11 +463,13 @@ type MCPServerConfig struct {
 	Enabled         bool              // default true
 	Timeout         time.Duration     // default 60s
 	Command         string            // stdio executable
-	Args            []string          // stdio arguments
+	Args            []string          // stdio arguments (expanded)
+	RawArgs         []string          // stdio arguments (raw, for safe display/validation)
 	Env             map[string]string // stdio environment variables (expanded)
 	RawEnv          map[string]string // stdio environment variables (raw, for validation/masking)
 	WorkDir         string            // optional stdio working directory
 	URL             string            // sse | streamable-http endpoint URL (expanded)
+	RawURL          string            // sse | streamable-http endpoint URL (raw, for safe display/validation)
 	Headers         map[string]string // sse | streamable-http HTTP headers (expanded)
 	RawHeaders      map[string]string // sse | streamable-http HTTP headers (raw, for validation/masking)
 	Tools           []string          // optional remote tool allowlist (empty or ["*"] = all)
@@ -514,18 +525,66 @@ func (m *MCPServerConfig) AllowsTool(remoteName string) bool {
 	return matchAnyToolPattern(m.Tools, remoteName)
 }
 
-// TargetSummary returns a concise human-readable command or URL summary for CLI tables.
+// TargetSummary returns a concise secret-safe command or URL summary for CLI tables.
 func (m *MCPServerConfig) TargetSummary() string {
 	if m == nil {
 		return ""
 	}
 	if m.Transport == MCPTransportStdio {
-		if len(m.Args) == 0 {
+		args := m.DisplayArgs()
+		if len(args) == 0 {
 			return m.Command
 		}
-		return m.Command + " " + strings.Join(m.Args, " ")
+		return m.Command + " " + strings.Join(args, " ")
 	}
-	return m.URL
+	return m.DisplayURL()
+}
+
+// DisplayURL returns a secret-safe representation of the server URL (preferring RawURL
+// when it contains ${VAR} interpolation, otherwise redacting userinfo and sensitive query params).
+func (m *MCPServerConfig) DisplayURL() string {
+	if m == nil {
+		return ""
+	}
+	if strings.Contains(m.RawURL, "${") {
+		return m.RawURL
+	}
+	return RedactURL(m.URL)
+}
+
+// DisplayArgs returns stdio arguments suitable for terminal display without expanding ${VAR} secrets.
+func (m *MCPServerConfig) DisplayArgs() []string {
+	if m == nil {
+		return nil
+	}
+	if len(m.RawArgs) == len(m.Args) && len(m.RawArgs) > 0 {
+		out := make([]string, len(m.RawArgs))
+		for i, raw := range m.RawArgs {
+			if strings.Contains(raw, "${") {
+				out[i] = raw
+			} else {
+				out[i] = m.Args[i]
+			}
+		}
+		return out
+	}
+	return m.Args
+}
+
+// RedactURL strips userinfo passwords and query string values from URLs for safe logging/display.
+func RedactURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	if u.RawQuery != "" {
+		u.RawQuery = "REDACTED"
+	}
+	return u.Redacted()
 }
 
 // Diagnostic represents a configuration validation error or warning.
@@ -723,12 +782,63 @@ func (r *Registry) Validate() []Diagnostic {
 				Message:  fmt.Sprintf("model %q has unsupported provider %q (expected openai|openai-responses|anthropic|gemini)", name, m.Provider),
 			})
 		}
+		if rawU := strings.TrimSpace(m.URL); rawU != "" {
+			if u, err := url.Parse(rawU); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     m.SourcePath,
+					Message:  fmt.Sprintf("model %q has invalid url %q (expected http(s) URL)", name, RedactURL(rawU)),
+				})
+			}
+		}
+		if m.MaxTokens < 0 {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     m.SourcePath,
+				Message:  fmt.Sprintf("model %q has negative max_tokens (%d)", name, m.MaxTokens),
+			})
+		}
+		if m.ContextWindow < 0 {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     m.SourcePath,
+				Message:  fmt.Sprintf("model %q has negative context_window (%d)", name, m.ContextWindow),
+			})
+		}
+		if m.Temperature != nil && (*m.Temperature < 0 || *m.Temperature > 2) {
+			diags = append(diags, Diagnostic{
+				Severity: "warning",
+				File:     m.SourcePath,
+				Message:  fmt.Sprintf("model %q has unusual temperature (%g; expected 0..2)", name, *m.Temperature),
+			})
+		}
+		if m.TopP != nil && (*m.TopP < 0 || *m.TopP > 1) {
+			diags = append(diags, Diagnostic{
+				Severity: "warning",
+				File:     m.SourcePath,
+				Message:  fmt.Sprintf("model %q has invalid top_p (%g; expected 0..1)", name, *m.TopP),
+			})
+		}
 		if looksLikeHardcodedSecret(m.RawAPIKey) {
 			diags = append(diags, Diagnostic{
 				Severity: "warning",
 				File:     m.SourcePath,
 				Message:  fmt.Sprintf("model %q appears to contain a hardcoded api_key; use ${ENV_VAR} and store secrets in ./.env", name),
 			})
+		}
+		mHeaderKeys := make([]string, 0, len(m.RawHeaders))
+		for k := range m.RawHeaders {
+			mHeaderKeys = append(mHeaderKeys, k)
+		}
+		slices.Sort(mHeaderKeys)
+		for _, k := range mHeaderKeys {
+			if looksLikeHardcodedSecret(m.RawHeaders[k]) {
+				diags = append(diags, Diagnostic{
+					Severity: "warning",
+					File:     m.SourcePath,
+					Message:  fmt.Sprintf("model %q header %q appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name, k),
+				})
+			}
 		}
 		for _, envVar := range m.MissingEnvVars {
 			diags = append(diags, Diagnostic{
@@ -794,8 +904,23 @@ func (r *Registry) Validate() []Diagnostic {
 				Message:  fmt.Sprintf("agent %q has negative max_turns (%d)", name, ag.MaxTurns),
 			})
 		}
+		if ag.Thinking != nil && ag.Thinking.BudgetTokens < 0 {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     ag.SourcePath,
+				Message:  fmt.Sprintf("agent %q has negative thinking.budget_tokens (%d)", name, ag.Thinking.BudgetTokens),
+			})
+		}
 		for _, tname := range ag.Tools {
-			if !builtinToolNames[tname] && !strings.HasPrefix(tname, "mcp__") {
+			if _, err := path.Match(tname, ""); err != nil {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ag.SourcePath,
+					Message:  fmt.Sprintf("agent %q has invalid glob pattern %q in tools: %v", name, tname, err),
+				})
+				continue
+			}
+			if !matchesKnownToolPattern(tname) {
 				diags = append(diags, Diagnostic{
 					Severity: "warning",
 					File:     ag.SourcePath,
@@ -804,7 +929,15 @@ func (r *Registry) Validate() []Diagnostic {
 			}
 		}
 		for _, tname := range ag.DisallowedTools {
-			if !builtinToolNames[tname] && !strings.HasPrefix(tname, "mcp__") {
+			if _, err := path.Match(tname, ""); err != nil {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ag.SourcePath,
+					Message:  fmt.Sprintf("agent %q has invalid glob pattern %q in disallowed_tools: %v", name, tname, err),
+				})
+				continue
+			}
+			if !matchesKnownToolPattern(tname) {
 				diags = append(diags, Diagnostic{
 					Severity: "warning",
 					File:     ag.SourcePath,
@@ -924,6 +1057,34 @@ func (r *Registry) Validate() []Diagnostic {
 				Message:  fmt.Sprintf("mcp_server %q has invalid scope %q (expected user|session)", name, srv.Scope),
 			})
 		}
+		for _, pat := range srv.Tools {
+			if _, err := path.Match(pat, ""); err != nil {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     srv.SourcePath,
+					Message:  fmt.Sprintf("mcp_server %q has invalid glob pattern %q in tools: %v", name, pat, err),
+				})
+			}
+		}
+		for _, pat := range srv.DisallowedTools {
+			if _, err := path.Match(pat, ""); err != nil {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     srv.SourcePath,
+					Message:  fmt.Sprintf("mcp_server %q has invalid glob pattern %q in disallowed_tools: %v", name, pat, err),
+				})
+			}
+		}
+		for _, arg := range srv.RawArgs {
+			if looksLikeHardcodedSecret(arg) {
+				diags = append(diags, Diagnostic{
+					Severity: "warning",
+					File:     srv.SourcePath,
+					Message:  fmt.Sprintf("mcp_server %q args appear to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name),
+				})
+				break
+			}
+		}
 		headerKeys := make([]string, 0, len(srv.RawHeaders))
 		for k := range srv.RawHeaders {
 			headerKeys = append(headerKeys, k)
@@ -964,12 +1125,34 @@ func (r *Registry) Validate() []Diagnostic {
 	return diags
 }
 
+func matchesKnownToolPattern(pat string) bool {
+	if builtinToolNames[pat] || strings.HasPrefix(pat, "mcp__") {
+		return true
+	}
+	if strings.ContainsAny(pat, "*?[") {
+		for known := range builtinToolNames {
+			if known == "*" {
+				continue
+			}
+			if matched, err := path.Match(pat, known); err == nil && matched {
+				return true
+			}
+		}
+		if matched, err := path.Match(pat, "mcp__server__tool"); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
 func looksLikeHardcodedSecret(raw string) bool {
 	s := strings.TrimSpace(raw)
 	if s == "" || strings.Contains(s, "${") {
 		return false
 	}
-	for _, prefix := range []string{"sk-", "AIza", "xai-", "gsk_", "ghp_", "Bearer "} {
+	for _, prefix := range []string{
+		"sk-", "AIza", "xai-", "gsk_", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "Bearer ", "Basic ",
+	} {
 		if strings.HasPrefix(s, prefix) {
 			return true
 		}

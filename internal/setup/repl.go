@@ -20,6 +20,7 @@ import (
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
+	"github.com/yankeguo/weft/internal/sandbox"
 	"github.com/yankeguo/weft/internal/tools"
 	"github.com/yankeguo/weft/internal/tui"
 	"github.com/yankeguo/weft/internal/ui"
@@ -58,11 +59,11 @@ type setupState struct {
 }
 
 // Run executes the complete `weft setup` lifecycle in opts.RootDir:
-// 1. Ensure models/, agents/, skills/, mcp_servers/ exist; populate starter placeholders (excluding models/) if all are empty.
-// 2. Always show the unified model selector (default models pinned first, plus "+ Configure a new model (models.dev wizard)").
-// 3. Validate the weft directory and display all discovered issues before entering the Setup TUI/REPL.
-// 4. Enter Setup TUI (full-screen Bubble Tea + Glamour on TTY; clean scanner REPL on non-TTY) directly on RootDir
-//    with only the embedded weft-setup-guide skill loaded (supporting /fix and /check).
+//  1. Ensure models/, agents/, skills/, mcp_servers/ exist; populate starter placeholders (excluding models/) if all are empty.
+//  2. Always show the unified model selector (default models pinned first, plus "+ Configure a new model (models.dev wizard)").
+//  3. Validate the weft directory and display all discovered issues before entering the Setup TUI/REPL.
+//  4. Enter Setup TUI (full-screen Bubble Tea + Glamour on TTY; clean scanner REPL on non-TTY) directly on RootDir
+//     with only the embedded weft-setup-guide skill loaded (supporting /fix and /check).
 func Run(ctx context.Context, opts Options) error {
 	rootDir := opts.RootDir
 	if strings.TrimSpace(rootDir) == "" {
@@ -186,6 +187,7 @@ func Run(ctx context.Context, opts Options) error {
 		approver = ui.NewTerminalApprover(opts.Stdin, opts.Stdout)
 	}
 
+	useColor := opts.IsTTY && os.Getenv("NO_COLOR") == "" && !strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb")
 	st := &setupState{
 		opts:         opts,
 		rootDir:      rootDir,
@@ -196,7 +198,7 @@ func Run(ctx context.Context, opts Options) error {
 		setupSkill:   setupSkill,
 		systemPrompt: composeSetupSystemPrompt(rootDir, activeModel, setupSkill),
 		approver:     approver,
-		renderer:     ui.NewTerminalRenderer(opts.Stdout, opts.Stdout, true),
+		renderer:     ui.NewTerminalRenderer(opts.Stdout, opts.Stdout, useColor),
 		bootResult:   boot,
 		savedModel:   savedModel,
 		savedEnvVar:  savedEnvVar,
@@ -239,13 +241,31 @@ func (st *setupState) printBanner(skill *config.SkillConfig) {
 	fmt.Fprintln(st.opts.Stdout, "Type /help for commands (/check to validate, /fix to auto-resolve issues), Ctrl+D or /exit to quit.")
 }
 
+func (st *setupState) collectDiagnostics(reg *config.Registry) []config.Diagnostic {
+	diags := reg.Validate()
+	_, invalidPatterns, hasCatchAll := sandbox.ValidateBashEnvPass(st.rootDir)
+	for _, pat := range invalidPatterns {
+		diags = append(diags, config.Diagnostic{
+			Severity: "error",
+			Message:  fmt.Sprintf("WEFT_BASH_ENV_PASS contains invalid glob pattern %q", pat),
+		})
+	}
+	if hasCatchAll {
+		diags = append(diags, config.Diagnostic{
+			Severity: "warning",
+			Message:  "WEFT_BASH_ENV_PASS contains catch-all pattern \"*\", which exposes non-reserved environment variables to bash subprocesses",
+		})
+	}
+	return diags
+}
+
 func (st *setupState) printPreREPLDiagnostics() {
 	reg, err := config.Load(st.rootDir)
 	if err != nil {
 		fmt.Fprintf(st.opts.Stderr, "Config check failed: %v\n\n", err)
 		return
 	}
-	diags := reg.Validate()
+	diags := st.collectDiagnostics(reg)
 	if len(diags) == 0 {
 		fmt.Fprintln(st.opts.Stdout, "Config check: OK (no issues found)")
 		fmt.Fprintln(st.opts.Stdout)
@@ -330,7 +350,7 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 		if err != nil {
 			return false, err
 		}
-		diags := reg.Validate()
+		diags := st.collectDiagnostics(reg)
 		if len(diags) == 0 {
 			fmt.Fprintln(st.opts.Stdout, "No configuration issues found — everything passes validation.")
 			return false, nil
@@ -345,7 +365,7 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 		fmt.Fprintf(st.opts.Stdout, "Root dir:   %s\n", reg.RootDir)
 		fmt.Fprintf(st.opts.Stdout, "Discovered: %d model(s), %d agent(s), %d skill(s), %d mcp server(s)\n",
 			len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers))
-		diags := reg.Validate()
+		diags := st.collectDiagnostics(reg)
 		if len(diags) == 0 {
 			fmt.Fprintln(st.opts.Stdout, "Status: OK (no errors or warnings)")
 			return false, nil
@@ -499,8 +519,8 @@ func (st *setupState) executeTurn(ctx context.Context, text string) error {
 		UserParts:            []llm.ContentPart{llm.TextPart(text)},
 	})
 	if err != nil {
+		st.renderer.Reset()
 		if errors.Is(err, context.Canceled) {
-			st.renderer.Reset()
 			fmt.Fprintln(st.opts.Stdout, "[Interrupted]")
 			return nil
 		}
@@ -508,6 +528,7 @@ func (st *setupState) executeTurn(ctx context.Context, text string) error {
 	}
 	st.history = res.Messages
 	st.usage.Add(res.Usage)
+	st.refreshActiveModel()
 	return nil
 }
 
@@ -589,8 +610,14 @@ func (c *setupTUIController) InitialBlocks() []tui.Block {
 		},
 	}
 
-	if reg, err := config.Load(c.st.rootDir); err == nil {
-		diags := reg.Validate()
+	if reg, err := config.Load(c.st.rootDir); err != nil {
+		blocks = append(blocks, tui.Block{
+			Kind:    tui.BlockNotice,
+			IsError: true,
+			Body:    fmt.Sprintf("Config check failed: %v", err),
+		})
+	} else {
+		diags := c.st.collectDiagnostics(reg)
 		if len(diags) == 0 {
 			blocks = append(blocks, tui.Block{
 				Kind:      tui.BlockNotice,
@@ -647,7 +674,7 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 			}
 			fmt.Fprintf(&sb, "| `%s` | %s |\n", name, sc.Description)
 		}
-		sb.WriteString("\n**Shortcuts**: `Enter` send · `Ctrl+J` / `Alt+Enter` newline · `Ctrl+T` toggle thinking · `PgUp/PgDn` or mouse wheel scroll · `Esc`/`Ctrl+C` interrupt · `Ctrl+D` quit")
+		sb.WriteString("\n**Shortcuts**: `Enter` send · `Shift+Enter` / `Ctrl+J` / `Alt+Enter` newline · `Ctrl+T` toggle thinking · `PgUp/PgDn` or mouse wheel scroll · `Ctrl+L` jump to bottom · `Esc`/`Ctrl+C` interrupt · `Ctrl+D` quit")
 		return tui.CommandResult{Output: sb.String()}
 
 	case "/fix":
@@ -655,7 +682,7 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 		if err != nil {
 			return tui.CommandResult{Output: err.Error(), IsError: true}
 		}
-		diags := reg.Validate()
+		diags := c.st.collectDiagnostics(reg)
 		if len(diags) == 0 {
 			return tui.CommandResult{Output: "No configuration issues found — everything passes validation."}
 		}
@@ -673,7 +700,7 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 		if err != nil {
 			return tui.CommandResult{Output: err.Error(), IsError: true}
 		}
-		diags := reg.Validate()
+		diags := c.st.collectDiagnostics(reg)
 		summary := fmt.Sprintf("Discovered %d model(s), %d agent(s), %d skill(s), %d mcp server(s).",
 			len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers))
 		if len(diags) == 0 {
@@ -702,7 +729,8 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 			if m.Default {
 				name += " *"
 			}
-			fmt.Fprintf(&sb, "| `%s` | %s | `%s` | %v | `%s` |\n", name, m.Provider, m.EffectiveModelID(), m.Vision, m.MaskedAPIKey())
+			fmt.Fprintf(&sb, "| %s | %s | %s | %v | %s |\n",
+				escapeSetupMDCodeCell(name), escapeSetupMDCell(m.Provider), escapeSetupMDCodeCell(m.EffectiveModelID()), m.Vision, escapeSetupMDCodeCell(m.MaskedAPIKey()))
 		}
 		return tui.CommandResult{Output: sb.String()}
 
@@ -733,7 +761,7 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 					ms = "*(missing default model)*"
 				}
 			}
-			fmt.Fprintf(&sb, "| `%s` | %s | %s |\n", name, ms, ag.Description)
+			fmt.Fprintf(&sb, "| %s | %s | %s |\n", escapeSetupMDCodeCell(name), escapeSetupMDCell(ms), escapeSetupMDCell(ag.Description))
 		}
 		return tui.CommandResult{Output: sb.String()}
 
@@ -750,7 +778,7 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 		sb.WriteString("| Name | Files | Description |\n| --- | --- | --- |\n")
 		for _, n := range names {
 			sk := reg.Skills[n]
-			fmt.Fprintf(&sb, "| `%s` | %d | %s |\n", sk.Name, len(sk.Files), sk.Description)
+			fmt.Fprintf(&sb, "| %s | %d | %s |\n", escapeSetupMDCodeCell(sk.Name), len(sk.Files), escapeSetupMDCell(sk.Description))
 		}
 		return tui.CommandResult{Output: sb.String()}
 
@@ -767,8 +795,8 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 		sb.WriteString("| Name | Transport | Scope | Enabled | Approval | Target |\n| --- | --- | --- | --- | --- | --- |\n")
 		for _, n := range names {
 			srv := reg.MCPServers[n]
-			fmt.Fprintf(&sb, "| `%s` | `%s` | `%s` | `%v` | `%s` | `%s` |\n",
-				srv.Name, srv.Transport, srv.EffectiveScope(), srv.Enabled, srv.EffectiveApproval(), srv.TargetSummary())
+			fmt.Fprintf(&sb, "| %s | `%s` | `%s` | `%v` | `%s` | %s |\n",
+				escapeSetupMDCodeCell(srv.Name), srv.Transport, srv.EffectiveScope(), srv.Enabled, srv.EffectiveApproval(), escapeSetupMDCodeCell(srv.TargetSummary()))
 		}
 		return tui.CommandResult{Output: sb.String()}
 
@@ -821,6 +849,38 @@ func (c *setupTUIController) RunTurn(ctx context.Context, text string, obs agent
 	c.st.mu.Lock()
 	c.st.history = res.Messages
 	c.st.usage.Add(res.Usage)
+	c.st.refreshActiveModel()
 	c.st.mu.Unlock()
 	return nil
+}
+
+func escapeSetupMDCell(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "|", `\|`)
+	return strings.TrimSpace(s)
+}
+
+func escapeSetupMDCodeCell(s string) string {
+	s = escapeSetupMDCell(s)
+	if s == "" {
+		return ""
+	}
+	maxRun, run := 0, 0
+	for _, r := range s {
+		if r == '`' {
+			run++
+			if run > maxRun {
+				maxRun = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	fence := strings.Repeat("`", maxRun+1)
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") || strings.HasPrefix(s, " ") || strings.HasSuffix(s, " ") {
+		return fence + " " + s + " " + fence
+	}
+	return fence + s + fence
 }

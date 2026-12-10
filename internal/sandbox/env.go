@@ -59,6 +59,55 @@ var reservedSandboxEnvKeys = map[string]bool{
 	"XDG_DATA_HOME":   true,
 }
 
+// blockedBashEnvKeys are dangerous dynamic-linker or shell-startup variables that
+// are never forwarded through WEFT_BASH_ENV_PASS.
+var blockedBashEnvKeys = map[string]bool{
+	"LD_PRELOAD":            true,
+	"LD_LIBRARY_PATH":       true,
+	"LD_AUDIT":              true,
+	"LD_DEBUG":              true,
+	"DYLD_INSERT_LIBRARIES": true,
+	"DYLD_LIBRARY_PATH":     true,
+	"DYLD_FRAMEWORK_PATH":   true,
+	"ENV":                   true,
+	"BASH_ENV":              true,
+	"IFS":                   true,
+	"CDPATH":                true,
+	"GCONV_PATH":            true,
+}
+
+// ValidateBashEnvPass checks WEFT_BASH_ENV_PASS (OS env > <rootDir>/.env) for
+// malformed glob patterns or overly broad catch-all wildcards ("*").
+func ValidateBashEnvPass(rootDir string) (spec string, invalidPatterns []string, hasCatchAll bool) {
+	var dotEnv map[string]string
+	if strings.TrimSpace(rootDir) != "" {
+		if loaded, err := dotenv.LoadFile(filepath.Join(rootDir, ".env")); err == nil {
+			dotEnv = loaded
+		}
+	}
+	if v, ok := os.LookupEnv(EnvBashPass); ok {
+		spec = strings.TrimSpace(v)
+	} else if dotEnv != nil {
+		spec = strings.TrimSpace(dotEnv[EnvBashPass])
+	}
+	if spec == "" {
+		return "", nil, false
+	}
+	for _, item := range strings.Split(spec, ",") {
+		pat := strings.TrimSpace(item)
+		if pat == "" {
+			continue
+		}
+		if pat == "*" {
+			hasCatchAll = true
+		}
+		if _, err := path.Match(pat, ""); err != nil {
+			invalidPatterns = append(invalidPatterns, pat)
+		}
+	}
+	return spec, invalidPatterns, hasCatchAll
+}
+
 const defaultSafePath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 // ResolveBashEnvPass evaluates WEFT_BASH_ENV_PASS (OS env taking precedence over
@@ -122,7 +171,7 @@ func ResolveBashEnvPass(rootDir string) (spec string, keys []string, values map[
 }
 
 func isPassableCandidate(key string) bool {
-	if key == "" || reservedSandboxEnvKeys[key] || strings.HasPrefix(key, "WEFT_") {
+	if key == "" || reservedSandboxEnvKeys[key] || blockedBashEnvKeys[key] || strings.HasPrefix(key, "WEFT_") {
 		return false
 	}
 	return true
@@ -228,6 +277,11 @@ func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 			continue
 		}
 		if val, ok := os.LookupEnv(key); ok {
+			if uidActive && (key == "GOPATH" || key == "PYTHONPATH" || key == "VIRTUAL_ENV") {
+				if val == "/root" || strings.HasPrefix(val, "/root/") {
+					continue
+				}
+			}
 			env = append(env, key+"="+val)
 			seen[key] = true
 		}

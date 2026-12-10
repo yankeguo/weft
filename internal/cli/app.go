@@ -219,6 +219,16 @@ func consumeLeadingFlag(base *commonFlags, args []string) (int, bool) {
 		}
 		base.User = args[1]
 		return 2, true
+	case "--isolation":
+		if hasEq {
+			base.Isolation = val
+			return 1, true
+		}
+		if len(args) < 2 {
+			return 0, false
+		}
+		base.Isolation = args[1]
+		return 2, true
 	default:
 		return 0, false
 	}
@@ -249,12 +259,13 @@ Usage:
   weft sessions [list|show|delete]  Manage persisted sessions under ./data/users/<user>/sessions/
 
 Common Flags:
-  -u, --user <name>        User identity for session/workspace isolation (default: cli, env: WEFT_USER)
-  -a, --agent <name>       Agent name from ./agents/ (default: agent with default: true)
-  -s, --session <id|last>  Resume an existing session
+  -u, --user <name>         User identity for session/workspace isolation (default: cli, env: WEFT_USER)
+  -a, --agent <name>        Agent name from ./agents/ (default: agent with default: true)
+  -s, --session <id|last>   Resume an existing session
       --thinking <effort>   Override thinking effort (none|minimal|low|medium|high|xhigh|max)
       --approval <mode>     Tool approval policy: ask | auto | readonly (env: WEFT_APPROVAL)
       --isolation <mode>    User isolation mode: auto | strict | off (env: WEFT_ISOLATION)
+      --no-tui              Force plain line-mode REPL instead of full-screen TUI (chat only)
   -y, --yes                 Auto-approve all mutating tool calls
 
 Environment Variables:

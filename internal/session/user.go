@@ -94,11 +94,14 @@ func ResolveUserContext(rootDir, user string) (*UserContext, error) {
 	}
 
 	meta := UserMeta{User: user}
-	if loaded, err := LoadUserMeta(userDir); err == nil {
+	loaded, err := LoadUserMeta(userDir)
+	if err == nil {
 		meta = loaded
 		if meta.User == "" {
 			meta.User = user
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 
 	return &UserContext{
@@ -125,7 +128,7 @@ func LoadUserMeta(userDir string) (UserMeta, error) {
 	return meta, nil
 }
 
-// SaveUserMeta persists data/users/<user>/user.yaml.
+// SaveUserMeta atomically persists data/users/<user>/user.yaml.
 func SaveUserMeta(userDir string, meta UserMeta) error {
 	if err := os.MkdirAll(userDir, 0o711); err != nil {
 		return err
@@ -135,7 +138,35 @@ func SaveUserMeta(userDir string, meta UserMeta) error {
 		return err
 	}
 	path := filepath.Join(userDir, "user.yaml")
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
+	tmp, err := os.CreateTemp(userDir, ".user.yaml-*")
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return fmt.Errorf("write %s: %w", path, err)
+		}
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
 		if errors.Is(err, os.ErrPermission) {
 			return fmt.Errorf("write %s: %w", path, err)
 		}

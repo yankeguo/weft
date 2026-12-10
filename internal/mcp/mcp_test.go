@@ -600,12 +600,12 @@ func TestExposedToolNameSanitizationAndLength(t *testing.T) {
 
 func TestManagerScopeUserVsSession(t *testing.T) {
 	var (
-		userInits    atomic.Int32
-		userDeletes  atomic.Int32
-		sessInits    atomic.Int32
-		sessDeletes  atomic.Int32
-		sessCounter  atomic.Int32
-		deletedSids  sync.Map
+		userInits   atomic.Int32
+		userDeletes atomic.Int32
+		sessInits   atomic.Int32
+		sessDeletes atomic.Int32
+		sessCounter atomic.Int32
+		deletedSids sync.Map
 	)
 
 	makeServer := func(inits, deletes *atomic.Int32, prefix string) *httptest.Server {
@@ -734,5 +734,126 @@ func TestManagerScopeUserVsSession(t *testing.T) {
 	}
 	if userDeletes.Load() != 1 || sessDeletes.Load() != 3 {
 		t.Fatalf("expected all clients closed on mgr.Close, got userDeletes=%d sessDeletes=%d", userDeletes.Load(), sessDeletes.Load())
+	}
+}
+
+func TestMCPSessionExpiryReconnectAndToolSafety(t *testing.T) {
+	var inits atomic.Int32
+	var failNextCall atomic.Bool
+	var capturedBigID string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		dec := json.NewDecoder(r.Body)
+		dec.UseNumber()
+		_ = dec.Decode(&req)
+		if req.Method == "notifications/initialized" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			n := inits.Add(1)
+			w.Header().Set("Mcp-Session-Id", fmt.Sprintf("sid-%d", n))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-06-18",
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]any{"name": "expiring", "version": "1.0"},
+				},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{{
+						"name":        "echo_big",
+						"description": "Echo big output",
+						"inputSchema": map[string]any{"type": "object"},
+					}},
+				},
+			})
+		case "tools/call":
+			if failNextCall.Swap(false) {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`session expired`))
+				return
+			}
+			if args, ok := req.Params["arguments"].(map[string]any); ok {
+				if idNum, ok := args["big_id"].(json.Number); ok {
+					capturedBigID = idNum.String()
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{
+						{"type": "text", "text": strings.Repeat("你", 30000)},
+						{"type": "image", "mimeType": "image/svg+xml", "data": "PHN2Zz48L3N2Zz4="},
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &config.MCPServerConfig{
+		Name:      "exp",
+		Transport: config.MCPTransportStreamableHTTP,
+		Enabled:   true,
+		URL:       srv.URL,
+	}
+	mgr := NewManager(srv.Client(), "test")
+	defer mgr.Close()
+
+	ctx := context.Background()
+	wd := t.TempDir()
+	mcpTools, _, err := mgr.PrepareTools(ctx, []*config.MCPServerConfig{cfg}, nil, "u1", "s1", wd)
+	if err != nil || len(mcpTools) != 1 {
+		t.Fatalf("PrepareTools failed: err=%v len=%d", err, len(mcpTools))
+	}
+
+	// Non-object JSON arguments rejected.
+	visionCtx := &tools.ExecContext{Model: &config.ModelConfig{Vision: true}}
+	if res, err := mcpTools[0].Execute(ctx, visionCtx, json.RawMessage(`[1,2,3]`)); err != nil || !res.IsError {
+		t.Fatalf("expected non-object args error, got err=%v res=%+v", err, res)
+	}
+
+	// 64-bit integer preserved, oversized UTF-8 truncated cleanly, unsupported image downgraded to notice.
+	res, err := mcpTools[0].Execute(ctx, visionCtx, json.RawMessage(`{"big_id":9007199254740993}`))
+	if err != nil || res.IsError {
+		t.Fatalf("Execute failed: err=%v res=%+v", err, res)
+	}
+	if capturedBigID != "9007199254740993" {
+		t.Fatalf("64-bit int precision lost: got %q", capturedBigID)
+	}
+	if len(res.Parts) != 2 || !strings.Contains(res.Parts[0].Text, "truncated") || !strings.Contains(res.Parts[1].Text, "unsupported image format") {
+		t.Fatalf("unexpected truncated/downgraded parts: %+v", res.Parts)
+	}
+
+	// Simulate HTTP 404 session expiry: tool call reports error & invalidates cache so next PrepareTools reconnects.
+	failNextCall.Store(true)
+	resExp, err := mcpTools[0].Execute(ctx, &tools.ExecContext{}, json.RawMessage(`{}`))
+	if err != nil || !resExp.IsError {
+		t.Fatalf("expected error result on 404 expiry, got err=%v res=%+v", err, resExp)
+	}
+	if _, _, err := mgr.PrepareTools(ctx, []*config.MCPServerConfig{cfg}, nil, "u1", "s1", wd); err != nil {
+		t.Fatalf("PrepareTools reconnect failed: %v", err)
+	}
+	if inits.Load() != 2 {
+		t.Fatalf("expected reconnect after 404 expiry (inits=2), got %d", inits.Load())
 	}
 }

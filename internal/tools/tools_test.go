@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"unicode/utf8"
 
@@ -283,5 +284,58 @@ func TestSandboxedToolsBlockEscapeAndScrubEnv(t *testing.T) {
 	badWDArgs, _ := json.Marshal(map[string]string{"command": "pwd", "workdir": bobWS})
 	if res, err := bt.Execute(context.Background(), ectx, badWDArgs); err != nil || !res.IsError {
 		t.Fatalf("expected bash with out-of-workspace workdir to fail: err=%v res=%+v", err, res)
+	}
+}
+
+func TestToolsHardeningRequiredFieldsCRLFImagesGlobAndFIFO(t *testing.T) {
+	dir := t.TempDir()
+	ectx := &ExecContext{WorkDir: dir, Model: &config.ModelConfig{Vision: true}}
+
+	// 1. write_file missing content and edit_file missing new_text must error instead of silently using "".
+	wf := &WriteFileTool{}
+	if res, err := wf.Execute(context.Background(), ectx, json.RawMessage(`{"path":"a.txt"}`)); err != nil || !res.IsError {
+		t.Fatalf("expected write_file missing content to error, got err=%v res=%+v", err, res)
+	}
+
+	crlfPath := filepath.Join(dir, "crlf.txt")
+	if err := os.WriteFile(crlfPath, []byte("line1\r\nline2\r\nline3\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ef := &EditFileTool{}
+	if res, err := ef.Execute(context.Background(), ectx, json.RawMessage(`{"path":"crlf.txt","old_text":"line2"}`)); err != nil || !res.IsError {
+		t.Fatalf("expected edit_file missing new_text to error, got err=%v res=%+v", err, res)
+	}
+	// CRLF matching with LF input should preserve CRLF endings.
+	if res, err := ef.Execute(context.Background(), ectx, json.RawMessage(`{"path":"crlf.txt","old_text":"line1\nline2","new_text":"LINE1\nLINE2"}`)); err != nil || res.IsError {
+		t.Fatalf("expected CRLF edit_file to succeed, got err=%v res=%+v", err, res)
+	}
+	gotCRLF, _ := os.ReadFile(crlfPath)
+	if string(gotCRLF) != "LINE1\r\nLINE2\r\nline3\r\n" {
+		t.Fatalf("expected CRLF preserved, got %q", string(gotCRLF))
+	}
+
+	// 2. Fake .png file with non-image bytes must NOT be loaded as an image.
+	fakePNG := filepath.Join(dir, "fake.png")
+	_ = os.WriteFile(fakePNG, []byte("not a real png"), 0o644)
+	if _, err := LoadImageFile(fakePNG); err == nil {
+		t.Fatalf("expected LoadImageFile to reject non-PNG bytes with .png extension")
+	}
+
+	// 3. Invalid glob pattern errors; repeated ** does not hang exponentially.
+	gt := &GlobTool{}
+	if res, err := gt.Execute(context.Background(), ectx, json.RawMessage(`{"pattern":"[bad"}`)); err != nil || !res.IsError {
+		t.Fatalf("expected invalid glob pattern error, got err=%v res=%+v", err, res)
+	}
+	if matchGlob("**/**/**/**/**/**/**/nope", "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o") {
+		t.Fatalf("unexpected glob match")
+	}
+
+	// 4. FIFO special file must fail immediately instead of blocking forever.
+	fifoPath := filepath.Join(dir, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err == nil {
+		rf := &ReadFileTool{}
+		if res, err := rf.Execute(context.Background(), ectx, json.RawMessage(`{"path":"pipe.fifo"}`)); err != nil || !res.IsError {
+			t.Fatalf("expected read_file on FIFO to fail without blocking, got err=%v res=%+v", err, res)
+		}
 	}
 }

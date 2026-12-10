@@ -30,14 +30,14 @@ type Observer interface {
 // NopObserver discards all observer callbacks.
 type NopObserver struct{}
 
-func (NopObserver) OnThinkingDelta(string)                           {}
-func (NopObserver) OnTextDelta(string)                               {}
-func (NopObserver) OnToolCallStart(string, string, string)           {}
-func (NopObserver) OnToolCallResult(string, string, tools.Result)    {}
-func (NopObserver) OnSubagentStart(string, string, int)              {}
-func (NopObserver) OnSubagentEnd(string, error)                      {}
-func (NopObserver) OnUsage(llm.Usage)                                {}
-func (NopObserver) OnTurnEnd(string)                                 {}
+func (NopObserver) OnThinkingDelta(string)                        {}
+func (NopObserver) OnTextDelta(string)                            {}
+func (NopObserver) OnToolCallStart(string, string, string)        {}
+func (NopObserver) OnToolCallResult(string, string, tools.Result) {}
+func (NopObserver) OnSubagentStart(string, string, int)           {}
+func (NopObserver) OnSubagentEnd(string, error)                   {}
+func (NopObserver) OnUsage(llm.Usage)                             {}
+func (NopObserver) OnTurnEnd(string)                              {}
 
 // ProviderFactory constructs a Provider for a given ModelConfig.
 type ProviderFactory func(model *config.ModelConfig) (llm.Provider, error)
@@ -126,6 +126,9 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 	if req.Session == nil || req.UserContext == nil || req.Model == nil {
 		return nil, errors.New("session, user context, and model are required")
 	}
+	if r.Store == nil {
+		return nil, errors.New("session store is required")
+	}
 	if len(req.UserParts) == 0 {
 		return nil, errors.New("user message is empty")
 	}
@@ -150,6 +153,13 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 		)
 	}
 
+	// Preflight provider construction before persisting the user message so
+	// configuration errors do not leave orphaned user messages in session.jsonl.
+	provider, err := r.buildProvider(req.Model)
+	if err != nil {
+		return nil, err
+	}
+
 	if err := r.Store.AppendMessage(req.Session, userMsg); err != nil {
 		return nil, fmt.Errorf("persist user message: %w", err)
 	}
@@ -161,6 +171,7 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 		workDir:          req.UserContext.WorkDir,
 		agent:            req.Agent,
 		model:            req.Model,
+		provider:         provider,
 		thinkingOverride: req.ThinkingOverride,
 		sess:             req.Session,
 		isolation:        r.Isolation,
@@ -175,6 +186,7 @@ type loopParams struct {
 	workDir              string
 	agent                *config.AgentConfig
 	model                *config.ModelConfig
+	provider             llm.Provider // optional prebuilt provider
 	thinkingOverride     *config.ThinkingConfig
 	systemPromptOverride string
 	sess                 *session.Session // nil for isolated in-memory loops
@@ -185,9 +197,13 @@ type loopParams struct {
 }
 
 func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error) {
-	provider, err := r.buildProvider(p.model)
-	if err != nil {
-		return nil, err
+	provider := p.provider
+	var err error
+	if provider == nil {
+		provider, err = r.buildProvider(p.model)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	toolReg := r.Tools
@@ -277,6 +293,16 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		workDir:   p.workDir,
 		isolation: p.isolation,
 		confined:  sbFS != nil,
+		onUsage: func(u llm.Usage) {
+			if !hasUsage(u) {
+				return
+			}
+			totalUsage.Add(u)
+			p.observer.OnUsage(u)
+			if p.sess != nil {
+				_ = r.Store.AppendUsage(p.sess, u)
+			}
+		},
 	}
 
 	for turn := 1; turn <= maxTurns; turn++ {
@@ -325,18 +351,20 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		totalUsage.Add(resp.Usage)
 		p.observer.OnUsage(resp.Usage)
 
-		if p.sess != nil {
-			if err := r.Store.AppendMessage(p.sess, resp.Message); err != nil {
-				return nil, fmt.Errorf("persist assistant message: %w", err)
+		toolCalls := resp.Message.ToolCalls()
+		if len(resp.Message.Parts) > 0 {
+			if p.sess != nil {
+				if err := r.Store.AppendMessage(p.sess, resp.Message); err != nil {
+					return nil, fmt.Errorf("persist assistant message: %w", err)
+				}
+			} else {
+				p.messages = append(p.messages, resp.Message)
 			}
-			if resp.Usage.InputTokens > 0 || resp.Usage.OutputTokens > 0 {
-				_ = r.Store.AppendUsage(p.sess, resp.Usage)
-			}
-		} else {
-			p.messages = append(p.messages, resp.Message)
+		}
+		if p.sess != nil && hasUsage(resp.Usage) {
+			_ = r.Store.AppendUsage(p.sess, resp.Usage)
 		}
 
-		toolCalls := resp.Message.ToolCalls()
 		if len(toolCalls) == 0 {
 			p.observer.OnTurnEnd(resp.StopReason)
 			return &TurnResult{
@@ -366,6 +394,17 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		resultParts := make([]llm.ContentPart, 0, len(toolCalls))
 		var execErr error
 		for i, tc := range toolCalls {
+			if cerr := ctx.Err(); cerr != nil {
+				execErr = cerr
+				errMsg := "tool execution interrupted before completion"
+				for _, rem := range toolCalls[i:] {
+					resultParts = append(resultParts, llm.ToolResultPart(
+						rem.ToolCallID, rem.ToolName,
+						[]llm.ContentPart{llm.TextPart(errMsg)}, true,
+					))
+				}
+				break
+			}
 			res, err := r.executeOneTool(ctx, toolReg, ectx, tc, p.observer)
 			if err != nil {
 				execErr = err
@@ -384,6 +423,17 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 				break
 			}
 			resultParts = append(resultParts, llm.ToolResultPart(tc.ToolCallID, tc.ToolName, res.Parts, res.IsError))
+			if cerr := ctx.Err(); cerr != nil && i+1 < len(toolCalls) {
+				execErr = cerr
+				errMsg := "tool execution interrupted before completion"
+				for _, rem := range toolCalls[i+1:] {
+					resultParts = append(resultParts, llm.ToolResultPart(
+						rem.ToolCallID, rem.ToolName,
+						[]llm.ContentPart{llm.TextPart(errMsg)}, true,
+					))
+				}
+				break
+			}
 		}
 
 		toolMsg := llm.Message{
@@ -410,6 +460,12 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 }
 
 func (r *Runner) executeOneTool(ctx context.Context, toolReg *tools.Registry, ectx *tools.ExecContext, tc llm.ContentPart, obs Observer) (tools.Result, error) {
+	if ectx.Model != nil && !ectx.Model.Tools {
+		res := tools.ErrorResult(fmt.Sprintf("tool %q cannot run because model %q has tools disabled", tc.ToolName, ectx.Model.Name))
+		obs.OnToolCallStart(tc.ToolCallID, tc.ToolName, tc.ToolName)
+		obs.OnToolCallResult(tc.ToolCallID, tc.ToolName, res)
+		return res, nil
+	}
 	t, ok := toolReg.Get(tc.ToolName)
 	if !ok {
 		res := tools.ErrorResult(fmt.Sprintf("unknown tool %q", tc.ToolName))
@@ -437,6 +493,7 @@ func (r *Runner) executeOneTool(ctx context.Context, toolReg *tools.Registry, ec
 			Detail:   detail,
 		})
 		if err != nil {
+			obs.OnToolCallResult(tc.ToolCallID, tc.ToolName, tools.ErrorResult(abortedToolMessage(err)))
 			return tools.Result{}, err
 		}
 		if !allowed {
@@ -448,10 +505,22 @@ func (r *Runner) executeOneTool(ctx context.Context, toolReg *tools.Registry, ec
 
 	res, err := t.Execute(ctx, ectx, tc.ToolArguments)
 	if err != nil {
+		obs.OnToolCallResult(tc.ToolCallID, tc.ToolName, tools.ErrorResult(abortedToolMessage(err)))
 		return tools.Result{}, err
 	}
 	obs.OnToolCallResult(tc.ToolCallID, tc.ToolName, res)
 	return res, nil
+}
+
+func abortedToolMessage(err error) string {
+	if errors.Is(err, context.Canceled) {
+		return "tool execution interrupted before completion"
+	}
+	return fmt.Sprintf("tool execution aborted: %v", err)
+}
+
+func hasUsage(u llm.Usage) bool {
+	return u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadTokens > 0 || u.CacheWriteTokens > 0 || u.ThinkingTokens > 0
 }
 
 func (r *Runner) authorize(ctx context.Context, req tools.ApprovalRequest) (bool, error) {
@@ -495,9 +564,13 @@ type subagentAdapter struct {
 	workDir   string
 	isolation *sandbox.UserIsolation
 	confined  bool
+	onUsage   func(llm.Usage)
 }
 
 func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task string, depth int) (string, error) {
+	if a.runner == nil || a.runner.Registry == nil {
+		return "", errors.New("subagent delegation requires a configured registry")
+	}
 	ag, err := a.runner.Registry.ResolveAgent(targetAgent)
 	if err != nil {
 		return "", err
@@ -512,6 +585,7 @@ func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task str
 		iso = &sandbox.UserIsolation{
 			Mode:    sandbox.ModeOff,
 			User:    a.user,
+			RootDir: a.runner.Registry.RootDir,
 			WorkDir: a.workDir,
 		}
 	}
@@ -529,6 +603,9 @@ func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task str
 		depth:     depth,
 		observer:  NopObserver{},
 	})
+	if res != nil && a.onUsage != nil && hasUsage(res.Usage) {
+		a.onUsage(res.Usage)
+	}
 	obs.OnSubagentEnd(targetAgent, err)
 	if err != nil {
 		return "", err

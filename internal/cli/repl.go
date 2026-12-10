@@ -48,8 +48,10 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 	fs := flag.NewFlagSet("chat", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	base.bindRun(fs)
+	var noTUI bool
+	fs.BoolVar(&noTUI, "no-tui", false, "Force plain line-mode REPL instead of full-screen TUI")
 	fs.Usage = func() {
-		fmt.Fprintln(a.Stderr, "Usage: weft [chat] [flags]\n\nStart an interactive full-screen terminal session (falls back to line mode if stdin is not a TTY).")
+		fmt.Fprintln(a.Stderr, "Usage: weft [chat] [flags]\n\nStart an interactive full-screen terminal session (falls back to line mode if stdin/stdout is not a TTY or --no-tui is set).")
 		fs.PrintDefaults()
 	}
 	if err := parseFlags(fs, args); err != nil {
@@ -57,6 +59,9 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 			return nil
 		}
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q for `weft chat` (did you mean `weft run %q`?)", fs.Arg(0), strings.Join(fs.Args(), " "))
 	}
 
 	reg, err := a.loadRootConfig()
@@ -97,7 +102,12 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 		thinkingOverride = &tc
 	}
 
-	approvalMode, err := base.effectiveApproval(tools.ApprovalAsk)
+	interactive := a.isInteractiveTTY()
+	defaultApproval := tools.ApprovalAsk
+	if !a.isStdinTTY() {
+		defaultApproval = tools.ApprovalReadOnly
+	}
+	approvalMode, err := base.effectiveApproval(defaultApproval)
 	if err != nil {
 		return err
 	}
@@ -120,6 +130,11 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 	mcpMgr := mcp.NewManager(a.HTTPClient, a.version())
 	defer mcpMgr.Close()
 
+	var approver tools.Approver = tools.StaticApprover{Allow: false}
+	if approvalMode == tools.ApprovalAsk && a.isStdinTTY() {
+		approver = ui.NewTerminalApprover(a.Stdin, a.Stdout)
+	}
+
 	st := &replState{
 		app:              a,
 		rootDir:          reg.RootDir,
@@ -133,12 +148,12 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 		model:            model,
 		thinkingOverride: thinkingOverride,
 		approvalMode:     approvalMode,
-		approver:         ui.NewTerminalApprover(a.Stdin, a.Stdout),
+		approver:         approver,
 		renderer:         ui.NewTerminalRenderer(a.Stdout, a.Stdout, true),
 		usage:            sess.Usage,
 	}
 
-	if a.isStdinTTY() {
+	if !noTUI && interactive {
 		return tui.Run(ctx, &chatTUIController{st: st})
 	}
 
@@ -146,8 +161,16 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 	return st.runScannerLoop(ctx)
 }
 
+func (st *replState) effectiveThinking() config.ThinkingConfig {
+	override := st.thinkingOverride
+	if (override == nil || !override.Explicit) && st.ag != nil && st.ag.Thinking != nil {
+		override = st.ag.Thinking
+	}
+	return st.model.EffectiveThinking(override)
+}
+
 func (st *replState) thinkingLabel() string {
-	return st.model.EffectiveThinking(st.thinkingOverride).Label()
+	return st.effectiveThinking().Label()
 }
 
 func (st *replState) printBanner() {
@@ -173,10 +196,38 @@ func (st *replState) printBanner() {
 }
 
 func (st *replState) runScannerLoop(ctx context.Context) error {
+	loopCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
+	// When interactive stdin is a TTY (e.g. --no-tui), use unbuffered line reading
+	// so TerminalApprover never contends with bufio.Scanner read-ahead.
+	if st.app.isStdinTTY() {
+		for {
+			if loopCtx.Err() != nil {
+				return nil
+			}
+			fmt.Fprint(st.app.Stdout, "❯ ")
+			line, err := ui.ReadLineUnbuffered(st.app.Stdin)
+			if err != nil {
+				if loopCtx.Err() != nil {
+					fmt.Fprintln(st.app.Stdout)
+				}
+				return nil
+			}
+			quit, herr := st.handleLine(ctx, line)
+			if herr != nil {
+				fmt.Fprintf(st.app.Stderr, "error: %v\n", herr)
+			}
+			if quit {
+				return nil
+			}
+		}
+	}
+
 	scanner := bufio.NewScanner(st.app.Stdin)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
-		if ctx.Err() != nil {
+		if loopCtx.Err() != nil {
 			return nil
 		}
 		quit, err := st.handleLine(ctx, scanner.Text())
@@ -213,10 +264,11 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		fmt.Fprint(st.app.Stdout, `Commands:
   /agent [name]              Show active agent (with bound model) or switch agent
   /thinking [effort]         Override thinking effort (none|minimal|low|medium|high|xhigh|max)
+  /tools                     List active built-in tools and connected MCP tools
   /skills                    List available skills for the active agent
   /skill <name> [prompt]     Load a skill and optionally send a prompt immediately
-  /mcp                       List configured MCP servers and active status
-  /image <path> [prompt]     Attach a local image (immediately if prompt given, else queued for next message)
+  /mcp                       List configured MCP servers and live connection status
+  /image <path> [prompt]     Attach a local image (or '/image clear' to unstage pending images)
   /reload                    Hot-reload ./models, ./agents, ./skills, ./mcp_servers, ./.env from root
   /user                      Show active user, workspace, session directory, and asset count
   /sessions                  List sessions for the current user
@@ -253,7 +305,7 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 
 	case "/thinking":
 		if rest == "" {
-			eff := st.model.EffectiveThinking(st.thinkingOverride)
+			eff := st.effectiveThinking()
 			fmt.Fprintf(st.app.Stdout, "Thinking: enabled=%v effort=%q budget_tokens=%d\n", eff.Enabled, eff.Effort, eff.BudgetTokens)
 			return false, nil
 		}
@@ -263,6 +315,32 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		}
 		st.thinkingOverride = &tc
 		fmt.Fprintf(st.app.Stdout, "Thinking override set to enabled=%v effort=%q\n", tc.Enabled, tc.Effort)
+		return false, nil
+
+	case "/tools":
+		if !st.model.Tools {
+			fmt.Fprintf(st.app.Stdout, "Tool calling is disabled on active model %q (tools: false).\n", st.model.Name)
+			return false, nil
+		}
+		skills := agent.PermittedSkills(st.reg, st.ag)
+		subs := agent.PermittedSubagents(st.reg, st.ag)
+		defs := tools.DefaultRegistry().DefinitionsFor(st.ag, len(skills) > 0, len(subs) > 0)
+		fmt.Fprintf(st.app.Stdout, "Built-in tools (%d) [approval=%s]:\n", len(defs), st.approvalMode)
+		for _, d := range defs {
+			fmt.Fprintf(st.app.Stdout, "  - %-16s %s\n", d.Name, d.Description)
+		}
+		if snap := st.mcpMgr.Snapshot(st.uctx.User, st.sess.Meta.ID); len(snap) > 0 {
+			fmt.Fprintln(st.app.Stdout, "\nConnected MCP servers:")
+			for _, name := range st.reg.MCPServerNames() {
+				if info, ok := snap[name]; ok {
+					state := "connected"
+					if !info.Connected {
+						state = "disconnected"
+					}
+					fmt.Fprintf(st.app.Stdout, "  - %-16s %s (%d tool(s))\n", name, state, info.ToolCount)
+				}
+			}
+		}
 		return false, nil
 
 	case "/skills":
@@ -297,21 +375,23 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 			fmt.Fprintln(st.app.Stdout, "No MCP servers configured in ./mcp_servers/.")
 			return false, nil
 		}
+		snap := st.mcpMgr.Snapshot(st.uctx.User, st.sess.Meta.ID)
 		for _, n := range names {
 			srv := st.reg.MCPServers[n]
-			status := "active"
-			if !srv.Enabled {
-				status = "disabled"
-			} else if !st.ag.AllowsMCPServer(n) {
-				status = "not bound to agent"
-			}
+			status := st.mcpServerStatusLabel(srv, snap)
 			fmt.Fprintf(st.app.Stdout, "  - %-18s %-15s scope=%-7s (%s)  %s\n", srv.Name, srv.Transport, srv.EffectiveScope(), status, srv.TargetSummary())
 		}
 		return false, nil
 
 	case "/image":
 		if rest == "" {
-			return false, errors.New("usage: /image <path> [optional prompt]")
+			return false, errors.New("usage: /image <path> [optional prompt] | /image clear")
+		}
+		if strings.EqualFold(rest, "clear") {
+			n := len(st.pendingImages)
+			st.pendingImages = nil
+			fmt.Fprintf(st.app.Stdout, "Cleared %d pending image(s).\n", n)
+			return false, nil
 		}
 		imgPath, msg, hasMsg := splitPathAndPrompt(rest)
 		resolved := resolveInputImagePath(imgPath, st.uctx.WorkspaceDir, st.rootDir)
@@ -413,7 +493,7 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		return false, nil
 
 	case "/prompt":
-		fmt.Fprintln(st.app.Stdout, agent.ComposeSystemPrompt(st.reg, st.ag, st.model, st.uctx.WorkDir, st.uctx.User))
+		fmt.Fprintln(st.app.Stdout, agent.ComposeSystemPromptWithMCP(st.reg, st.ag, st.model, st.uctx.WorkDir, st.uctx.User, st.liveMCPInstructions()))
 		return false, nil
 
 	default:
@@ -469,6 +549,7 @@ func (st *replState) startNewSession() (*session.Session, error) {
 }
 
 func (st *replState) executeTurn(ctx context.Context, text string, extraImages []llm.ContentPart) error {
+	beforeMsgs := len(st.sess.Messages)
 	parts := make([]llm.ContentPart, 0, 1+len(st.pendingImages)+len(extraImages))
 	if text != "" {
 		parts = append(parts, llm.TextPart(text))
@@ -513,9 +594,12 @@ func (st *replState) executeTurn(ctx context.Context, text string, extraImages [
 	if res != nil {
 		st.usage = st.sess.Usage
 	}
+	if len(st.sess.Messages) > beforeMsgs {
+		st.pendingImages = nil
+	}
 	if err != nil {
+		st.renderer.Reset()
 		if errors.Is(err, context.Canceled) {
-			st.renderer.Reset()
 			fmt.Fprintln(st.app.Stdout, "[Interrupted]")
 			return nil
 		}
@@ -556,13 +640,70 @@ type chatTUIController struct {
 	st *replState
 }
 
+func (st *replState) mcpServerStatusLabel(srv *config.MCPServerConfig, snap map[string]mcp.ServerStatus) string {
+	if !srv.Enabled {
+		return "disabled"
+	}
+	if !st.ag.AllowsMCPServer(srv.Name) {
+		return "unbound"
+	}
+	if !st.model.Tools {
+		return "tools off"
+	}
+	if info, ok := snap[srv.Name]; ok {
+		if info.Connected {
+			return fmt.Sprintf("connected (%d tools)", info.ToolCount)
+		}
+		return "disconnected"
+	}
+	return "idle"
+}
+
+func (st *replState) liveMCPInstructions() map[string]string {
+	snap := st.mcpMgr.Snapshot(st.uctx.User, st.sess.Meta.ID)
+	if len(snap) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(snap))
+	for name, info := range snap {
+		if info.Instructions != "" {
+			out[name] = info.Instructions
+		}
+	}
+	return out
+}
+
+func escapeMDCell(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "|", `\|`)
+	return strings.TrimSpace(s)
+}
+
+func escapeMDCodeCell(s string) string {
+	s = escapeMDCell(s)
+	s = strings.ReplaceAll(s, "`", "'")
+	return "`" + s + "`"
+}
+
+func wrapMarkdownFence(body, lang string) string {
+	fenceLen := 3
+	for strings.Contains(body, strings.Repeat("`", fenceLen)) {
+		fenceLen++
+	}
+	fence := strings.Repeat("`", fenceLen)
+	return fence + lang + "\n" + body + "\n" + fence
+}
+
 var chatSlashCommands = []tui.SlashCommand{
 	{Name: "/agent", ArgsHint: "[name]", Description: "Show active agent & bound model, or switch agent"},
 	{Name: "/thinking", ArgsHint: "[effort]", Description: "Override thinking effort (none|minimal|low|medium|high|xhigh|max)"},
+	{Name: "/tools", Description: "List active built-in tools and connected MCP tools"},
 	{Name: "/skills", Description: "List available skills for the active agent"},
 	{Name: "/skill", ArgsHint: "<name> [prompt]", Description: "Load a skill and optionally run a prompt"},
-	{Name: "/mcp", Description: "List configured MCP servers and active status"},
-	{Name: "/image", ArgsHint: "<path> [prompt]", Description: "Attach a local image to the next or current turn"},
+	{Name: "/mcp", Description: "List configured MCP servers and live connection status"},
+	{Name: "/image", ArgsHint: "<path|clear> [prompt]", Description: "Attach a local image or clear staged images"},
 	{Name: "/reload", Description: "Hot-reload models/, agents/, skills/, mcp_servers/, .env from root"},
 	{Name: "/user", Description: "Show active user, workspace, session path, and asset count"},
 	{Name: "/sessions", Description: "List saved sessions for the current user"},
@@ -623,6 +764,10 @@ func (c *chatTUIController) CompleteArg(cmd, prefix string) []string {
 		}
 	case "/thinking":
 		candidates = thinkingEfforts
+	case "/image":
+		if len(c.st.pendingImages) > 0 {
+			candidates = []string{"clear"}
+		}
 	case "/resume":
 		candidates = append(candidates, "last")
 		if sums, err := c.st.store.List(c.st.uctx.User); err == nil {
@@ -724,7 +869,19 @@ func sessionMessagesToBlocks(sess *session.Session) []tui.Block {
 						summary, _ = t.Summarize(p.ToolArguments)
 					}
 					if summary == "" {
-						summary = fmt.Sprintf("%s %s", p.ToolName, string(p.ToolArguments))
+						displayName := p.ToolName
+						if strings.HasPrefix(displayName, "mcp__") {
+							rest := strings.TrimPrefix(displayName, "mcp__")
+							if srv, tool, ok := strings.Cut(rest, "__"); ok {
+								displayName = "mcp:" + srv + "/" + tool
+							}
+						}
+						argsStr := strings.TrimSpace(string(p.ToolArguments))
+						if argsStr == "" || argsStr == "{}" {
+							summary = displayName
+						} else {
+							summary = displayName + " " + truncateRunes(argsStr, 90)
+						}
 					}
 					blocks = append(blocks, tui.Block{
 						Kind:     tui.BlockTool,
@@ -775,7 +932,7 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 			}
 			fmt.Fprintf(&sb, "| `%s` | %s |\n", name, sc.Description)
 		}
-		sb.WriteString("\n**Shortcuts**: `Enter` send · `Ctrl+J` / `Alt+Enter` newline · `Ctrl+T` toggle thinking · `PgUp/PgDn` or mouse wheel scroll · `Esc`/`Ctrl+C` interrupt turn · `Ctrl+D` quit")
+		sb.WriteString("\n**Shortcuts**: `Enter` send · `Shift+Enter` / `Alt+Enter` / `Ctrl+J` newline · `Ctrl+T` toggle thinking · `Ctrl+L` jump to bottom · `PgUp/PgDn` or mouse wheel scroll · `Esc`/`Ctrl+C` interrupt · `Ctrl+D` quit")
 		return tui.CommandResult{Output: sb.String()}
 
 	case "/agent":
@@ -809,7 +966,7 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 
 	case "/thinking":
 		if rest == "" {
-			eff := c.st.model.EffectiveThinking(c.st.thinkingOverride)
+			eff := c.st.effectiveThinking()
 			return tui.CommandResult{
 				Output: fmt.Sprintf("Thinking: `enabled=%v`, `effort=%q`, `budget_tokens=%d`", eff.Enabled, eff.Effort, eff.BudgetTokens),
 			}
@@ -823,6 +980,32 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 			Output: fmt.Sprintf("Thinking override set to **`%s`** (`enabled=%v`).", c.st.thinkingLabel(), tc.Enabled),
 		}
 
+	case "/tools":
+		if !c.st.model.Tools {
+			return tui.CommandResult{Output: fmt.Sprintf("Tool calling is disabled on active model `%s` (`tools: false`).", c.st.model.Name)}
+		}
+		skills := agent.PermittedSkills(c.st.reg, c.st.ag)
+		subs := agent.PermittedSubagents(c.st.reg, c.st.ag)
+		defs := tools.DefaultRegistry().DefinitionsFor(c.st.ag, len(skills) > 0, len(subs) > 0)
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "**Approval policy**: `%s`\n\n| Tool | Description |\n| --- | --- |\n", c.st.approvalMode)
+		for _, d := range defs {
+			fmt.Fprintf(&sb, "| `%s` | %s |\n", d.Name, escapeMDCell(d.Description))
+		}
+		if snap := c.st.mcpMgr.Snapshot(c.st.uctx.User, c.st.sess.Meta.ID); len(snap) > 0 {
+			sb.WriteString("\n**Connected MCP Servers**:\n")
+			for _, name := range c.st.reg.MCPServerNames() {
+				if info, ok := snap[name]; ok {
+					state := "connected"
+					if !info.Connected {
+						state = "disconnected"
+					}
+					fmt.Fprintf(&sb, "- `%s`: %s (**%d** tool(s))\n", name, state, info.ToolCount)
+				}
+			}
+		}
+		return tui.CommandResult{Output: sb.String()}
+
 	case "/skills":
 		skills := agent.PermittedSkills(c.st.reg, c.st.ag)
 		if len(skills) == 0 {
@@ -831,7 +1014,7 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 		var sb strings.Builder
 		sb.WriteString("| Skill | Files | Description |\n| --- | --- | --- |\n")
 		for _, sk := range skills {
-			fmt.Fprintf(&sb, "| `%s` | %d | %s |\n", sk.Name, len(sk.Files), sk.Description)
+			fmt.Fprintf(&sb, "| `%s` | %d | %s |\n", sk.Name, len(sk.Files), escapeMDCell(sk.Description))
 		}
 		return tui.CommandResult{Output: sb.String()}
 
@@ -861,24 +1044,28 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 		if len(names) == 0 {
 			return tui.CommandResult{Output: "No MCP servers configured in `./mcp_servers/`."}
 		}
+		snap := c.st.mcpMgr.Snapshot(c.st.uctx.User, c.st.sess.Meta.ID)
 		var sb strings.Builder
 		sb.WriteString("| Server | Transport | Scope | Status | Approval | Target |\n| --- | --- | --- | --- | --- | --- |\n")
 		for _, n := range names {
 			srv := c.st.reg.MCPServers[n]
-			status := "active"
-			if !srv.Enabled {
-				status = "disabled"
-			} else if !c.st.ag.AllowsMCPServer(n) {
-				status = "unbound"
-			}
-			fmt.Fprintf(&sb, "| `%s` | `%s` | `%s` | %s | `%s` | `%s` |\n",
-				srv.Name, srv.Transport, srv.EffectiveScope(), status, srv.EffectiveApproval(), srv.TargetSummary())
+			status := c.st.mcpServerStatusLabel(srv, snap)
+			fmt.Fprintf(&sb, "| %s | `%s` | `%s` | %s | `%s` | %s |\n",
+				escapeMDCodeCell(srv.Name), srv.Transport, srv.EffectiveScope(), status, srv.EffectiveApproval(), escapeMDCodeCell(srv.TargetSummary()))
 		}
 		return tui.CommandResult{Output: sb.String()}
 
 	case "/image":
 		if rest == "" {
-			return tui.CommandResult{Output: "Usage: `/image <path> [optional prompt]`", IsError: true}
+			return tui.CommandResult{Output: "Usage: `/image <path> [optional prompt]` or `/image clear`", IsError: true}
+		}
+		if strings.EqualFold(rest, "clear") {
+			n := len(c.st.pendingImages)
+			c.st.pendingImages = nil
+			return tui.CommandResult{
+				Output:    fmt.Sprintf("Cleared %d staged image(s).", n),
+				IsSuccess: true,
+			}
 		}
 		imgPath, msg, hasMsg := splitPathAndPrompt(rest)
 		resolved := resolveInputImagePath(imgPath, c.st.uctx.WorkspaceDir, c.st.rootDir)
@@ -954,14 +1141,18 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 			return tui.CommandResult{Output: "No saved sessions."}
 		}
 		var sb strings.Builder
-		sb.WriteString("| Session ID | Agent | Model | Msgs | Assets | Title |\n| --- | --- | --- | --- | --- | --- |\n")
+		sb.WriteString("| Session ID | Agent | Model | Msgs | Updated | Title |\n| --- | --- | --- | --- | --- | --- |\n")
 		for _, s := range sums {
 			id := s.Meta.ID
 			if id == c.st.sess.Meta.ID {
 				id += " *"
 			}
-			fmt.Fprintf(&sb, "| `%s` | %s | %s | %d | %d | %s |\n",
-				id, s.Meta.Agent, s.Meta.Model, s.MessageCount, s.AssetCount, s.Meta.Title)
+			ts := s.Meta.UpdatedAt
+			if ts.IsZero() {
+				ts = s.Meta.CreatedAt
+			}
+			fmt.Fprintf(&sb, "| `%s` | %s | %s | %d | %s | %s |\n",
+				id, escapeMDCell(s.Meta.Agent), escapeMDCell(s.Meta.Model), s.MessageCount, formatRelativeTime(ts), escapeMDCell(s.Meta.Title))
 		}
 		return tui.CommandResult{Output: sb.String()}
 
@@ -1003,8 +1194,8 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 		}
 
 	case "/prompt":
-		prompt := agent.ComposeSystemPrompt(c.st.reg, c.st.ag, c.st.model, c.st.uctx.WorkDir, c.st.uctx.User)
-		return tui.CommandResult{Output: "```markdown\n" + prompt + "\n```"}
+		prompt := agent.ComposeSystemPromptWithMCP(c.st.reg, c.st.ag, c.st.model, c.st.uctx.WorkDir, c.st.uctx.User, c.st.liveMCPInstructions())
+		return tui.CommandResult{Output: wrapMarkdownFence(prompt, "markdown")}
 
 	default:
 		return tui.CommandResult{Output: fmt.Sprintf("Unknown command %q (type `/help`)", cmd), IsError: true}
@@ -1013,11 +1204,14 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 
 func (c *chatTUIController) RunTurn(ctx context.Context, text string, obs agent.Observer, approver tools.Approver) error {
 	c.st.mu.Lock()
-	parts := make([]llm.ContentPart, 0, 1+len(c.st.pendingImages))
+	beforeMsgs := len(c.st.sess.Messages)
+	consumedImages := append([]llm.ContentPart(nil), c.st.pendingImages...)
+	c.st.pendingImages = nil
+	parts := make([]llm.ContentPart, 0, 1+len(consumedImages))
 	if text != "" {
 		parts = append(parts, llm.TextPart(text))
 	}
-	parts = append(parts, c.st.pendingImages...)
+	parts = append(parts, consumedImages...)
 	req := agent.TurnRequest{
 		Session:          c.st.sess,
 		UserContext:      c.st.uctx,
@@ -1043,8 +1237,8 @@ func (c *chatTUIController) RunTurn(ctx context.Context, text string, obs agent.
 
 	c.st.mu.Lock()
 	c.st.usage = c.st.sess.Usage
-	if err == nil {
-		c.st.pendingImages = nil
+	if err != nil && len(consumedImages) > 0 && len(c.st.sess.Messages) == beforeMsgs {
+		c.st.pendingImages = append(consumedImages, c.st.pendingImages...)
 	}
 	c.st.mu.Unlock()
 	return err

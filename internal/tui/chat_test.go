@@ -20,7 +20,7 @@ type stubController struct {
 	lastCmd  string
 }
 
-func (s *stubController) Status() StatusSnapshot  { return s.status }
+func (s *stubController) Status() StatusSnapshot   { return s.status }
 func (s *stubController) Commands() []SlashCommand { return s.commands }
 func (s *stubController) CompleteArg(cmd, prefix string) []string {
 	if cmd == "/agent" && strings.HasPrefix("reviewer", prefix) {
@@ -226,5 +226,73 @@ func TestChatPopupScrollingArgumentCompletionAndNarrowLayout(t *testing.T) {
 	closed := closeOpenCodeFence(nested)
 	if !strings.HasSuffix(closed, "\n````") {
 		t.Fatalf("expected 4-backtick closing fence, got:\n%s", closed)
+	}
+}
+
+func TestChatAuditUXShiftEnterPasteApprovalSafetyAndLightTheme(t *testing.T) {
+	ctrl := &stubController{
+		status: StatusSnapshot{
+			Mode:    "chat",
+			Version: "0.1.0",
+			Agent:   "default",
+			Model:   "test-model",
+		},
+		commands: []SlashCommand{
+			{Name: "/help", Description: "Help"},
+			{Name: "/tools", Description: "Tools"},
+		},
+	}
+
+	m := newChatModel(context.Background(), ctrl, true)
+	m.Update(tea.WindowSizeMsg{Width: 90, Height: 28})
+
+	// 1. Shift+Enter inserts newline without submitting; bare Enter submits.
+	m.input.SetValue("line one")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModShift})
+	if m.busy || !strings.Contains(m.input.Value(), "\n") {
+		t.Fatalf("expected Shift+Enter to insert newline without submitting, busy=%v val=%q", m.busy, m.input.Value())
+	}
+
+	// 2. PasteMsg updates input height and triggers slash popup.
+	m.input.SetValue("")
+	m.Update(tea.PasteMsg{Content: "/to"})
+	if len(m.popupMatches) != 1 || m.popupMatches[0].Name != "/tools" {
+		t.Fatalf("expected PasteMsg to trigger slash popup for /tools, got %+v", m.popupMatches)
+	}
+
+	// 3. Bash approval card ignores bare Enter (safety) and accepts 'e' toggle + 'y' allow.
+	replyCh := make(chan approvalDecision, 1)
+	m.pendingApproval = &approvalRequestMsg{
+		req: tools.ApprovalRequest{
+			ToolName: "bash",
+			Summary:  "rm -rf build",
+			Detail:   strings.Repeat("cmd line\n", 15),
+		},
+		reply: replyCh,
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	select {
+	case dec := <-replyCh:
+		t.Fatalf("bare Enter must not approve bash tool, got %v", dec)
+	default:
+	}
+	m.Update(tea.KeyPressMsg{Code: 'e', Text: "e"})
+	if !m.approvalExpanded {
+		t.Fatalf("expected 'e' to expand approval detail")
+	}
+	m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	select {
+	case dec := <-replyCh:
+		if dec != decisionAllowOnce {
+			t.Fatalf("expected decisionAllowOnce on 'y', got %v", dec)
+		}
+	default:
+		t.Fatalf("expected 'y' to send approval decision")
+	}
+
+	// 4. Light-mode BackgroundColorMsg switches theme cleanly.
+	m.Update(tea.BackgroundColorMsg{Color: lipgloss.Color("#FFFFFF")})
+	if m.theme.IsDark {
+		t.Fatalf("expected BackgroundColorMsg(#FFFFFF) to switch theme.IsDark=false")
 	}
 }

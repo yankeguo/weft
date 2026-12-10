@@ -62,4 +62,30 @@ func TestAPIErrorFormatting(t *testing.T) {
 	if got != "anthropic API error (HTTP 401): authentication_error: invalid x-api-key" {
 		t.Fatalf("unexpected formatted API error: %q", got)
 	}
+
+	gemErr := &APIError{
+		Provider:   "gemini",
+		StatusCode: 400,
+		Body:       `[{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad schema"}}]`,
+	}
+	if g := gemErr.Error(); !strings.Contains(g, "INVALID_ARGUMENT") || !strings.Contains(g, "bad schema") {
+		t.Fatalf("unexpected Gemini array API error: %q", g)
+	}
+}
+
+func TestReadSSEBOMCRAndEmptyData(t *testing.T) {
+	stream := "\xef\xbb\xbfevent: ignored_empty\r\r" +
+		"event: ping\rdata: ok\r\r"
+
+	var events []SSEEvent
+	err := ReadSSE(context.Background(), strings.NewReader(stream), func(ev SSEEvent) error {
+		events = append(events, ev)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadSSE error: %v", err)
+	}
+	if len(events) != 1 || events[0].Event != "ping" || events[0].Data != "ok" {
+		t.Fatalf("unexpected events: %+v", events)
+	}
 }

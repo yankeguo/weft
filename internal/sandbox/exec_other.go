@@ -11,8 +11,6 @@ import (
 // for sandboxed bash execution on non-Linux Unix systems.
 func ConfigureCmd(cmd *exec.Cmd, iso *UserIsolation, workDir string) {
 	cmd.Dir = workDir
+	cmd.Env = BuildBashEnv(iso, workDir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if iso != nil {
-		cmd.Env = BuildBashEnv(iso, workDir)
-	}
 }

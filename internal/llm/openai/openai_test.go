@@ -247,3 +247,51 @@ func TestResponsesProviderStream(t *testing.T) {
 		t.Fatalf("usage = %+v", resp.Usage)
 	}
 }
+
+func TestChatTruncatedStreamAndOfficialReasoningSampling(t *testing.T) {
+	temp := 0.7
+	topP := 0.9
+	official := &config.ModelConfig{
+		Name:        "o3-official",
+		Provider:    config.ProviderOpenAI,
+		URL:         "https://api.openai.com/v1",
+		Model:       "o3",
+		Temperature: &temp,
+		TopP:        &topP,
+		Thinking:    config.ThinkingConfig{Enabled: true, Effort: config.EffortHigh, Explicit: true},
+	}
+	payload, err := buildChatPayload(&llm.GenerateRequest{
+		Model:    official,
+		Messages: []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart("hi")}}},
+	})
+	if err != nil {
+		t.Fatalf("buildChatPayload: %v", err)
+	}
+	if _, ok := payload["temperature"]; ok {
+		t.Fatalf("expected temperature omitted on official OpenAI reasoning model")
+	}
+	if _, ok := payload["top_p"]; ok {
+		t.Fatalf("expected top_p omitted on official OpenAI reasoning model")
+	}
+
+	// Truncated SSE stream without [DONE] or finish_reason returns error.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"cut off\"}}]}\n\n")
+	}))
+	defer srv.Close()
+
+	_, err = NewChatProvider(srv.Client()).Stream(context.Background(), &llm.GenerateRequest{
+		Model: &config.ModelConfig{
+			Name:      "trunc",
+			Provider:  config.ProviderOpenAI,
+			URL:       srv.URL,
+			Model:     "gpt-4o",
+			Streaming: true,
+		},
+		Messages: []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart("hi")}}},
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "stream ended unexpectedly") {
+		t.Fatalf("expected truncated stream error, got: %v", err)
+	}
+}

@@ -61,15 +61,17 @@ func ComposeSystemPromptWithMCP(
 		sections = append(sections, strings.TrimSpace(model.SystemPrompt))
 	}
 
+	toolsEnabled := model == nil || model.Tools
+
 	// 4. Permitted skills catalog
-	if reg != nil {
+	if reg != nil && toolsEnabled && (ag == nil || ag.AllowsTool("load_skill")) {
 		skills := PermittedSkills(reg, ag)
 		if len(skills) > 0 {
 			var sb strings.Builder
 			sb.WriteString("<available_skills>\n")
 			sb.WriteString("The following skills are available on disk. When a task matches a skill's description, call `load_skill` with its exact name to load full instructions before proceeding.\n")
 			for _, sk := range skills {
-				desc := sk.Description
+				desc := singleLineText(sk.Description)
 				if desc == "" {
 					desc = "(no description)"
 				}
@@ -81,14 +83,14 @@ func ComposeSystemPromptWithMCP(
 	}
 
 	// 5. Permitted subagents catalog
-	if reg != nil {
+	if reg != nil && toolsEnabled && (ag == nil || ag.AllowsTool("delegate_agent")) {
 		subs := PermittedSubagents(reg, ag)
 		if len(subs) > 0 {
 			var sb strings.Builder
 			sb.WriteString("<available_agents>\n")
 			sb.WriteString("You may delegate focused subtasks to the following subagents using `delegate_agent`:\n")
 			for _, sub := range subs {
-				desc := sub.Description
+				desc := singleLineText(sub.Description)
 				if desc == "" {
 					desc = "(no description)"
 				}
@@ -100,7 +102,7 @@ func ComposeSystemPromptWithMCP(
 	}
 
 	// 6. Active MCP server usage guidance (Markdown body and/or server initialize instructions)
-	if reg != nil {
+	if reg != nil && toolsEnabled {
 		mcps := PermittedMCPServers(reg, ag)
 		var mcpNotes []string
 		for _, srv := range mcps {
@@ -121,6 +123,13 @@ func ComposeSystemPromptWithMCP(
 	}
 
 	return strings.Join(sections, "\n\n")
+}
+
+func singleLineText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.TrimSpace(s)
 }
 
 // PermittedMCPServers returns all enabled MCP servers from reg allowed for ag, sorted by name.
@@ -148,8 +157,9 @@ func PermittedSkills(reg *config.Registry, ag *config.AgentConfig) []*config.Ski
 	}
 	var out []*config.SkillConfig
 	for _, name := range reg.SkillNames() {
-		if ag == nil || ag.AllowsSkill(name) {
-			out = append(out, reg.Skills[name])
+		sk := reg.Skills[name]
+		if sk != nil && (ag == nil || ag.AllowsSkill(name)) {
+			out = append(out, sk)
 		}
 	}
 	return out
@@ -162,8 +172,9 @@ func PermittedSubagents(reg *config.Registry, ag *config.AgentConfig) []*config.
 	}
 	var out []*config.AgentConfig
 	for _, name := range reg.AgentNames() {
-		if ag.AllowsSubagent(name) {
-			out = append(out, reg.Agents[name])
+		sub := reg.Agents[name]
+		if sub != nil && ag.AllowsSubagent(name) {
+			out = append(out, sub)
 		}
 	}
 	return out

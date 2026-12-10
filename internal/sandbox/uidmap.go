@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"sync"
 
 	"github.com/yankeguo/weft/internal/session"
@@ -51,6 +53,9 @@ func LookupUID(rootDir, user string) (uint32, bool, error) {
 		return 0, false, fmt.Errorf("parse %s: %w", UIDMapPath(rootDir), err)
 	}
 	uid, ok := data.Users[user]
+	if ok && (uid < BaseUID || uid > MaxUID) {
+		return 0, false, fmt.Errorf("corrupt %s: UID %d for user %q is outside [%d..%d]", UIDMapPath(rootDir), uid, user, BaseUID, MaxUID)
+	}
 	return uid, ok, nil
 }
 
@@ -106,7 +111,7 @@ func AllocateUID(rootDir, user string) (uint32, error) {
 	}
 
 	candidate := data.NextUID
-	for candidate <= MaxUID && used[candidate] {
+	for candidate <= MaxUID && (used[candidate] || isSystemUIDOrGID(candidate)) {
 		candidate++
 	}
 	if candidate > MaxUID {
@@ -162,4 +167,15 @@ func writeRootOwnedAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	cleanup = false
 	return nil
+}
+
+func isSystemUIDOrGID(id uint32) bool {
+	s := strconv.FormatUint(uint64(id), 10)
+	if _, err := user.LookupId(s); err == nil {
+		return true
+	}
+	if _, err := user.LookupGroupId(s); err == nil {
+		return true
+	}
+	return false
 }

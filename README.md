@@ -6,13 +6,13 @@ English | [简体中文](./README.zh.md)
 
 `weft` is a lightweight, container-friendly Go AI agent built around **Filesystem-as-Configuration**.
 
-Every model endpoint, agent persona, thinking policy, multimodal capability, and skill lives as a plain Markdown file with YAML front matter in a single root directory. All runtime state—per-user workspaces, JSONL session logs, and deduplicated image assets—is isolated under `./data/`, so you can bake configuration into a container image and mount a single data volume.
+Every model endpoint, agent persona, thinking policy, multimodal capability, skill, and MCP server lives as a plain Markdown file with YAML front matter in a single root directory. All runtime state—per-user workspaces, JSONL session logs, and deduplicated image assets—is isolated under `./data/`, so you can bake configuration into a container image and mount a single data volume.
 
 ## Highlights
 
 - **Filesystem-as-Configuration**: Define models (`./models/*.md`), agents (`./agents/*.md`), skills (`./skills/*/SKILL.md`), and MCP servers (`./mcp_servers/*.md`, supporting `stdio`, `sse`, and `streamable-http`) in readable Markdown with `${VAR}` / `${VAR:-default}` secret interpolation and isolated `.env` loading.
-- **Native Multi-Protocol LLM Layer**: Built on Go's standard HTTP client and an unlimited-line SSE parser supporting `openai`, `openai-responses`, `anthropic` (with `thinking.signature` / `redacted_thinking`), and `gemini` (with `thinkingConfig` & `thoughtSignature`).
-- **Full-Screen Terminal TUI**: Powered by Bubble Tea and Glamour with live Markdown/code rendering, collapsible thinking blocks (`Ctrl+T`), tool/subagent timers, inline approval cards, scrolling slash-command & argument autocomplete, and automatic plain-text fallback for pipes.
+- **Native Multi-Protocol LLM Layer**: Built on Go's standard HTTP client and a streaming SSE parser (bounded to 32 MiB per event) supporting `openai`, `openai-responses`, `anthropic` (with `thinking.signature` / `redacted_thinking`), and `gemini` (with `thinkingConfig` & `thoughtSignature`).
+- **Full-Screen Terminal TUI**: Powered by Bubble Tea and Glamour with live Markdown/code rendering, collapsible thinking blocks (`Ctrl+T`), tool/subagent timers, expandable inline approval cards, scrolling slash-command & argument autocomplete, and automatic plain-text fallback (`--no-tui` or pipes).
 - **Guided `weft setup` Mode**: Interactive model selector and `models.dev` configuration wizard, pre-session validation diagnostics, and `/fix` to resolve config issues with an embedded specification assistant.
 - **Single-Container Multi-User Isolation**: Kernel-enforced Linux per-user UID/GID separation (automatically active in Docker containers, no `docker.sock` or `--privileged` needed), Go `os.OpenRoot` symlink-safe workspace confinement, allowlisted `bash` environments, and SHA-256 deduplicated lazy-loaded session assets under `./data/users/<user>/`.
 

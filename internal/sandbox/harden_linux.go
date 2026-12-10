@@ -8,18 +8,81 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/yankeguo/weft/internal/session"
 )
 
+// Required Linux capability bits for multi-UID OS isolation.
+const (
+	capChown  uint64 = 1 << 0
+	capFowner uint64 = 1 << 3
+	capSetgid uint64 = 1 << 6
+	capSetuid uint64 = 1 << 7
+)
+
 // SupportsUIDIsolation reports whether the current process can enforce Linux
-// multi-UID OS isolation (requires Linux with effective UID 0).
+// multi-UID OS isolation (requires UID 0, required capabilities, and a UID/GID
+// namespace mapping that covers weft's [BaseUID..MaxUID] pool).
 func SupportsUIDIsolation() (bool, string) {
 	if os.Geteuid() != 0 {
 		return false, fmt.Sprintf("not running as root (euid=%d)", os.Geteuid())
 	}
+	if capEff, ok := readEffectiveCapabilities(); ok {
+		need := capChown | capFowner | capSetgid | capSetuid
+		if capEff&need != need {
+			return false, "missing required Linux capabilities (need CAP_CHOWN, CAP_FOWNER, CAP_SETGID, CAP_SETUID)"
+		}
+	}
+	if ok, reason := checkIDMapCoversRange("/proc/self/uid_map", BaseUID, MaxUID); !ok {
+		return false, reason
+	}
+	if ok, reason := checkIDMapCoversRange("/proc/self/gid_map", BaseUID, MaxUID); !ok {
+		return false, reason
+	}
 	return true, ""
+}
+
+func readEffectiveCapabilities() (uint64, bool) {
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "CapEff:") {
+			hexStr := strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
+			if v, err := strconv.ParseUint(hexStr, 16, 64); err == nil {
+				return v, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func checkIDMapCoversRange(path string, minID, maxID uint32) (bool, string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		// /proc not mounted or unreadable; do not falsely reject.
+		return true, ""
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		insideStart, err1 := strconv.ParseUint(fields[0], 10, 64)
+		length, err2 := strconv.ParseUint(fields[2], 10, 64)
+		if err1 != nil || err2 != nil || length == 0 {
+			continue
+		}
+		insideEnd := insideStart + length - 1
+		if insideStart <= uint64(minID) && insideEnd >= uint64(maxID) {
+			return true, ""
+		}
+	}
+	return false, fmt.Sprintf("%s does not map weft UID/GID range %d..%d (e.g. rootless container namespace)", path, minID, maxID)
 }
 
 // HardenRoot applies strict root-owned directory and file permissions across the
@@ -125,6 +188,9 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 	if mode == "" {
 		mode = DefaultMode()
 	}
+	if mode != ModeAuto && mode != ModeStrict && mode != ModeOff {
+		return nil, fmt.Errorf("invalid isolation mode %q (expected auto|strict|off)", mode)
+	}
 	if uctx == nil {
 		return nil, errors.New("user context is required")
 	}
@@ -132,6 +198,11 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve root dir: %w", err)
+	}
+
+	supported, reason := SupportsUIDIsolation()
+	if mode == ModeStrict && !supported {
+		return nil, fmt.Errorf("strict user isolation unavailable: %s (run container as UID 0 or set --isolation auto)", reason)
 	}
 
 	if err := os.MkdirAll(uctx.WorkspaceDir, 0o700); err != nil {
@@ -150,11 +221,7 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 		return iso, nil
 	}
 
-	supported, reason := SupportsUIDIsolation()
 	if !supported {
-		if mode == ModeStrict {
-			return nil, fmt.Errorf("strict user isolation unavailable: %s (run container as UID 0 or set --isolation auto)", reason)
-		}
 		iso.Notice = reason
 		return iso, nil
 	}
@@ -186,10 +253,13 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 	if err := lchownIgnoreROFS(uctx.UserDir, 0, int(uid)); err != nil {
 		return nil, err
 	}
-	if err := chmodIgnoreROFS(uctx.UserDir, 0o710); err != nil {
+	if err := chmodVerifyROFS(uctx.UserDir, 0o710, 0o007); err != nil {
 		return nil, err
 	}
 	if err := tightenIfExists(filepath.Join(uctx.UserDir, "user.yaml"), 0o600, 0, 0); err != nil {
+		return nil, err
+	}
+	if err := tightenIfExists(filepath.Join(uctx.UserDir, ".history"), 0o600, 0, 0); err != nil {
 		return nil, err
 	}
 
@@ -200,8 +270,15 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 	if err := lchownIgnoreROFS(uctx.SessionsDir, 0, 0); err != nil {
 		return nil, err
 	}
-	if err := chmodIgnoreROFS(uctx.SessionsDir, 0o700); err != nil {
+	if err := chmodVerifyROFS(uctx.SessionsDir, 0o700, 0o077); err != nil {
 		return nil, err
+	}
+
+	// Serialize per-user directory adoption to prevent TOCTOU races across concurrent startups.
+	userLockPath := filepath.Join(session.UsersRoot(absRoot), ".prepare-"+uctx.User+".lock")
+	if unlockUser, lerr := lockFile(userLockPath); lerr == nil {
+		_ = os.Chmod(userLockPath, 0o600)
+		defer unlockUser()
 	}
 
 	// User-owned private directories: 0700 uid:uid.
@@ -218,7 +295,7 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 
 // adoptUserOwnedDir sets dir to 0700 uid:uid. If dir was previously root-owned
 // (e.g., migrating an existing workspace), it safely Lchowns root-owned entries
-// inside without ever following symlinks.
+// inside through os.OpenRoot so intermediate symlink swaps cannot escape dir.
 func adoptUserOwnedDir(dir string, uid uint32) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
@@ -234,23 +311,25 @@ func adoptUserOwnedDir(dir string, uid uint32) error {
 	}
 
 	if curUID == 0 {
-		// One-time migration of pre-existing root-owned entries; strictly Lstat/Lchown, never follow symlinks.
-		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return fmt.Errorf("open root %s: %w", dir, err)
+		}
+		_ = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil || p == "." {
 				return nil
 			}
-			fi, err := os.Lstat(p)
+			rel := filepath.FromSlash(p)
+			fi, err := root.Lstat(rel)
 			if err != nil {
 				return nil
 			}
 			if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid == 0 {
-				_ = os.Lchown(p, int(uid), int(uid))
-			}
-			if fi.Mode()&os.ModeSymlink != 0 {
-				return nil
+				_ = root.Lchown(rel, int(uid), int(uid))
 			}
 			return nil
 		})
+		_ = root.Close()
 	}
 
 	if err := os.Lchown(dir, int(uid), int(uid)); err != nil {
@@ -271,12 +350,43 @@ func tightenIfExists(path string, mode os.FileMode, uid, gid int) error {
 		return err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
+		// Validate symlink target (e.g. Kubernetes Secret/ConfigMap mounts) is not group/world accessible.
+		targetInfo, serr := os.Stat(path)
+		if serr != nil {
+			if errors.Is(serr, os.ErrNotExist) {
+				return nil
+			}
+			return serr
+		}
+		if targetInfo.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("%s is a symlink whose target has insecure permissions %04o (must not be group/world accessible)", path, targetInfo.Mode().Perm())
+		}
 		return nil
 	}
 	if err := lchownIgnoreROFS(path, uid, gid); err != nil {
 		return err
 	}
-	return chmodIgnoreROFS(path, mode)
+	return chmodVerifyROFS(path, mode, 0o077)
+}
+
+func chmodVerifyROFS(path string, mode, forbiddenMask os.FileMode) error {
+	if err := os.Chmod(path, mode); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if errors.Is(err, syscall.EROFS) {
+			info, serr := os.Lstat(path)
+			if serr != nil {
+				return fmt.Errorf("chmod %s (read-only fs): %w", path, serr)
+			}
+			if info.Mode().Perm()&forbiddenMask != 0 {
+				return fmt.Errorf("read-only %s has insecure permissions %04o (required mode %04o; fix host/mount permissions)", path, info.Mode().Perm(), mode)
+			}
+			return nil
+		}
+		return fmt.Errorf("chmod %s: %w", path, err)
+	}
+	return nil
 }
 
 func chmodIgnoreROFS(path string, mode os.FileMode) error {

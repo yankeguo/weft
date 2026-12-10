@@ -156,8 +156,10 @@ func (m Model) DefaultThinkingEffort() string {
 	if slices.Contains(opts, config.EffortMedium) {
 		return config.EffortMedium
 	}
-	if len(opts) > 0 {
-		return opts[0]
+	for _, opt := range opts {
+		if opt != config.EffortNone {
+			return opt
+		}
 	}
 	return config.EffortMedium
 }
@@ -196,6 +198,9 @@ func Parse(r io.Reader) (*Catalog, error) {
 	var raw map[string]Provider
 	if err := json.NewDecoder(r).Decode(&raw); err != nil {
 		return nil, fmt.Errorf("decode models.dev catalog: %w", err)
+	}
+	if len(raw) == 0 {
+		return nil, errors.New("models.dev catalog is empty")
 	}
 
 	// Normalize missing IDs from map keys.
@@ -265,13 +270,16 @@ func fetchRemote(ctx context.Context, client *http.Client, apiURL string) (*Cata
 	if err != nil {
 		return nil, fmt.Errorf("fetch %s: %w", apiURL, err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("fetch %s: HTTP %d", apiURL, resp.StatusCode)
 	}
 
-	return Parse(resp.Body)
+	return Parse(io.LimitReader(resp.Body, 64*1024*1024))
 }
 
 var popularProviderOrder = map[string]int{
@@ -320,7 +328,10 @@ func (c *Catalog) FilterProviders(query string) []Provider {
 		if ra != rb {
 			return ra - rb
 		}
-		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+		if c := strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); c != 0 {
+			return c
+		}
+		return strings.Compare(strings.ToLower(a.ID), strings.ToLower(b.ID))
 	})
 	return out
 }

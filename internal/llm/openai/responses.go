@@ -46,7 +46,7 @@ func (p *ResponsesProvider) Stream(ctx context.Context, req *llm.GenerateRequest
 	if err != nil {
 		return nil, err
 	}
-	defer httpResp.Body.Close()
+	defer llm.DrainAndClose(httpResp.Body)
 
 	thinking := req.EffectiveThinking()
 	if !req.Model.Streaming {
@@ -62,6 +62,16 @@ func buildResponsesPayload(req *llm.GenerateRequest) map[string]any {
 
 	for _, msg := range msgs {
 		switch msg.Role {
+		case llm.RoleSystem:
+			if txt := msg.TextContent(); txt != "" {
+				input = append(input, map[string]any{
+					"type": "message",
+					"role": "system",
+					"content": []map[string]any{
+						{"type": "input_text", "text": txt},
+					},
+				})
+			}
 		case llm.RoleUser:
 			content := make([]map[string]any, 0, len(msg.Parts))
 			for _, part := range msg.Parts {
@@ -121,7 +131,7 @@ func buildResponsesPayload(req *llm.GenerateRequest) map[string]any {
 				input = append(input, map[string]any{
 					"type":    "function_call_output",
 					"call_id": part.ToolCallID,
-					"output":  strings.Join(texts, "\n"),
+					"output":  formatOpenAIToolContent(texts, part.IsError),
 				})
 			}
 			if len(extraImages) > 0 {
@@ -147,6 +157,7 @@ func buildResponsesPayload(req *llm.GenerateRequest) map[string]any {
 	}
 
 	thinking := req.EffectiveThinking()
+	reasoningActive := thinking.Enabled && thinking.Effort != "" && thinking.Effort != config.EffortNone
 	if thinking.Enabled {
 		reasoning := map[string]any{}
 		if thinking.Effort != "" && thinking.Effort != config.EffortNone {
@@ -160,11 +171,13 @@ func buildResponsesPayload(req *llm.GenerateRequest) map[string]any {
 		}
 	}
 
-	if temp := req.EffectiveTemperature(); temp != nil {
-		payload["temperature"] = *temp
-	}
-	if m.TopP != nil {
-		payload["top_p"] = *m.TopP
+	if !(isOfficialOpenAIURL(m.EffectiveURL()) && reasoningActive) {
+		if temp := req.EffectiveTemperature(); temp != nil {
+			payload["temperature"] = *temp
+		}
+		if m.TopP != nil {
+			payload["top_p"] = *m.TopP
+		}
 	}
 
 	if m.Tools && len(req.Tools) > 0 {
@@ -221,11 +234,12 @@ func (u *responsesUsage) toLLM() llm.Usage {
 }
 
 type respFuncAcc struct {
-	itemID string
-	callID string
-	name   string
-	args   strings.Builder
-	done   bool
+	itemID  string
+	callID  string
+	name    string
+	args    strings.Builder
+	started bool
+	done    bool
 }
 
 func parseResponsesStream(ctx context.Context, r io.Reader, includeThoughts bool, emit func(llm.StreamEvent) error) (*llm.Response, error) {
@@ -236,15 +250,22 @@ func parseResponsesStream(ctx context.Context, r io.Reader, includeThoughts bool
 		funcs       = make(map[string]*respFuncAcc)
 		usage       llm.Usage
 		stopReason  string
+		sawTerminal bool
 	)
 
 	err := llm.ReadSSE(ctx, r, func(ev llm.SSEEvent) error {
 		data := strings.TrimSpace(ev.Data)
-		if data == "" || data == "[DONE]" {
+		if data == "" {
+			return nil
+		}
+		if data == "[DONE]" {
+			sawTerminal = true
 			return nil
 		}
 		var raw struct {
 			Type      string `json:"type"`
+			Code      string `json:"code"`
+			Message   string `json:"message"`
 			Delta     string `json:"delta"`
 			ItemID    string `json:"item_id"`
 			Arguments string `json:"arguments"`
@@ -259,10 +280,12 @@ func parseResponsesStream(ctx context.Context, r io.Reader, includeThoughts bool
 				Status string          `json:"status"`
 				Usage  *responsesUsage `json:"usage"`
 				Error  *struct {
+					Code    string `json:"code"`
 					Message string `json:"message"`
 				} `json:"error"`
 			} `json:"response"`
 			Error *struct {
+				Code    string `json:"code"`
 				Message string `json:"message"`
 			} `json:"error"`
 		}
@@ -294,10 +317,14 @@ func parseResponsesStream(ctx context.Context, r io.Reader, includeThoughts bool
 				if key == "" {
 					key = raw.Item.CallID
 				}
+				if key == "" {
+					key = randomCallID("fc", len(funcOrder))
+				}
 				acc := &respFuncAcc{
-					itemID: key,
-					callID: raw.Item.CallID,
-					name:   raw.Item.Name,
+					itemID:  key,
+					callID:  raw.Item.CallID,
+					name:    raw.Item.Name,
+					started: true,
 				}
 				if acc.callID == "" {
 					acc.callID = key
@@ -335,14 +362,23 @@ func parseResponsesStream(ctx context.Context, r io.Reader, includeThoughts bool
 				if key == "" {
 					key = raw.Item.CallID
 				}
+				if key == "" {
+					key = randomCallID("fc", len(funcOrder))
+				}
 				acc, ok := funcs[key]
 				if !ok {
 					acc = &respFuncAcc{itemID: key, callID: raw.Item.CallID, name: raw.Item.Name}
+					if acc.callID == "" {
+						acc.callID = key
+					}
 					funcOrder = append(funcOrder, key)
 					funcs[key] = acc
 				}
 				if raw.Item.CallID != "" {
 					acc.callID = raw.Item.CallID
+				}
+				if acc.callID == "" {
+					acc.callID = key
 				}
 				if raw.Item.Name != "" {
 					acc.name = raw.Item.Name
@@ -351,26 +387,49 @@ func parseResponsesStream(ctx context.Context, r io.Reader, includeThoughts bool
 					acc.args.Reset()
 					acc.args.WriteString(raw.Item.Arguments)
 				}
+				if !acc.started {
+					acc.started = true
+					if err := emit(llm.StreamEvent{
+						Type:       llm.EventToolCallStart,
+						ToolCallID: acc.callID,
+						ToolName:   acc.name,
+					}); err != nil {
+						return err
+					}
+				}
 				acc.done = true
 			}
 		case "response.completed", "response.incomplete":
+			sawTerminal = true
 			if raw.Response != nil {
 				stopReason = raw.Response.Status
 				if raw.Response.Usage != nil {
 					usage = raw.Response.Usage.toLLM()
-					return emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &usage})
+					u := usage
+					return emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &u})
 				}
 			}
 		case "response.failed":
 			msg := "response failed"
 			if raw.Response != nil && raw.Response.Error != nil && raw.Response.Error.Message != "" {
 				msg = raw.Response.Error.Message
+				if raw.Response.Error.Code != "" {
+					msg = raw.Response.Error.Code + ": " + msg
+				}
 			}
 			return fmt.Errorf("openai-responses: %s", msg)
 		case "error":
 			msg := "stream error"
 			if raw.Error != nil && raw.Error.Message != "" {
 				msg = raw.Error.Message
+				if raw.Error.Code != "" {
+					msg = raw.Error.Code + ": " + msg
+				}
+			} else if raw.Message != "" {
+				msg = raw.Message
+				if raw.Code != "" {
+					msg = raw.Code + ": " + msg
+				}
 			}
 			return fmt.Errorf("openai-responses: %s", msg)
 		}
@@ -378,6 +437,9 @@ func parseResponsesStream(ctx context.Context, r io.Reader, includeThoughts bool
 	})
 	if err != nil {
 		return nil, err
+	}
+	if !sawTerminal {
+		return nil, fmt.Errorf("openai-responses: stream ended unexpectedly before completion")
 	}
 
 	var parts []llm.ContentPart
@@ -389,7 +451,11 @@ func parseResponsesStream(ctx context.Context, r io.Reader, includeThoughts bool
 	}
 	for _, key := range funcOrder {
 		acc := funcs[key]
-		part := llm.ToolCallPart(acc.callID, acc.name, json.RawMessage(acc.args.String()))
+		rawArgs := strings.TrimSpace(acc.args.String())
+		if rawArgs != "" && !llm.IsValidJSONObject(json.RawMessage(rawArgs)) {
+			return nil, fmt.Errorf("openai-responses: truncated or invalid JSON arguments for tool %q", acc.name)
+		}
+		part := llm.ToolCallPart(acc.callID, acc.name, json.RawMessage(rawArgs))
 		parts = append(parts, part)
 		if err := emit(llm.StreamEvent{
 			Type:       llm.EventToolCallDone,
@@ -414,9 +480,14 @@ func parseResponsesStream(ctx context.Context, r io.Reader, includeThoughts bool
 
 func parseResponsesNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamEvent) error) (*llm.Response, error) {
 	var body struct {
-		Status string          `json:"status"`
+		Status string `json:"status"`
+		Error  *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
 		Usage  *responsesUsage `json:"usage"`
 		Output []struct {
+			ID        string `json:"id"`
 			Type      string `json:"type"`
 			CallID    string `json:"call_id"`
 			Name      string `json:"name"`
@@ -433,19 +504,37 @@ func parseResponsesNonStream(r io.Reader, includeThoughts bool, emit func(llm.St
 	if err := json.NewDecoder(r).Decode(&body); err != nil {
 		return nil, fmt.Errorf("openai-responses decode response: %w", err)
 	}
+	if body.Error != nil && body.Error.Message != "" {
+		msg := body.Error.Message
+		if body.Error.Code != "" {
+			msg = body.Error.Code + ": " + msg
+		}
+		return nil, fmt.Errorf("openai-responses: %s", msg)
+	}
+	if body.Status == "failed" {
+		return nil, fmt.Errorf("openai-responses: response failed")
+	}
 
 	var parts []llm.ContentPart
-	for _, item := range body.Output {
+	for i, item := range body.Output {
 		switch item.Type {
 		case "reasoning":
-			var sb strings.Builder
+			var segs []string
 			for _, s := range item.Summary {
-				sb.WriteString(s.Text)
+				if s.Text != "" {
+					segs = append(segs, s.Text)
+				}
 			}
-			if sb.Len() > 0 {
-				parts = append(parts, llm.ThinkingPart(sb.String(), ""))
+			for _, c := range item.Content {
+				if c.Text != "" {
+					segs = append(segs, c.Text)
+				}
+			}
+			if len(segs) > 0 {
+				combined := strings.Join(segs, "\n")
+				parts = append(parts, llm.ThinkingPart(combined, ""))
 				if includeThoughts {
-					if err := emit(llm.StreamEvent{Type: llm.EventThinkingDelta, Thinking: sb.String()}); err != nil {
+					if err := emit(llm.StreamEvent{Type: llm.EventThinkingDelta, Thinking: combined}); err != nil {
 						return nil, err
 					}
 				}
@@ -460,7 +549,14 @@ func parseResponsesNonStream(r io.Reader, includeThoughts bool, emit func(llm.St
 				}
 			}
 		case "function_call":
-			tc := llm.ToolCallPart(item.CallID, item.Name, json.RawMessage(item.Arguments))
+			callID := item.CallID
+			if callID == "" {
+				callID = item.ID
+			}
+			if callID == "" {
+				callID = randomCallID("fc", i)
+			}
+			tc := llm.ToolCallPart(callID, item.Name, json.RawMessage(item.Arguments))
 			parts = append(parts, tc)
 			if err := emit(llm.StreamEvent{Type: llm.EventToolCallStart, ToolCallID: tc.ToolCallID, ToolName: tc.ToolName}); err != nil {
 				return nil, err
@@ -473,7 +569,8 @@ func parseResponsesNonStream(r io.Reader, includeThoughts bool, emit func(llm.St
 
 	usage := body.Usage.toLLM()
 	if body.Usage != nil {
-		if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &usage}); err != nil {
+		u := usage
+		if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &u}); err != nil {
 			return nil, err
 		}
 	}

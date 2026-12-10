@@ -182,3 +182,42 @@ func TestProviderParsesThinkingTokensAndEmptyToolInput(t *testing.T) {
 		t.Fatalf("unexpected usage: %+v", resp.Usage)
 	}
 }
+
+func TestAnthropicSkipsForeignSignatureAndRejectsTruncatedSSE(t *testing.T) {
+	var capturedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+		fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\n")
+	}))
+	defer srv.Close()
+
+	model := &config.ModelConfig{
+		Name:      "claude-trunc",
+		Provider:  config.ProviderAnthropic,
+		URL:       srv.URL,
+		Model:     "claude-sonnet-4-6",
+		APIKey:    "sk-ant",
+		Streaming: true,
+	}
+	req := &llm.GenerateRequest{
+		Model: model,
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart("hi")}},
+			{Role: llm.RoleAssistant, Parts: []llm.ContentPart{
+				llm.ThinkingPartForProvider("gemini thought", "sig_gemini_only", config.ProviderGemini),
+				llm.TextPart("answer"),
+			}},
+			{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart("next")}},
+		},
+	}
+	_, err := NewProvider(srv.Client()).Stream(context.Background(), req, nil)
+	if err == nil || !strings.Contains(err.Error(), "stream ended unexpectedly") {
+		t.Fatalf("expected truncated stream error, got: %v", err)
+	}
+	raw, _ := json.Marshal(capturedBody)
+	if strings.Contains(string(raw), "sig_gemini_only") {
+		t.Fatalf("Anthropic request must not echo Gemini-owned signature: %s", string(raw))
+	}
+}

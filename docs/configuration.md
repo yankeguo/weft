@@ -31,7 +31,7 @@ thinking:                        # Accepts scalar shorthand (`thinking: high`) o
   effort: medium                 # none | minimal | low | medium | high | xhigh | max
   budget_tokens: 0               # Optional explicit thinking budget (Anthropic / Gemini 2.5)
   include_thoughts: true         # Stream reasoning text to UI (default: true)
-temperature: 0.7                 # Optional (automatically omitted on Anthropic when thinking is enabled)
+temperature: 0.7                 # Optional (omitted on Anthropic with thinking and official OpenAI reasoning models)
 top_p: 0.95                      # Optional
 stop: []                         # Optional stop sequences
 extra_body: {}                   # Arbitrary top-level JSON fields merged into upstream requests
@@ -193,9 +193,10 @@ Use GitHub MCP tools for repository, issue, and pull-request lookups.
 
 ### MCP Field Notes
 
-- **Tool naming**: Each exposed remote tool is registered as `mcp__<server>__<tool>` (non-alphanumeric characters normalized to `_`; truncated deterministically to 64 chars if needed).
+- **Aliases**: `type` / `protocol` are accepted as aliases for `transport`; `http` / `streamable_http` are accepted as aliases for `streamable-http`.
+- **Tool naming**: Each exposed remote tool is registered as `mcp__<server>__<tool>` (non-alphanumeric characters normalized to `_`; truncated and disambiguated deterministically within 64 chars if needed).
 - **Approval policy (`approval`)**:
-  - `ask` (default): treats tools annotated with `annotations.readOnlyHint: true` as non-mutating and requires approval for all other tools.
+  - `ask` (default): treats tools annotated with `annotations.readOnlyHint: true` (and not `destructiveHint: true`) as non-mutating and requires approval for all other tools.
   - `always`: marks all tools on this server as mutating (always asks in `ask` mode; blocked in `readonly` mode).
   - `never`: marks all tools on this server as read-only / non-mutating.
 - **Connection scope (`scope`)**:
@@ -218,7 +219,7 @@ GEMINI_API_KEY=AIza...
 
 - Always keep `.env` in `.gitignore` (and never hardcode raw secrets inside `./models/*.md`).
 - Process environment variables always take precedence over `./.env`.
-- `./.env` values are used only for in-memory config interpolation and are never passed to `bash` tool subprocesses.
+- `./.env` values are used only for in-memory config interpolation and are never passed to `bash` tool subprocesses by default (only variables explicitly opted in via `WEFT_BASH_ENV_PASS` are forwarded; `WEFT_*`, reserved sandbox variables, and loader/shell injection variables remain always blocked).
 
 ---
 
@@ -226,11 +227,12 @@ GEMINI_API_KEY=AIza...
 
 Run `weft check` (or `/check` inside `weft setup`) to validate:
 
-- YAML front matter syntax, supported `provider` values, and valid MCP `transport` / `approval` / `scope` / `command` / `url` fields.
-- Unresolved `${VAR}` references and likely hardcoded API keys or secrets (in `./models/*.md` and `./mcp_servers/*.md`).
-- Positive `timeout`, non-negative `max_turns` / `budget_tokens`, and Anthropic `max_tokens > budget_tokens`.
-- Missing default model when agents omit `model:`, multiple `default: true` declarations, and unknown `model`, `tools`, `skills`, `mcp_servers`, or `subagents` cross-references.
-- Missing skill `description` fields.
+- YAML front matter syntax, supported `provider` values, valid HTTP(S) `url`, and valid MCP `transport` / `approval` / `scope` / `command` / `url` fields.
+- Unresolved `${VAR}` references and likely hardcoded API keys or secrets (in `./models/*.md` api_key/headers and `./mcp_servers/*.md` env/headers/args).
+- Positive `timeout`, non-negative `context_window` / `max_tokens` / `max_turns` / `budget_tokens`, valid `temperature` / `top_p` ranges, and Anthropic `max_tokens > budget_tokens`.
+- Missing default model when agents omit `model:`, multiple `default: true` declarations, valid glob syntax in `tools` / `disallowed_tools`, and unknown `model`, `tools`, `skills`, `mcp_servers`, or `subagents` cross-references.
+- Missing skill `description` fields and duplicate skill names.
+- `WEFT_BASH_ENV_PASS` glob syntax, `WEFT_APPROVAL` value, and `--isolation strict` host readiness (`weft check`).
 
 ---
 
