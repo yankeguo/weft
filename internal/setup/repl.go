@@ -22,7 +22,6 @@ import (
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
-	"github.com/yankeguo/weft/internal/modelsdev"
 	"github.com/yankeguo/weft/internal/tools"
 	"github.com/yankeguo/weft/internal/ui"
 )
@@ -56,11 +55,9 @@ type setupState struct {
 
 // Run executes the complete `weft setup` lifecycle in opts.RootDir:
 // 1. Ensure models/, agents/, skills/ exist; populate starter placeholders (excluding models/) if all are empty.
-// 2. Resolve setup model:
-//    - models/ empty -> launch models.dev interactive wizard to create a default model
-//    - models/ has an explicit default: true model -> use it directly
-//    - models/ non-empty without default: true -> ask user to select one
-// 3. Enter Setup TUI operating directly on RootDir with only the embedded weft-setup-guide skill loaded.
+// 2. Always show the unified model selector (default models pinned first, plus "+ Configure a new model (models.dev wizard)").
+// 3. Validate the weft directory and print all discovered issues before entering the Setup REPL.
+// 4. Enter Setup REPL directly on RootDir with only the embedded weft-setup-guide skill loaded (supporting /fix and /check).
 func Run(ctx context.Context, opts Options) error {
 	rootDir := opts.RootDir
 	if strings.TrimSpace(rootDir) == "" {
@@ -95,42 +92,37 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
+	// Always present the unified model selection screen (default models pinned first,
+	// plus the "+ Configure a new model (models.dev wizard)" entry).
+	orderedModels := OrderedModelsForSetup(reg)
+	choice, err := RunSetupModelSelector(ctx, rootDir, orderedModels, opts.IsTTY, opts.Stdin, opts.Stdout, opts.HTTPClient, opts.ModelsDevURL)
+	if err != nil {
+		if errors.Is(err, ErrSetupCancelled) {
+			fmt.Fprintln(opts.Stdout, "Setup cancelled.")
+			return nil
+		}
+		return err
+	}
+
 	var (
 		activeModel *config.ModelConfig
-		cachedCat   *modelsdev.Catalog
+		cachedCat   = choice.Catalog
 	)
-
-	switch {
-	case len(reg.Models) == 0:
-		if !opts.IsTTY {
-			return errors.New("models/ is empty; run `weft setup` in an interactive terminal to launch the models.dev setup wizard")
-		}
-		draft, cat, err := RunModelWizard(ctx, rootDir, opts.HTTPClient, opts.ModelsDevURL)
-		if err != nil {
-			if errors.Is(err, ErrSetupCancelled) {
-				fmt.Fprintln(opts.Stdout, "Setup cancelled.")
-				return nil
-			}
-			return err
-		}
-		cachedCat = cat
-		writtenPath, err := WriteModelDraft(rootDir, *draft)
+	if choice.NewDraft != nil {
+		writtenPath, err := WriteModelDraft(rootDir, *choice.NewDraft)
 		if err != nil {
 			return err
 		}
-		relWritten := writtenPath
-		if r, rerr := filepath.Rel(rootDir, writtenPath); rerr == nil {
-			relWritten = "./" + filepath.ToSlash(r)
-		}
-		fmt.Fprintf(opts.Stdout, "Saved default model to %s\n", relWritten)
-		if strings.TrimSpace(draft.APIKeyValue) != "" && strings.TrimSpace(draft.EnvVar) != "" {
-			fmt.Fprintf(opts.Stdout, "Saved %s to ./.env (mode 0600)\n", draft.EnvVar)
+		fmt.Fprintf(opts.Stdout, "Saved model to %s\n", relDisplayPath(rootDir, writtenPath))
+		if strings.TrimSpace(choice.NewDraft.APIKeyValue) != "" && strings.TrimSpace(choice.NewDraft.EnvVar) != "" {
+			fmt.Fprintf(opts.Stdout, "Saved %s to ./.env (mode 0600)\n", choice.NewDraft.EnvVar)
 		}
 		reg, err = config.Load(rootDir)
 		if err != nil {
 			return err
 		}
-		if m, ok := reg.ExplicitDefaultModel(); ok {
+		modelKey := strings.Trim(filepath.ToSlash(strings.TrimSuffix(strings.TrimSpace(choice.NewDraft.LocalName), ".md")), "/")
+		if m, ok := reg.Models[modelKey]; ok {
 			activeModel = m
 		} else {
 			activeModel, err = reg.ResolveModel(nil)
@@ -138,26 +130,8 @@ func Run(ctx context.Context, opts Options) error {
 				return err
 			}
 		}
-
-	default:
-		if defModel, ok := reg.ExplicitDefaultModel(); ok {
-			activeModel = defModel
-		} else {
-			names := reg.ModelNames()
-			models := make([]*config.ModelConfig, 0, len(names))
-			for _, n := range names {
-				models = append(models, reg.Models[n])
-			}
-			picked, err := RunModelPicker(models, opts.IsTTY, opts.Stdin, opts.Stdout)
-			if err != nil {
-				if errors.Is(err, ErrSetupCancelled) {
-					fmt.Fprintln(opts.Stdout, "Setup cancelled.")
-					return nil
-				}
-				return err
-			}
-			activeModel = picked
-		}
+	} else {
+		activeModel = choice.Existing
 	}
 
 	// Build isolated setup registry: do NOT load user ./skills/, ./agents/, or ./AGENTS.md.
@@ -214,6 +188,8 @@ func Run(ctx context.Context, opts Options) error {
 	st.opts.ApprovalMode = approvalMode
 
 	st.printBanner(setupSkill)
+	st.printPreREPLDiagnostics()
+
 	if opts.IsTTY {
 		return st.runReadlineLoop(ctx)
 	}
@@ -244,9 +220,42 @@ func (st *setupState) printBanner(skill *config.SkillConfig) {
 	fmt.Fprintf(st.opts.Stdout, "  model: %s (%s / %s, vision=%v)\n",
 		st.model.Name, st.model.Provider, st.model.EffectiveModelID(), st.model.Vision)
 	fmt.Fprintf(st.opts.Stdout, "  skill: %s (built-in setup guide; workspace skills disabled)\n", skill.Name)
-	fmt.Fprintln(st.opts.Stdout, "Describe what you want to configure in this weft directory.")
-	fmt.Fprintln(st.opts.Stdout, "Type /help for commands (/check to validate configs), Ctrl+C to interrupt a turn, Ctrl+D or /exit to quit.")
+	fmt.Fprintln(st.opts.Stdout, "Type /help for commands (/check to validate, /fix to auto-resolve issues), Ctrl+D or /exit to quit.")
+}
+
+func (st *setupState) printPreREPLDiagnostics() {
+	reg, err := config.Load(st.rootDir)
+	if err != nil {
+		fmt.Fprintf(st.opts.Stderr, "Config check failed: %v\n\n", err)
+		return
+	}
+	diags := reg.Validate()
+	if len(diags) == 0 {
+		fmt.Fprintln(st.opts.Stdout, "Config check: OK (no issues found)")
+		fmt.Fprintln(st.opts.Stdout)
+		return
+	}
+
+	fmt.Fprintf(st.opts.Stdout, "\nConfig check found %d issue(s):\n", len(diags))
+	for _, d := range diags {
+		fmt.Fprintf(st.opts.Stdout, "  %s\n", formatDiagnostic(st.rootDir, d))
+	}
+	fmt.Fprintln(st.opts.Stdout, "Tip: run `/fix` to send these issues into the conversation and resolve them with the assistant.")
 	fmt.Fprintln(st.opts.Stdout)
+}
+
+func formatDiagnostic(rootDir string, d config.Diagnostic) string {
+	if d.File != "" {
+		return fmt.Sprintf("[%s] %s: %s", d.Severity, relDisplayPath(rootDir, d.File), d.Message)
+	}
+	return fmt.Sprintf("[%s] %s", d.Severity, d.Message)
+}
+
+func relDisplayPath(rootDir, fullPath string) string {
+	if rel, err := filepath.Rel(rootDir, fullPath); err == nil && !strings.HasPrefix(rel, "..") {
+		return "./" + filepath.ToSlash(rel)
+	}
+	return fullPath
 }
 
 func (st *setupState) promptString() string {
@@ -321,29 +330,54 @@ func (st *setupState) handleLine(ctx context.Context, raw string) (bool, error) 
 		return false, nil
 	}
 	if strings.HasPrefix(line, "/") {
-		return st.handleSlashCommand(line)
+		return st.handleSlashCommand(ctx, line)
 	}
 	return false, st.executeTurn(ctx, line)
 }
 
-func (st *setupState) handleSlashCommand(line string) (bool, error) {
-	cmd, _, _ := strings.Cut(line, " ")
+func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool, error) {
+	cmd, rest, _ := strings.Cut(line, " ")
 	cmd = strings.ToLower(strings.TrimSpace(cmd))
+	rest = strings.TrimSpace(rest)
 
 	switch cmd {
 	case "/exit", "/quit", "/q":
 		return true, nil
 	case "/help", "/h":
 		fmt.Fprint(st.opts.Stdout, `Setup Commands:
-  /check     Validate all ./models, ./agents, ./skills, and env references
-  /models    List current models in ./models/
-  /agents    List current agents in ./agents/
-  /skills    List current skills in ./skills/
-  /clear     Clear current setup conversation history
-  /usage     Show cumulative token usage for this setup session
-  /exit      Exit setup mode
+  /fix [note]  Inject current config check issues into conversation and ask assistant to help fix them
+  /check       Validate all ./models, ./agents, ./skills, and env references
+  /models      List current models in ./models/
+  /agents      List current agents in ./agents/
+  /skills      List current skills in ./skills/
+  /clear       Clear current setup conversation history
+  /usage       Show cumulative token usage for this setup session
+  /exit        Exit setup mode
 `)
 		return false, nil
+	case "/fix":
+		reg, err := config.Load(st.rootDir)
+		if err != nil {
+			return false, err
+		}
+		diags := reg.Validate()
+		if len(diags) == 0 {
+			fmt.Fprintln(st.opts.Stdout, "No configuration issues found — everything passes validation.")
+			return false, nil
+		}
+		var sb strings.Builder
+		sb.WriteString("Please inspect and help fix the following configuration issues detected by `weft check` in this weft root directory:\n\n")
+		for i, d := range diags {
+			fmt.Fprintf(&sb, "%d. %s\n", i+1, formatDiagnostic(st.rootDir, d))
+		}
+		if rest != "" {
+			sb.WriteString("\nAdditional user instructions:\n")
+			sb.WriteString(rest)
+			sb.WriteString("\n")
+		}
+		sb.WriteString("\nInspect the relevant files first, propose or apply clean fixes adhering to the weft specification, and explain what was resolved.")
+		fmt.Fprintf(st.opts.Stdout, "Sending %d configuration issue(s) to the setup assistant...\n", len(diags))
+		return false, st.executeTurn(ctx, sb.String())
 	case "/check":
 		reg, err := config.Load(st.rootDir)
 		if err != nil {
@@ -359,26 +393,25 @@ func (st *setupState) handleSlashCommand(line string) (bool, error) {
 			return false, nil
 		}
 		for _, d := range diags {
-			fmt.Fprintln(st.opts.Stdout, " ", d.String())
+			fmt.Fprintf(st.opts.Stdout, "  %s\n", formatDiagnostic(st.rootDir, d))
 		}
+		fmt.Fprintln(st.opts.Stdout, "Tip: run `/fix` to let the assistant help resolve these issues.")
 		return false, nil
 	case "/models":
 		reg, err := config.Load(st.rootDir)
 		if err != nil {
 			return false, err
 		}
-		names := reg.ModelNames()
-		if len(names) == 0 {
+		ordered := OrderedModelsForSetup(reg)
+		if len(ordered) == 0 {
 			fmt.Fprintln(st.opts.Stdout, "No models in ./models/.")
 			return false, nil
 		}
-		defName := reg.DefaultModelName()
 		tw := tabwriter.NewWriter(st.opts.Stdout, 0, 2, 2, ' ', 0)
 		fmt.Fprintln(tw, "NAME\tPROVIDER\tMODEL ID\tVISION\tAPI KEY")
-		for _, n := range names {
-			m := reg.Models[n]
+		for _, m := range ordered {
 			label := m.Name
-			if m.Name == defName {
+			if m.Default {
 				label += "*"
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\n", label, m.Provider, m.EffectiveModelID(), m.Vision, m.MaskedAPIKey())
@@ -395,7 +428,7 @@ func (st *setupState) handleSlashCommand(line string) (bool, error) {
 			return false, nil
 		}
 		defName := reg.DefaultAgentName()
-		defModel := reg.DefaultModelName()
+		defModel, hasDefModel := reg.ExplicitDefaultModel()
 		tw := tabwriter.NewWriter(st.opts.Stdout, 0, 2, 2, ' ', 0)
 		fmt.Fprintln(tw, "NAME\tMODEL\tDESCRIPTION")
 		for _, n := range names {
@@ -405,8 +438,12 @@ func (st *setupState) handleSlashCommand(line string) (bool, error) {
 				label += "*"
 			}
 			ms := ag.Model
-			if ms == "" && defModel != "" {
-				ms = defModel + " (default)"
+			if ms == "" {
+				if hasDefModel {
+					ms = defModel.Name + " (default)"
+				} else {
+					ms = "(missing default model)"
+				}
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\n", label, ms, ag.Description)
 		}
@@ -451,7 +488,6 @@ func (st *setupState) refreshActiveModel() {
 }
 
 func (st *setupState) executeTurn(ctx context.Context, text string) error {
-	// Pick up any .env or active model file edits made during setup.
 	st.refreshActiveModel()
 
 	turnCtx, cancel := context.WithCancel(ctx)
@@ -501,7 +537,7 @@ func (st *setupState) executeTurn(ctx context.Context, text string) error {
 
 type setupCompleter struct{}
 
-var setupSlashCommands = []string{"/help", "/check", "/models", "/agents", "/skills", "/clear", "/usage", "/exit"}
+var setupSlashCommands = []string{"/help", "/fix", "/check", "/models", "/agents", "/skills", "/clear", "/usage", "/exit"}
 
 func (*setupCompleter) Do(line []rune, pos int) ([][]rune, int) {
 	prefix := string(line[:pos])

@@ -467,9 +467,28 @@ func (r *Registry) ResolveModel(agent *AgentConfig) (*ModelConfig, error) {
 	return r.Models[names[0]], nil
 }
 
+var builtinToolNames = map[string]bool{
+	"*":              true,
+	"read_file":      true,
+	"write_file":     true,
+	"edit_file":      true,
+	"glob":           true,
+	"grep":           true,
+	"bash":           true,
+	"load_skill":     true,
+	"delegate_agent": true,
+}
+
 // Validate runs cross-reference and configuration integrity checks and returns all diagnostics.
 func (r *Registry) Validate() []Diagnostic {
 	diags := append([]Diagnostic(nil), r.Diagnostics...)
+
+	if len(r.Models) == 0 {
+		diags = append(diags, Diagnostic{
+			Severity: "error",
+			Message:  "no models configured in ./models/",
+		})
+	}
 
 	var defaultModels []string
 	for _, name := range r.ModelNames() {
@@ -482,6 +501,13 @@ func (r *Registry) Validate() []Diagnostic {
 				Severity: "error",
 				File:     m.SourcePath,
 				Message:  fmt.Sprintf("model %q has unsupported provider %q (expected openai|openai-responses|anthropic|gemini)", name, m.Provider),
+			})
+		}
+		if looksLikeHardcodedSecret(m.RawAPIKey) {
+			diags = append(diags, Diagnostic{
+				Severity: "warning",
+				File:     m.SourcePath,
+				Message:  fmt.Sprintf("model %q appears to contain a hardcoded api_key; use ${ENV_VAR} and store secrets in ./.env", name),
 			})
 		}
 		for _, envVar := range m.MissingEnvVars {
@@ -512,6 +538,13 @@ func (r *Registry) Validate() []Diagnostic {
 			Message:  fmt.Sprintf("multiple models marked default: true (%s); %q will be used", strings.Join(defaultModels, ", "), defaultModels[0]),
 		})
 	}
+	hasDefaultModel := len(defaultModels) > 0
+	if len(r.Models) > 0 && !hasDefaultModel && len(r.Agents) == 0 {
+		diags = append(diags, Diagnostic{
+			Severity: "warning",
+			Message:  "no model in ./models/ is marked default: true",
+		})
+	}
 
 	var defaultAgents []string
 	for _, name := range r.AgentNames() {
@@ -527,9 +560,48 @@ func (r *Registry) Validate() []Diagnostic {
 					Message:  fmt.Sprintf("agent %q references unknown model %q", name, ag.Model),
 				})
 			}
+		} else if !hasDefaultModel {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     ag.SourcePath,
+				Message:  fmt.Sprintf("agent %q does not specify a model and no model in ./models/ is marked default: true", name),
+			})
+		}
+		if ag.MaxTurns < 0 {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     ag.SourcePath,
+				Message:  fmt.Sprintf("agent %q has negative max_turns (%d)", name, ag.MaxTurns),
+			})
+		}
+		for _, tname := range ag.Tools {
+			if !builtinToolNames[tname] {
+				diags = append(diags, Diagnostic{
+					Severity: "warning",
+					File:     ag.SourcePath,
+					Message:  fmt.Sprintf("agent %q references unknown tool %q in tools", name, tname),
+				})
+			}
+		}
+		for _, tname := range ag.DisallowedTools {
+			if !builtinToolNames[tname] {
+				diags = append(diags, Diagnostic{
+					Severity: "warning",
+					File:     ag.SourcePath,
+					Message:  fmt.Sprintf("agent %q references unknown tool %q in disallowed_tools", name, tname),
+				})
+			}
 		}
 		for _, sub := range ag.Subagents {
 			if sub == "*" {
+				continue
+			}
+			if sub == name {
+				diags = append(diags, Diagnostic{
+					Severity: "warning",
+					File:     ag.SourcePath,
+					Message:  fmt.Sprintf("agent %q lists itself in subagents", name),
+				})
 				continue
 			}
 			if _, ok := r.Agents[sub]; !ok {
@@ -559,6 +631,12 @@ func (r *Registry) Validate() []Diagnostic {
 			Message:  fmt.Sprintf("multiple agents marked default: true (%s); %q will be used", strings.Join(defaultAgents, ", "), defaultAgents[0]),
 		})
 	}
+	if len(r.Agents) > 0 && r.DefaultAgentName() == "" {
+		diags = append(diags, Diagnostic{
+			Severity: "warning",
+			Message:  "no agent in ./agents/ is marked default: true (or named default)",
+		})
+	}
 
 	for _, name := range r.SkillNames() {
 		sk := r.Skills[name]
@@ -572,6 +650,14 @@ func (r *Registry) Validate() []Diagnostic {
 	}
 
 	return diags
+}
+
+func looksLikeHardcodedSecret(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.Contains(s, "${") {
+		return false
+	}
+	return strings.HasPrefix(s, "sk-") || strings.HasPrefix(s, "AIza")
 }
 
 // HasErrors reports whether any diagnostic has error severity.

@@ -72,12 +72,12 @@ Always be concise.
 		t.Fatalf("write mock model: %v", err)
 	}
 
-	// Verify `weft setup` enters Setup TUI directly when default model exists
-	stdout, _, err := runCLI(root, "/check\n/exit\n", "setup")
+	// Verify `weft setup` shows model selector (default pinned first) and enters Setup REPL
+	stdout, _, err := runCLI(root, "1\n/check\n/exit\n", "setup")
 	if err != nil {
 		t.Fatalf("weft setup failed: %v", err)
 	}
-	if !strings.Contains(stdout, "setup mode") || !strings.Contains(stdout, "weft-setup-guide") {
+	if !strings.Contains(stdout, "[1] mock [default]") || !strings.Contains(stdout, "setup mode") || !strings.Contains(stdout, "weft-setup-guide") {
 		t.Fatalf("unexpected setup output:\n%s", stdout)
 	}
 

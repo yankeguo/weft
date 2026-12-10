@@ -46,6 +46,14 @@ var (
 			Bold(true).
 			Foreground(lipgloss.Color("86"))
 
+	styleBadgeDefault = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("42"))
+
+	styleBadgeAction = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("213"))
+
 	styleBadgeVision = lipgloss.NewStyle().
 				Foreground(lipgloss.Color("45"))
 
@@ -96,10 +104,36 @@ var (
 
 const customProviderID = "__custom__"
 
+// OrderedModelsForSetup returns models sorted with default: true models pinned first,
+// followed by non-default models in alphabetical order.
+func OrderedModelsForSetup(reg *config.Registry) []*config.ModelConfig {
+	if reg == nil {
+		return nil
+	}
+	var defaults, others []*config.ModelConfig
+	for _, n := range reg.ModelNames() {
+		m := reg.Models[n]
+		if m.Default {
+			defaults = append(defaults, m)
+		} else {
+			others = append(others, m)
+		}
+	}
+	return append(defaults, others...)
+}
+
+// SetupModelChoice holds the user's decision from the unified setup model selection screen.
+type SetupModelChoice struct {
+	Existing *config.ModelConfig // Non-nil when user picked an existing model in ./models/
+	NewDraft *ModelDraft         // Non-nil when user completed the models.dev creation wizard
+	Catalog  *modelsdev.Catalog  // Cached models.dev catalog if fetched during wizard
+}
+
 type wizardStep int
 
 const (
-	stepLoading wizardStep = iota
+	stepSelectModel wizardStep = iota
+	stepLoading
 	stepProvider
 	stepModel
 	stepConfig
@@ -114,21 +148,27 @@ type catalogLoadedMsg struct {
 type spinnerTickMsg time.Time
 
 type modelWizard struct {
-	ctx      context.Context
-	client   *http.Client
-	apiURL   string
-	rootDir  string
-	envCheck func(string) (string, bool)
+	ctx                context.Context
+	client             *http.Client
+	apiURL             string
+	rootDir            string
+	envCheck           func(string) (string, bool)
+	existingModels     []*config.ModelConfig
+	hasExistingDefault bool
 
-	step       wizardStep
-	width      int
-	height     int
-	spinIdx    int
-	loadErr    string
-	errMsg     string
-	cancelled  bool
-	completed  bool
-	catalog    *modelsdev.Catalog
+	step           wizardStep
+	width          int
+	height         int
+	spinIdx        int
+	loadErr        string
+	errMsg         string
+	cancelled      bool
+	completed      bool
+	pickedExisting *config.ModelConfig
+	catalog        *modelsdev.Catalog
+
+	// Step 0: Select existing model or launch new-model wizard
+	selectCursor int // 0..len(existingModels)-1 = existing, len(existingModels) = new model wizard
 
 	// Step 1: Provider selection
 	provQuery    string
@@ -146,11 +186,12 @@ type modelWizard struct {
 	selectedMod modelsdev.Model
 
 	// Step 3: Model config form
-	cfgFocus    int // 0:LocalName, 1:ModelID, 2:Protocol, 3:URL, 4:Vision, 5:Thinking, 6:Continue
+	cfgFocus    int // 0:LocalName, 1:ModelID, 2:Protocol, 3:URL, 4:Default, 5:Vision, 6:Thinking, 7:Continue
 	localName   string
 	modelID     string
 	protoIdx    int
 	baseURL     string
+	markDefault bool
 	vision      bool
 	effortIdx   int
 	ctxWindow   int
@@ -163,22 +204,42 @@ type modelWizard struct {
 	apiKeyValue string
 }
 
-func newModelWizard(ctx context.Context, rootDir string, client *http.Client, apiURL string) *modelWizard {
+func newModelWizard(ctx context.Context, rootDir string, existing []*config.ModelConfig, client *http.Client, apiURL string) *modelWizard {
 	envMap, _ := dotenv.LoadFile(filepath.Join(rootDir, ".env"))
+	hasDef := false
+	for _, m := range existing {
+		if m.Default {
+			hasDef = true
+			break
+		}
+	}
 	return &modelWizard{
-		ctx:      ctx,
-		client:   client,
-		apiURL:   apiURL,
-		rootDir:  rootDir,
-		envCheck: dotenv.Lookup(envMap),
-		step:     stepLoading,
-		width:    96,
-		height:   30,
-		toolsOK:  true,
+		ctx:                ctx,
+		client:             client,
+		apiURL:             apiURL,
+		rootDir:            rootDir,
+		envCheck:           dotenv.Lookup(envMap),
+		existingModels:     existing,
+		hasExistingDefault: hasDef,
+		step:               stepSelectModel,
+		width:              96,
+		height:             30,
+		toolsOK:            true,
 	}
 }
 
 func (m *modelWizard) Init() tea.Cmd {
+	return nil
+}
+
+func (m *modelWizard) startCatalogFetchCmd() tea.Cmd {
+	if m.catalog != nil {
+		m.step = stepProvider
+		m.refreshProviders()
+		return nil
+	}
+	m.step = stepLoading
+	m.loadErr = ""
 	return tea.Batch(
 		func() tea.Msg {
 			cat, err := modelsdev.Fetch(m.ctx, m.client, m.apiURL)
@@ -206,7 +267,6 @@ func (m *modelWizard) refreshProviders() {
 	if m.catalog != nil {
 		list = m.catalog.FilterProviders(m.provQuery)
 	}
-	// Always append manual/custom provider option.
 	custom := modelsdev.Provider{
 		ID:   customProviderID,
 		Name: "Custom / Manual Endpoint (Ollama, vLLM, Proxy, etc.)",
@@ -236,6 +296,7 @@ func (m *modelWizard) refreshModels() {
 }
 
 func (m *modelWizard) populateDraftFromSelection() {
+	m.markDefault = !m.hasExistingDefault
 	if m.isCustom {
 		m.localName = "custom-model"
 		m.modelID = ""
@@ -284,7 +345,7 @@ func (m *modelWizard) draft() ModelDraft {
 		ModelID:        strings.TrimSpace(m.modelID),
 		EnvVar:         strings.TrimSpace(m.envVar),
 		APIKeyValue:    strings.TrimSpace(m.apiKeyValue),
-		Default:        true,
+		Default:        m.markDefault,
 		Vision:         m.vision,
 		Tools:          m.toolsOK,
 		Streaming:      true,
@@ -328,6 +389,8 @@ func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.errMsg = ""
 		switch m.step {
+		case stepSelectModel:
+			return m.updateSelectModel(msg)
 		case stepProvider:
 			return m.updateProvider(msg)
 		case stepModel:
@@ -341,6 +404,32 @@ func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *modelWizard) updateSelectModel(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	totalItems := len(m.existingModels) + 1 // last item is "+ Configure a new model"
+	switch msg.Type {
+	case tea.KeyEsc:
+		m.cancelled = true
+		return m, tea.Quit
+	case tea.KeyUp:
+		if m.selectCursor > 0 {
+			m.selectCursor--
+		}
+	case tea.KeyDown:
+		if m.selectCursor+1 < totalItems {
+			m.selectCursor++
+		}
+	case tea.KeyEnter:
+		if m.selectCursor < len(m.existingModels) {
+			m.pickedExisting = m.existingModels[m.selectCursor]
+			m.completed = true
+			return m, tea.Quit
+		}
+		// User selected "+ Configure a new model (models.dev wizard)"
+		return m, m.startCatalogFetchCmd()
+	}
+	return m, nil
+}
+
 func (m *modelWizard) updateProvider(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEsc:
@@ -349,8 +438,8 @@ func (m *modelWizard) updateProvider(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.refreshProviders()
 			return m, nil
 		}
-		m.cancelled = true
-		return m, tea.Quit
+		m.step = stepSelectModel
+		return m, nil
 	case tea.KeyUp:
 		if m.provCursor > 0 {
 			m.provCursor--
@@ -445,7 +534,7 @@ func (m *modelWizard) updateModel(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *modelWizard) updateConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	const totalFields = 7 // 0..5 fields, 6 = Continue button
+	const totalFields = 8 // 0..6 fields, 7 = Continue button
 	switch msg.Type {
 	case tea.KeyEsc:
 		if m.isCustom {
@@ -468,8 +557,10 @@ func (m *modelWizard) updateConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.baseURL = config.DefaultBaseURL(wizardProtocols[m.protoIdx])
 			}
 		case 4:
-			m.vision = !m.vision
+			m.markDefault = !m.markDefault
 		case 5:
+			m.vision = !m.vision
+		case 6:
 			m.effortIdx = (m.effortIdx + len(wizardEfforts) - 1) % len(wizardEfforts)
 		}
 		return m, nil
@@ -481,8 +572,10 @@ func (m *modelWizard) updateConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.baseURL = config.DefaultBaseURL(wizardProtocols[m.protoIdx])
 			}
 		case 4:
-			m.vision = !m.vision
+			m.markDefault = !m.markDefault
 		case 5:
+			m.vision = !m.vision
+		case 6:
 			m.effortIdx = (m.effortIdx + 1) % len(wizardEfforts)
 		}
 		return m, nil
@@ -501,7 +594,7 @@ func (m *modelWizard) updateConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cfgFocus = 1
 			return m, nil
 		}
-		m.credFocus = 1 // Focus API key input directly (env var already pre-filled)
+		m.credFocus = 1
 		if m.envVar == "" {
 			m.credFocus = 0
 		}
@@ -518,18 +611,17 @@ func (m *modelWizard) updateConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.KeySpace:
-		if m.cfgFocus == 4 {
-			m.vision = !m.vision
-			return m, nil
-		}
-		if m.cfgFocus == 2 {
+		switch m.cfgFocus {
+		case 2:
 			m.protoIdx = (m.protoIdx + 1) % len(wizardProtocols)
-			return m, nil
-		}
-		if m.cfgFocus == 5 {
+		case 4:
+			m.markDefault = !m.markDefault
+		case 5:
+			m.vision = !m.vision
+		case 6:
 			m.effortIdx = (m.effortIdx + 1) % len(wizardEfforts)
-			return m, nil
 		}
+		return m, nil
 	case tea.KeyRunes:
 		txt := keyText(msg)
 		switch m.cfgFocus {
@@ -591,7 +683,14 @@ func (m *modelWizard) updateCredentials(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *modelWizard) View() string {
 	var sb strings.Builder
 
-	sb.WriteString(styleTitle.Render("weft setup — Configure Default Model"))
+	if m.step == stepSelectModel {
+		sb.WriteString(styleTitle.Render("weft setup — Choose or Configure a Model"))
+		sb.WriteString("\n\n")
+		sb.WriteString(m.viewSelectModel())
+		return sb.String()
+	}
+
+	sb.WriteString(styleTitle.Render("weft setup — Configure New Model"))
 	sb.WriteString("  ")
 	sb.WriteString(styleSubtitle.Render("(source: models.dev)"))
 	sb.WriteString("\n")
@@ -621,6 +720,52 @@ func (m *modelWizard) View() string {
 	if m.errMsg != "" {
 		sb.WriteString("\n" + styleError.Render("Error: "+m.errMsg) + "\n")
 	}
+	return sb.String()
+}
+
+func (m *modelWizard) viewSelectModel() string {
+	var sb strings.Builder
+	if len(m.existingModels) == 0 {
+		sb.WriteString(styleSubtitle.Render("No models configured in ./models/ yet. Start the guided wizard to add your first default model:"))
+		sb.WriteString("\n\n")
+	} else {
+		sb.WriteString(styleSubtitle.Render("Choose an existing model for this setup session, or configure a new one via models.dev:"))
+		sb.WriteString("\n\n")
+		for i, mod := range m.existingModels {
+			cursor := "  "
+			name := mod.Name
+			if i == m.selectCursor {
+				cursor = styleSelected.Render("▸ ")
+				name = styleSelected.Render(mod.Name)
+			}
+			var badges []string
+			if mod.Default {
+				badges = append(badges, styleBadgeDefault.Render("★ default"))
+			}
+			if mod.Vision {
+				badges = append(badges, styleBadgeVision.Render("vision"))
+			}
+			if mod.Thinking.Enabled {
+				badges = append(badges, styleBadgeReason.Render("thinking"))
+			}
+			meta := styleSubtitle.Render(fmt.Sprintf("%s / %s", mod.Provider, mod.EffectiveModelID()))
+			fmt.Fprintf(&sb, "%s%-24s %-34s %s\n", cursor, name, meta, strings.Join(badges, " "))
+		}
+		sb.WriteString("\n")
+	}
+
+	newIdx := len(m.existingModels)
+	cursor := "  "
+	label := "+ Configure a new model (models.dev wizard)"
+	if m.selectCursor == newIdx {
+		cursor = styleSelected.Render("▸ ")
+		label = styleBadgeAction.Render(label)
+	} else {
+		label = styleSubtitle.Render(label)
+	}
+	fmt.Fprintf(&sb, "%s%s\n", cursor, label)
+
+	sb.WriteString("\n" + styleHelp.Render("↑/↓ navigate · Enter select · Esc/Ctrl+C cancel"))
 	return sb.String()
 }
 
@@ -683,7 +828,7 @@ func (m *modelWizard) viewProvider() string {
 		sb.WriteString(styleSubtitle.Render("  (no providers match your filter)\n"))
 	}
 
-	sb.WriteString("\n" + styleHelp.Render("Type to filter · ↑/↓ navigate · Enter select · Esc clear/cancel"))
+	sb.WriteString("\n" + styleHelp.Render("Type to filter · ↑/↓ navigate · Enter select · Esc back"))
 	return sb.String()
 }
 
@@ -745,6 +890,10 @@ func (m *modelWizard) viewModel() string {
 
 func (m *modelWizard) viewConfig() string {
 	var sb strings.Builder
+	defaultHint := "mark default: true in front matter"
+	if m.hasExistingDefault {
+		defaultHint = "another default model already exists (←/→ toggle)"
+	}
 	rows := []struct {
 		idx   int
 		label string
@@ -755,8 +904,9 @@ func (m *modelWizard) viewConfig() string {
 		{1, "Upstream model ID", m.modelID, "API model identifier"},
 		{2, "Protocol", "◀ " + wizardProtocols[m.protoIdx] + " ▶", "←/→ switch protocol"},
 		{3, "Base URL", m.baseURL, "API endpoint base URL"},
-		{4, "Vision (images)", fmt.Sprintf("◀ %v ▶", m.vision), "←/→ or Space to toggle"},
-		{5, "Thinking effort", "◀ " + wizardEfforts[m.effortIdx] + " ▶", "←/→ switch effort"},
+		{4, "Set as default", fmt.Sprintf("◀ %v ▶", m.markDefault), defaultHint},
+		{5, "Vision (images)", fmt.Sprintf("◀ %v ▶", m.vision), "←/→ or Space to toggle"},
+		{6, "Thinking effort", "◀ " + wizardEfforts[m.effortIdx] + " ▶", "←/→ switch effort"},
 	}
 
 	for _, r := range rows {
@@ -775,7 +925,7 @@ func (m *modelWizard) viewConfig() string {
 
 	sb.WriteString("\n")
 	btn := "  [ Continue to API Key → ]"
-	if m.cfgFocus == 6 {
+	if m.cfgFocus == 7 {
 		btn = styleStepActive.Render("▸ Continue to API Key →")
 	}
 	sb.WriteString(btn + "\n\n")
@@ -816,127 +966,88 @@ func (m *modelWizard) viewCredentials() string {
 	sb.WriteString(styleSubtitle.Render(fmt.Sprintf("Preview — ./models/%s.md:", strings.TrimSpace(m.localName))) + "\n")
 	sb.WriteString(styleActiveBox.Render(strings.TrimRight(preview, "\n")) + "\n\n")
 
-	btn := "  [ Save default model & enter Setup TUI ]"
+	btn := "  [ Save model & enter Setup REPL ]"
 	if m.credFocus == 2 {
-		btn = styleStepActive.Render("▸ Save default model & enter Setup TUI")
+		btn = styleStepActive.Render("▸ Save model & enter Setup REPL")
 	}
 	sb.WriteString(btn + "\n\n")
 	sb.WriteString(styleHelp.Render("↑/↓/Tab switch field · Enter confirm & save · Esc back · Ctrl+C cancel"))
 	return sb.String()
 }
 
-// RunModelWizard launches the interactive models.dev TUI wizard and returns the configured draft
-// along with the fetched catalog (for reuse by search_models_dev during the setup session).
-func RunModelWizard(ctx context.Context, rootDir string, client *http.Client, apiURL string) (*ModelDraft, *modelsdev.Catalog, error) {
-	wiz := newModelWizard(ctx, rootDir, client, apiURL)
-	prog := tea.NewProgram(wiz, tea.WithAltScreen())
-	finalModel, err := prog.Run()
-	if err != nil {
-		return nil, nil, err
-	}
-	res := finalModel.(*modelWizard)
-	if res.cancelled || !res.completed {
-		return nil, res.catalog, ErrSetupCancelled
-	}
-	d := res.draft()
-	return &d, res.catalog, nil
-}
-
-// modelPicker is a Bubble Tea TUI selector used when models/ is non-empty without an explicit default: true model.
-type modelPicker struct {
-	models    []*config.ModelConfig
-	cursor    int
-	cancelled bool
-	selected  *config.ModelConfig
-}
-
-func (p *modelPicker) Init() tea.Cmd { return nil }
-
-func (p *modelPicker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.Type {
-		case tea.KeyCtrlC, tea.KeyEsc:
-			p.cancelled = true
-			return p, tea.Quit
-		case tea.KeyUp:
-			if p.cursor > 0 {
-				p.cursor--
-			}
-		case tea.KeyDown:
-			if p.cursor+1 < len(p.models) {
-				p.cursor++
-			}
-		case tea.KeyEnter:
-			if len(p.models) > 0 {
-				p.selected = p.models[p.cursor]
-			}
-			return p, tea.Quit
-		}
-	}
-	return p, nil
-}
-
-func (p *modelPicker) View() string {
-	var sb strings.Builder
-	sb.WriteString(styleTitle.Render("weft setup — Select a Model"))
-	sb.WriteString("\n")
-	sb.WriteString(styleSubtitle.Render("No model in ./models/ is marked default: true. Choose a model to power this setup session:"))
-	sb.WriteString("\n\n")
-
-	for i, m := range p.models {
-		cursor := "  "
-		name := m.Name
-		if i == p.cursor {
-			cursor = styleSelected.Render("▸ ")
-			name = styleSelected.Render(m.Name)
-		}
-		meta := styleSubtitle.Render(fmt.Sprintf("%s / %s · vision=%v", m.Provider, m.EffectiveModelID(), m.Vision))
-		fmt.Fprintf(&sb, "%s%-24s %s\n", cursor, name, meta)
-	}
-
-	sb.WriteString("\n" + styleHelp.Render("↑/↓ navigate · Enter select · Esc/Ctrl+C cancel"))
-	return sb.String()
-}
-
-// RunModelPicker prompts the user to select one model from models (TTY TUI or line fallback).
-func RunModelPicker(models []*config.ModelConfig, isTTY bool, in io.Reader, out io.Writer) (*config.ModelConfig, error) {
-	if len(models) == 0 {
-		return nil, errors.New("no models available to select")
-	}
+// RunSetupModelSelector presents the unified model selection screen (default models pinned first,
+// always including "+ Configure a new model (models.dev wizard)").
+func RunSetupModelSelector(
+	ctx context.Context,
+	rootDir string,
+	existing []*config.ModelConfig,
+	isTTY bool,
+	in io.Reader,
+	out io.Writer,
+	client *http.Client,
+	apiURL string,
+) (*SetupModelChoice, error) {
 	if !isTTY {
-		return runLineModelPicker(models, in, out)
+		return runLineSetupModelSelector(existing, in, out)
 	}
-	p := &modelPicker{models: models}
-	prog := tea.NewProgram(p)
+	wiz := newModelWizard(ctx, rootDir, existing, client, apiURL)
+	prog := tea.NewProgram(wiz, tea.WithAltScreen())
 	finalModel, err := prog.Run()
 	if err != nil {
 		return nil, err
 	}
-	res := finalModel.(*modelPicker)
-	if res.cancelled || res.selected == nil {
+	res := finalModel.(*modelWizard)
+	if res.cancelled || !res.completed {
 		return nil, ErrSetupCancelled
 	}
-	return res.selected, nil
+	if res.pickedExisting != nil {
+		return &SetupModelChoice{
+			Existing: res.pickedExisting,
+			Catalog:  res.catalog,
+		}, nil
+	}
+	d := res.draft()
+	return &SetupModelChoice{
+		NewDraft: &d,
+		Catalog:  res.catalog,
+	}, nil
 }
 
-func runLineModelPicker(models []*config.ModelConfig, in io.Reader, out io.Writer) (*config.ModelConfig, error) {
-	fmt.Fprintln(out, "No default model configured in ./models/. Select a model:")
-	for i, m := range models {
-		fmt.Fprintf(out, "  [%d] %s (%s / %s)\n", i+1, m.Name, m.Provider, m.EffectiveModelID())
+func runLineSetupModelSelector(models []*config.ModelConfig, in io.Reader, out io.Writer) (*SetupModelChoice, error) {
+	if len(models) == 0 {
+		return nil, errors.New("no models configured in ./models/; run `weft setup` in an interactive terminal to launch the models.dev wizard")
 	}
+	fmt.Fprintln(out, "Select a model for setup (default models listed first):")
+	for i, m := range models {
+		tag := ""
+		if m.Default {
+			tag = " [default]"
+		}
+		fmt.Fprintf(out, "  [%d] %s%s (%s / %s)\n", i+1, m.Name, tag, m.Provider, m.EffectiveModelID())
+	}
+	fmt.Fprintf(out, "  [%d] + Configure a new model (models.dev wizard, requires TTY)\n", len(models)+1)
 	fmt.Fprint(out, "Enter number or model name: ")
+
 	line, err := readLineUnbuffered(in)
 	if err != nil && line == "" {
 		return nil, ErrSetupCancelled
 	}
 	choice := strings.TrimSpace(line)
-	if idx, err := strconv.Atoi(choice); err == nil && idx >= 1 && idx <= len(models) {
-		return models[idx-1], nil
+	if choice == "" {
+		// Default to first item (the pinned default model if any).
+		return &SetupModelChoice{Existing: models[0]}, nil
+	}
+	if idx, err := strconv.Atoi(choice); err == nil {
+		if idx >= 1 && idx <= len(models) {
+			return &SetupModelChoice{Existing: models[idx-1]}, nil
+		}
+		if idx == len(models)+1 {
+			return nil, errors.New("models.dev wizard requires an interactive terminal (TTY)")
+		}
 	}
 	for _, m := range models {
 		if m.Name == choice {
-			return m, nil
+			return &SetupModelChoice{Existing: m}, nil
 		}
 	}
 	return nil, fmt.Errorf("invalid model selection %q", choice)

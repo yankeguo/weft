@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -152,6 +153,48 @@ Follow these steps.
 	}
 	if len(diags) != 1 || diags[0].Severity != "warning" {
 		t.Fatalf("expected 1 warning diagnostic, got %v", diags)
+	}
+}
+
+func TestValidateDetectsMissingDefaultModelAndBrokenRefs(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "models", "m1.md"), `---
+provider: openai
+model: gpt-5
+api_key: sk-hardcoded-oops
+---
+`)
+	writeFile(t, filepath.Join(root, "agents", "broken.md"), `---
+description: Broken agent
+tools:
+  - read_file
+  - typo_tool
+skills:
+  - missing-skill
+subagents:
+  - broken
+---
+`)
+	reg, err := Load(root)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	diags := reg.Validate()
+	var joined []string
+	for _, d := range diags {
+		joined = append(joined, d.String())
+	}
+	all := strings.Join(joined, "\n")
+	for _, want := range []string{
+		"does not specify a model and no model in ./models/ is marked default: true",
+		"unknown skill \"missing-skill\"",
+		"unknown tool \"typo_tool\"",
+		"lists itself in subagents",
+		"hardcoded api_key",
+	} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("expected diagnostic %q in:\n%s", want, all)
+		}
 	}
 }
 

@@ -123,4 +123,4 @@ Every `weft` root directory follows a strict, container-friendly layout:
 - When the user asks to add a model, call `search_models_dev` first to retrieve exact model IDs, API URLs, context/output limits, vision support, reasoning efforts, and env variable names from `models.dev`.
 - Whenever you add or edit `./models/*.md`, `./agents/*.md`, or `./skills/*/SKILL.md`, ensure front matter YAML is valid and cross-references (`agent.model`, `agent.subagents`, `agent.skills`) match existing files.
 - If you add a new `${ENV_VAR}` to a model, also add an empty entry for it in `.env.example` (and never put secret values in `.env.example` or `.md` files).
-- Remind the user they can run `/check` inside this TUI at any time to validate the entire directory.
+- Remind the user they can run `/check` to re-validate the directory or `/fix` to send remaining diagnostics into the conversation at any time.

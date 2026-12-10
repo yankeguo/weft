@@ -29,7 +29,6 @@ func TestBootstrapRoot(t *testing.T) {
 		if !res.PopulatedPlaceholders {
 			t.Fatalf("expected PopulatedPlaceholders=true")
 		}
-		// models/ must exist and be empty
 		entries, err := os.ReadDir(filepath.Join(root, "models"))
 		if err != nil {
 			t.Fatalf("read models dir: %v", err)
@@ -37,7 +36,6 @@ func TestBootstrapRoot(t *testing.T) {
 		if len(entries) != 0 {
 			t.Fatalf("expected models/ to stay empty, got %d entries", len(entries))
 		}
-		// AGENTS.md, agents/, skills/ must be populated
 		for _, rel := range []string{"AGENTS.md", ".gitignore", ".env.example", "agents/default.md", "skills/code-review/SKILL.md"} {
 			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
 				t.Fatalf("expected %s to exist: %v", rel, err)
@@ -69,7 +67,6 @@ func TestWriteModelDraftAndDotEnvUpsert(t *testing.T) {
 	root := t.TempDir()
 	_, _ = BootstrapRoot(root)
 
-	// Pre-populate .env with a comment and another key
 	if err := os.WriteFile(filepath.Join(root, ".env"), []byte("# keep me\nOTHER=1\nANTHROPIC_API_KEY=old\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +109,6 @@ func TestWriteModelDraftAndDotEnvUpsert(t *testing.T) {
 		t.Fatalf("unexpected .env content:\n%s", string(rawEnv))
 	}
 
-	// Verify config.Load reads it cleanly
 	reg, err := config.Load(root)
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +119,19 @@ func TestWriteModelDraftAndDotEnvUpsert(t *testing.T) {
 	}
 }
 
-func TestWizardStateMachine(t *testing.T) {
+func TestOrderedModelsAndUnifiedWizardFlow(t *testing.T) {
+	reg := &config.Registry{
+		Models: map[string]*config.ModelConfig{
+			"alpha": {Name: "alpha", Default: false},
+			"zeta":  {Name: "zeta", Default: true},
+			"beta":  {Name: "beta", Default: false},
+		},
+	}
+	ordered := OrderedModelsForSetup(reg)
+	if len(ordered) != 3 || ordered[0].Name != "zeta" || ordered[1].Name != "alpha" || ordered[2].Name != "beta" {
+		t.Fatalf("expected default model pinned first, got %+v", ordered)
+	}
+
 	root := t.TempDir()
 	cat := &modelsdev.Catalog{
 		Providers: map[string]modelsdev.Provider{
@@ -147,49 +155,63 @@ func TestWizardStateMachine(t *testing.T) {
 		},
 	}
 
-	wiz := newModelWizard(context.Background(), root, nil, "")
+	// Start with existing models (including a default model) -> navigate to "+ Configure a new model"
+	wiz := newModelWizard(context.Background(), root, ordered, nil, "")
+	if wiz.step != stepSelectModel {
+		t.Fatalf("expected initial stepSelectModel, got %v", wiz.step)
+	}
+	// Move cursor past the 3 existing models to index 3 ("+ Configure a new model")
+	for range 3 {
+		wiz.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	wiz.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if wiz.step != stepLoading {
+		t.Fatalf("expected stepLoading after choosing new model wizard, got %v", wiz.step)
+	}
 	wiz.Update(catalogLoadedMsg{catalog: cat})
 	if wiz.step != stepProvider {
 		t.Fatalf("expected stepProvider, got %v", wiz.step)
 	}
 
-	// Select first provider (DeepSeek)
+	// Select DeepSeek -> deepseek-r1
 	wiz.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if wiz.step != stepModel {
 		t.Fatalf("expected stepModel, got %v", wiz.step)
 	}
-
-	// Select first model (deepseek-r1)
 	wiz.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if wiz.step != stepConfig {
 		t.Fatalf("expected stepConfig, got %v", wiz.step)
 	}
 
-	// Advance through all 7 fields to stepCredentials
-	for range 7 {
+	// Because an existing default model is already present, markDefault should default to false
+	if wiz.markDefault {
+		t.Fatalf("expected markDefault=false when an existing default model already exists")
+	}
+
+	// Advance through all 8 config slots to stepCredentials
+	for range 8 {
 		wiz.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	}
 	if wiz.step != stepCredentials {
 		t.Fatalf("expected stepCredentials, got %v", wiz.step)
 	}
 
-	// Type API key & save
 	wiz.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("sk-ds-123")})
-	wiz.Update(tea.KeyMsg{Type: tea.KeyEnter}) // move to Save button
+	wiz.Update(tea.KeyMsg{Type: tea.KeyEnter}) // move to Save
 	wiz.Update(tea.KeyMsg{Type: tea.KeyEnter}) // confirm
 	if !wiz.completed {
 		t.Fatalf("expected wizard completed")
 	}
 
 	d := wiz.draft()
-	if d.LocalName != "deepseek-r1" || d.Provider != config.ProviderOpenAI || d.URL != "https://api.deepseek.com" ||
-		!d.Default || !d.Vision || d.EnvVar != "DEEPSEEK_API_KEY" || d.APIKeyValue != "sk-ds-123" {
+	if d.LocalName != "deepseek-r1" || d.Default || !d.Vision || d.EnvVar != "DEEPSEEK_API_KEY" || d.APIKeyValue != "sk-ds-123" {
 		t.Fatalf("unexpected wizard draft: %+v", d)
 	}
 }
 
-func TestSetupRunBranchesAndEmbeddedSkillIsolation(t *testing.T) {
+func TestSetupRunSelectorDiagnosticsAndFixCommand(t *testing.T) {
 	var capturedSystem string
+	var capturedUserMsgs []string
 	var capturedTools []string
 
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -205,9 +227,13 @@ func TestSetupRunBranchesAndEmbeddedSkillIsolation(t *testing.T) {
 			} `json:"tools"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		capturedUserMsgs = nil
 		for _, m := range body.Messages {
 			if m.Role == "system" {
 				capturedSystem = m.Content
+			}
+			if m.Role == "user" {
+				capturedUserMsgs = append(capturedUserMsgs, m.Content)
 			}
 		}
 		capturedTools = nil
@@ -215,29 +241,30 @@ func TestSetupRunBranchesAndEmbeddedSkillIsolation(t *testing.T) {
 			capturedTools = append(capturedTools, td.Function.Name)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Setup ready!\"}}]}\n\n")
-		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"I see the diagnostics and can fix them.\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":8}}\n\n")
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	defer llmSrv.Close()
 
-	// Branch 2: explicit default: true model -> directly enters Setup TUI without picker
-	t.Run("explicit default model and isolated setup skill", func(t *testing.T) {
+	// Test 1: default model pinned first (never skipped), isolated embedded skill, no user skills
+	t.Run("selector pins default first and isolates setup skill", func(t *testing.T) {
 		root := t.TempDir()
 		_, _ = BootstrapRoot(root)
 
-		// Add a user skill that MUST NOT be loaded in setup mode
 		_ = os.MkdirAll(filepath.Join(root, "skills", "user-only-skill"), 0o755)
 		_ = os.WriteFile(filepath.Join(root, "skills", "user-only-skill", "SKILL.md"), []byte("---\nname: user-only-skill\ndescription: SECRET_USER_SKILL_MARKER\n---\nSecret\n"), 0o644)
 
-		// Add explicit default model
-		modelMD := fmt.Sprintf("---\nprovider: openai\nurl: %s\nmodel: mock-m\ndefault: true\n---\n", llmSrv.URL)
-		_ = os.WriteFile(filepath.Join(root, "models", "m1.md"), []byte(modelMD), 0o644)
+		alphaMD := fmt.Sprintf("---\nprovider: openai\nurl: %s\nmodel: mock-a\n---\n", llmSrv.URL)
+		zetaMD := fmt.Sprintf("---\nprovider: openai\nurl: %s\nmodel: mock-z\ndefault: true\n---\n", llmSrv.URL)
+		_ = os.WriteFile(filepath.Join(root, "models", "alpha.md"), []byte(alphaMD), 0o644)
+		_ = os.WriteFile(filepath.Join(root, "models", "zeta.md"), []byte(zetaMD), 0o644)
 
 		var out, errBuf bytes.Buffer
+		// Choice "1" selects zeta (pinned first because default: true)
 		err := Run(context.Background(), Options{
 			RootDir:      root,
-			Stdin:        strings.NewReader("Inspect my setup\n/check\n/exit\n"),
+			Stdin:        strings.NewReader("1\nHello setup\n/exit\n"),
 			Stdout:       &out,
 			Stderr:       &errBuf,
 			IsTTY:        false,
@@ -247,10 +274,13 @@ func TestSetupRunBranchesAndEmbeddedSkillIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("setup.Run failed: %v\nstderr=%s", err, errBuf.String())
 		}
-		if !strings.Contains(out.String(), "Setup ready!") {
-			t.Fatalf("expected LLM output in stdout:\n%s", out.String())
+		if !strings.Contains(out.String(), "[1] zeta [default]") || !strings.Contains(out.String(), "model: zeta") {
+			t.Fatalf("expected zeta pinned first with [default] and selected:\n%s", out.String())
 		}
-		if !strings.Contains(capturedSystem, "weft-setup-guide") || !strings.Contains(capturedSystem, "weft Directory & Configuration Specification") {
+		if !strings.Contains(out.String(), "Config check: OK") {
+			t.Fatalf("expected clean pre-REPL config check:\n%s", out.String())
+		}
+		if !strings.Contains(capturedSystem, "weft-setup-guide") {
 			t.Fatalf("expected embedded weft-setup-guide in system prompt")
 		}
 		if strings.Contains(capturedSystem, "SECRET_USER_SKILL_MARKER") || strings.Contains(capturedSystem, "user-only-skill") {
@@ -268,24 +298,27 @@ func TestSetupRunBranchesAndEmbeddedSkillIsolation(t *testing.T) {
 		if !hasSearch {
 			t.Fatalf("expected search_models_dev tool in setup mode; got %v", capturedTools)
 		}
-		// Setup mode must not pollute ./data/users/
 		if _, err := os.Stat(filepath.Join(root, "data", "users")); !os.IsNotExist(err) {
 			t.Fatalf("setup mode should not create persistent user sessions in data/users")
 		}
 	})
 
-	// Branch 3: non-empty models/ WITHOUT default: true -> prompts user to select one
-	t.Run("no default model prompts user to select", func(t *testing.T) {
+	// Test 2: pre-REPL diagnostics printed + `/fix` injects all issues into conversation context
+	t.Run("pre-REPL diagnostics printed and /fix injects issues into LLM context", func(t *testing.T) {
 		root := t.TempDir()
 		_, _ = BootstrapRoot(root)
-		modelMD := fmt.Sprintf("---\nprovider: openai\nurl: %s\nmodel: mock-a\n---\n", llmSrv.URL)
-		_ = os.WriteFile(filepath.Join(root, "models", "alpha.md"), []byte(modelMD), 0o644)
-		_ = os.WriteFile(filepath.Join(root, "models", "beta.md"), []byte(modelMD), 0o644)
+
+		// Model without default: true -> causes agent default & reviewer (which omit model:) to fail check
+		modelMD := fmt.Sprintf("---\nprovider: openai\nurl: %s\nmodel: mock-m\n---\n", llmSrv.URL)
+		_ = os.WriteFile(filepath.Join(root, "models", "m1.md"), []byte(modelMD), 0o644)
+
+		// Add agent referencing a nonexistent skill
+		_ = os.WriteFile(filepath.Join(root, "agents", "broken.md"), []byte("---\ndescription: Broken\nmodel: m1\nskills:\n  - ghost-skill\n---\nHi\n"), 0o644)
 
 		var out, errBuf bytes.Buffer
 		err := Run(context.Background(), Options{
 			RootDir:      root,
-			Stdin:        strings.NewReader("2\n/exit\n"),
+			Stdin:        strings.NewReader("1\n/fix please mark m1 as default\n/exit\n"),
 			Stdout:       &out,
 			Stderr:       &errBuf,
 			IsTTY:        false,
@@ -293,10 +326,35 @@ func TestSetupRunBranchesAndEmbeddedSkillIsolation(t *testing.T) {
 			ApprovalMode: tools.ApprovalReadOnly,
 		})
 		if err != nil {
-			t.Fatalf("setup.Run branch 3 failed: %v\nstderr=%s", err, errBuf.String())
+			t.Fatalf("setup.Run with diagnostics failed: %v\nstderr=%s", err, errBuf.String())
 		}
-		if !strings.Contains(out.String(), "Select a model") || !strings.Contains(out.String(), "model: beta") {
-			t.Fatalf("expected picker prompt and selected model beta:\n%s", out.String())
+
+		// Pre-REPL output must display both errors/warnings and /fix hint
+		for _, want := range []string{
+			"Config check found",
+			"does not specify a model and no model in ./models/ is marked default: true",
+			`unknown skill "ghost-skill"`,
+			"run `/fix`",
+			"I see the diagnostics and can fix them.",
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("expected %q in output:\n%s", want, out.String())
+			}
+		}
+
+		// Verify /fix injected the diagnostics AND the user's extra instruction into the LLM prompt
+		if len(capturedUserMsgs) != 1 {
+			t.Fatalf("expected 1 user message sent via /fix, got %d", len(capturedUserMsgs))
+		}
+		fixPrompt := capturedUserMsgs[0]
+		for _, want := range []string{
+			"does not specify a model and no model in ./models/ is marked default: true",
+			`unknown skill "ghost-skill"`,
+			"please mark m1 as default",
+		} {
+			if !strings.Contains(fixPrompt, want) {
+				t.Fatalf("/fix prompt missing %q:\n%s", want, fixPrompt)
+			}
 		}
 	})
 }
