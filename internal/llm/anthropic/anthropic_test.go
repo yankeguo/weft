@@ -130,3 +130,55 @@ func TestProviderStreamThinkingAndSignatureRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected usage: %+v", resp.Usage)
 	}
 }
+
+func TestProviderParsesThinkingTokensAndEmptyToolInput(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		events := []struct {
+			name string
+			data string
+		}{
+			{"message_start", `{"type":"message_start","message":{"usage":{"input_tokens":40,"output_tokens":0}}}`},
+			// Empty thinking block (should be omitted from final parts).
+			{"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`},
+			{"content_block_stop", `{"type":"content_block_stop","index":0}`},
+			// Tool call whose arguments arrive directly on content_block_start (no input_json_delta).
+			{"content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_empty","name":"search_models_dev","input":{"provider":"deepseek"}}}`},
+			{"content_block_stop", `{"type":"content_block_stop","index":1}`},
+			// DeepSeek-style message_delta with output_tokens_details.thinking_tokens and cache_read_input_tokens.
+			{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":40,"cache_read_input_tokens":256,"output_tokens":32,"output_tokens_details":{"thinking_tokens":18}}}`},
+			{"message_stop", `{"type":"message_stop"}`},
+		}
+		for _, e := range events {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.name, e.data)
+		}
+	}))
+	defer srv.Close()
+
+	model := &config.ModelConfig{
+		Name:      "ds-anthropic",
+		Provider:  config.ProviderAnthropic,
+		URL:       srv.URL,
+		Model:     "deepseek-reasoner",
+		APIKey:    "sk-test",
+		Tools:     true,
+		Streaming: true,
+	}
+	req := &llm.GenerateRequest{
+		Model:    model,
+		Messages: []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart("hi")}}},
+	}
+	resp, err := NewProvider(srv.Client()).Stream(context.Background(), req, nil)
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	if len(resp.Message.Parts) != 1 || resp.Message.Parts[0].Type != llm.PartToolCall {
+		t.Fatalf("expected empty thinking block skipped and 1 tool_use part, got %+v", resp.Message.Parts)
+	}
+	if string(resp.Message.Parts[0].ToolArguments) != `{"provider":"deepseek"}` {
+		t.Fatalf("expected start input fallback args, got %s", string(resp.Message.Parts[0].ToolArguments))
+	}
+	if resp.Usage.ThinkingTokens != 18 || resp.Usage.CacheReadTokens != 256 || resp.Usage.OutputTokens != 32 {
+		t.Fatalf("unexpected usage: %+v", resp.Usage)
+	}
+}

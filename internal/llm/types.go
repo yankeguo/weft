@@ -111,6 +111,17 @@ func (m Message) TextContent() string {
 	return b.String()
 }
 
+// ThinkingContent concatenates all non-redacted PartThinking text items in the message.
+func (m Message) ThinkingContent() string {
+	var b strings.Builder
+	for _, p := range m.Parts {
+		if p.Type == PartThinking && p.Thinking != "" {
+			b.WriteString(p.Thinking)
+		}
+	}
+	return b.String()
+}
+
 // ToolCalls extracts all PartToolCall items in the message.
 func (m Message) ToolCalls() []ContentPart {
 	var out []ContentPart

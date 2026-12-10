@@ -287,6 +287,48 @@ type blockAcc struct {
 	signature    strings.Builder
 	redactedData string
 	inputJSON    strings.Builder
+	startInput   json.RawMessage
+}
+
+type anthropicUsage struct {
+	InputTokens              int `json:"input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	OutputTokensDetails      *struct {
+		ThinkingTokens int `json:"thinking_tokens"`
+	} `json:"output_tokens_details"`
+}
+
+func mergeAnthropicUsage(dst *llm.Usage, src *anthropicUsage) {
+	if src == nil {
+		return
+	}
+	if src.InputTokens > 0 {
+		dst.InputTokens = src.InputTokens
+	}
+	if src.OutputTokens > 0 {
+		dst.OutputTokens = src.OutputTokens
+	}
+	if src.CacheReadInputTokens > 0 {
+		dst.CacheReadTokens = src.CacheReadInputTokens
+	}
+	if src.CacheCreationInputTokens > 0 {
+		dst.CacheWriteTokens = src.CacheCreationInputTokens
+	}
+	if src.OutputTokensDetails != nil && src.OutputTokensDetails.ThinkingTokens > 0 {
+		dst.ThinkingTokens = src.OutputTokensDetails.ThinkingTokens
+	}
+}
+
+func (a *blockAcc) resolvedToolArgs() json.RawMessage {
+	if raw := strings.TrimSpace(a.inputJSON.String()); raw != "" {
+		return json.RawMessage(raw)
+	}
+	if len(a.startInput) > 0 {
+		return a.startInput
+	}
+	return json.RawMessage(`{}`)
 }
 
 func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit func(llm.StreamEvent) error) (*llm.Response, error) {
@@ -305,20 +347,17 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 			Type    string `json:"type"`
 			Index   int    `json:"index"`
 			Message *struct {
-				Usage struct {
-					InputTokens              int `json:"input_tokens"`
-					OutputTokens             int `json:"output_tokens"`
-					CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-					CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-				} `json:"usage"`
+				Usage anthropicUsage `json:"usage"`
 			} `json:"message"`
 			ContentBlock *struct {
-				Type     string `json:"type"`
-				ID       string `json:"id"`
-				Name     string `json:"name"`
-				Text     string `json:"text"`
-				Thinking string `json:"thinking"`
-				Data     string `json:"data"`
+				Type      string          `json:"type"`
+				ID        string          `json:"id"`
+				Name      string          `json:"name"`
+				Text      string          `json:"text"`
+				Thinking  string          `json:"thinking"`
+				Signature string          `json:"signature"`
+				Data      string          `json:"data"`
+				Input     json.RawMessage `json:"input"`
 			} `json:"content_block"`
 			Delta *struct {
 				Type        string `json:"type"`
@@ -328,9 +367,7 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 				PartialJSON string `json:"partial_json"`
 				StopReason  string `json:"stop_reason"`
 			} `json:"delta"`
-			Usage *struct {
-				OutputTokens int `json:"output_tokens"`
-			} `json:"usage"`
+			Usage *anthropicUsage `json:"usage"`
 			Error *struct {
 				Type    string `json:"type"`
 				Message string `json:"message"`
@@ -348,11 +385,7 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 		switch evType {
 		case "message_start":
 			if raw.Message != nil {
-				u := raw.Message.Usage
-				usage.InputTokens = u.InputTokens
-				usage.OutputTokens = u.OutputTokens
-				usage.CacheReadTokens = u.CacheReadInputTokens
-				usage.CacheWriteTokens = u.CacheCreationInputTokens
+				mergeAnthropicUsage(&usage, &raw.Message.Usage)
 			}
 		case "content_block_start":
 			if raw.ContentBlock != nil {
@@ -362,12 +395,16 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 					id:           cb.ID,
 					name:         cb.Name,
 					redactedData: cb.Data,
+					startInput:   cb.Input,
 				}
 				if cb.Text != "" {
 					acc.text.WriteString(cb.Text)
 				}
 				if cb.Thinking != "" {
 					acc.thinking.WriteString(cb.Thinking)
+				}
+				if cb.Signature != "" {
+					acc.signature.WriteString(cb.Signature)
 				}
 				blocks[raw.Index] = acc
 				if cb.Text != "" {
@@ -425,7 +462,7 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 			}
 		case "content_block_stop":
 			if acc, ok := blocks[raw.Index]; ok && acc.blockType == "tool_use" {
-				part := llm.ToolCallPart(acc.id, acc.name, json.RawMessage(acc.inputJSON.String()))
+				part := llm.ToolCallPart(acc.id, acc.name, acc.resolvedToolArgs())
 				return emit(llm.StreamEvent{
 					Type:       llm.EventToolCallDone,
 					ToolCallID: part.ToolCallID,
@@ -437,9 +474,7 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 			if raw.Delta != nil && raw.Delta.StopReason != "" {
 				stopReason = raw.Delta.StopReason
 			}
-			if raw.Usage != nil && raw.Usage.OutputTokens > 0 {
-				usage.OutputTokens = raw.Usage.OutputTokens
-			}
+			mergeAnthropicUsage(&usage, raw.Usage)
 		case "error":
 			msg := "stream error"
 			if raw.Error != nil && raw.Error.Message != "" {
@@ -464,7 +499,9 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 		acc := blocks[idx]
 		switch acc.blockType {
 		case "thinking":
-			parts = append(parts, llm.ThinkingPart(acc.thinking.String(), acc.signature.String()))
+			if acc.thinking.Len() > 0 || acc.signature.Len() > 0 {
+				parts = append(parts, llm.ThinkingPart(acc.thinking.String(), acc.signature.String()))
+			}
 		case "redacted_thinking":
 			parts = append(parts, llm.ContentPart{
 				Type:         llm.PartThinking,
@@ -475,7 +512,7 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 				parts = append(parts, llm.TextPart(acc.text.String()))
 			}
 		case "tool_use":
-			parts = append(parts, llm.ToolCallPart(acc.id, acc.name, json.RawMessage(acc.inputJSON.String())))
+			parts = append(parts, llm.ToolCallPart(acc.id, acc.name, acc.resolvedToolArgs()))
 		}
 	}
 
@@ -505,12 +542,7 @@ func parseNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamEvent
 			Name      string          `json:"name"`
 			Input     json.RawMessage `json:"input"`
 		} `json:"content"`
-		Usage struct {
-			InputTokens              int `json:"input_tokens"`
-			OutputTokens             int `json:"output_tokens"`
-			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-		} `json:"usage"`
+		Usage anthropicUsage `json:"usage"`
 	}
 	if err := json.NewDecoder(r).Decode(&body); err != nil {
 		return nil, fmt.Errorf("anthropic decode response: %w", err)
@@ -520,7 +552,9 @@ func parseNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamEvent
 	for _, blk := range body.Content {
 		switch blk.Type {
 		case "thinking":
-			parts = append(parts, llm.ThinkingPart(blk.Thinking, blk.Signature))
+			if blk.Thinking != "" || blk.Signature != "" {
+				parts = append(parts, llm.ThinkingPart(blk.Thinking, blk.Signature))
+			}
 			if includeThoughts && blk.Thinking != "" {
 				if err := emit(llm.StreamEvent{Type: llm.EventThinkingDelta, Thinking: blk.Thinking}); err != nil {
 					return nil, err
@@ -547,12 +581,8 @@ func parseNonStream(r io.Reader, includeThoughts bool, emit func(llm.StreamEvent
 		}
 	}
 
-	usage := llm.Usage{
-		InputTokens:      body.Usage.InputTokens,
-		OutputTokens:     body.Usage.OutputTokens,
-		CacheReadTokens:  body.Usage.CacheReadInputTokens,
-		CacheWriteTokens: body.Usage.CacheCreationInputTokens,
-	}
+	var usage llm.Usage
+	mergeAnthropicUsage(&usage, &body.Usage)
 	if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &usage}); err != nil {
 		return nil, err
 	}

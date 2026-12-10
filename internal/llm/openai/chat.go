@@ -82,7 +82,18 @@ func buildChatPayload(req *llm.GenerateRequest) (map[string]any, error) {
 		})
 	}
 
-	for _, msg := range msgs {
+	// Locate the last user message so reasoning_content is preserved for in-turn
+	// assistant tool-call loops (required by DeepSeek Reasoner and similar providers)
+	// while omitted on older user turns to save tokens and avoid cross-provider issues.
+	lastUserIdx := -1
+	for i, msg := range msgs {
+		if msg.Role == llm.RoleUser {
+			lastUserIdx = i
+		}
+	}
+	includeReasoningContent := !isOfficialOpenAIURL(m.EffectiveURL())
+
+	for i, msg := range msgs {
 		switch msg.Role {
 		case llm.RoleSystem:
 			if txt := msg.TextContent(); txt != "" {
@@ -117,6 +128,11 @@ func buildChatPayload(req *llm.GenerateRequest) (map[string]any, error) {
 			tcs := msg.ToolCalls()
 			if txt != "" || len(tcs) == 0 {
 				am["content"] = txt
+			}
+			if includeReasoningContent && i > lastUserIdx {
+				if thinking := msg.ThinkingContent(); thinking != "" {
+					am["reasoning_content"] = thinking
+				}
 			}
 			if len(tcs) > 0 {
 				wireCalls := make([]map[string]any, 0, len(tcs))
@@ -304,11 +320,17 @@ func parseChatStream(ctx context.Context, r io.Reader, includeThoughts bool, emi
 			return fmt.Errorf("openai stream error: %s", chunk.Error.Message)
 		}
 		if chunk.Usage != nil {
-			usage = llm.Usage{
-				InputTokens:     chunk.Usage.PromptTokens,
-				OutputTokens:    chunk.Usage.CompletionTokens,
-				CacheReadTokens: chunk.Usage.PromptTokensDetails.CachedTokens,
-				ThinkingTokens:  chunk.Usage.CompletionTokensDetails.ReasoningTokens,
+			if chunk.Usage.PromptTokens > 0 {
+				usage.InputTokens = chunk.Usage.PromptTokens
+			}
+			if chunk.Usage.CompletionTokens > 0 {
+				usage.OutputTokens = chunk.Usage.CompletionTokens
+			}
+			if chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
+				usage.CacheReadTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+			}
+			if chunk.Usage.CompletionTokensDetails.ReasoningTokens > 0 {
+				usage.ThinkingTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
 			}
 			if err := emit(llm.StreamEvent{Type: llm.EventUsage, Usage: &usage}); err != nil {
 				return err

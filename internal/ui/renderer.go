@@ -41,12 +41,14 @@ type TerminalRenderer struct {
 	Color     bool
 	ShowUsage bool
 
-	mu            sync.Mutex
-	section       renderSection
-	lastCharNewln bool
-	turnUsage     llm.Usage
-	hasTurnUsage  bool
-	toolStarts    map[string]time.Time
+	mu                 sync.Mutex
+	section            renderSection
+	outEndsNewline     bool
+	statusEndsNewline  bool
+	outHasText         bool
+	turnUsage          llm.Usage
+	hasTurnUsage       bool
+	toolStarts         map[string]time.Time
 }
 
 // NewTerminalRenderer creates a renderer auto-detecting TTY color support.
@@ -55,12 +57,13 @@ func NewTerminalRenderer(out, statusOut io.Writer, showUsage bool) *TerminalRend
 		statusOut = out
 	}
 	return &TerminalRenderer{
-		Out:           out,
-		StatusOut:     statusOut,
-		Color:         shouldUseColor(statusOut),
-		ShowUsage:     showUsage,
-		lastCharNewln: true,
-		toolStarts:    make(map[string]time.Time),
+		Out:               out,
+		StatusOut:         statusOut,
+		Color:             shouldUseColor(statusOut),
+		ShowUsage:         showUsage,
+		outEndsNewline:    true,
+		statusEndsNewline: true,
+		toolStarts:        make(map[string]time.Time),
 	}
 }
 
@@ -82,10 +85,23 @@ func (r *TerminalRenderer) style(code, s string) string {
 	return code + s + ansiReset
 }
 
-func (r *TerminalRenderer) ensureNewline(w io.Writer) {
-	if !r.lastCharNewln {
-		_, _ = io.WriteString(w, "\n")
-		r.lastCharNewln = true
+func (r *TerminalRenderer) ensureOutNewline() {
+	if !r.outEndsNewline {
+		_, _ = io.WriteString(r.Out, "\n")
+		r.outEndsNewline = true
+		if r.Out == r.StatusOut {
+			r.statusEndsNewline = true
+		}
+	}
+}
+
+func (r *TerminalRenderer) ensureStatusNewline() {
+	if !r.statusEndsNewline || (r.section == sectionText && !r.outEndsNewline) {
+		_, _ = io.WriteString(r.StatusOut, "\n")
+		r.statusEndsNewline = true
+		if r.Out == r.StatusOut {
+			r.outEndsNewline = true
+		}
 	}
 }
 
@@ -97,13 +113,19 @@ func (r *TerminalRenderer) OnThinkingDelta(text string) {
 	defer r.mu.Unlock()
 
 	if r.section != sectionThinking {
-		r.ensureNewline(r.StatusOut)
+		r.ensureStatusNewline()
 		_, _ = io.WriteString(r.StatusOut, r.style(ansiDim+ansiItalic, "thinking:")+"\n")
 		r.section = sectionThinking
-		r.lastCharNewln = true
+		r.statusEndsNewline = true
+		if r.Out == r.StatusOut {
+			r.outEndsNewline = true
+		}
 	}
 	_, _ = io.WriteString(r.StatusOut, r.style(ansiDim+ansiItalic, text))
-	r.lastCharNewln = strings.HasSuffix(text, "\n")
+	r.statusEndsNewline = strings.HasSuffix(text, "\n")
+	if r.Out == r.StatusOut {
+		r.outEndsNewline = r.statusEndsNewline
+	}
 }
 
 func (r *TerminalRenderer) OnTextDelta(text string) {
@@ -115,15 +137,26 @@ func (r *TerminalRenderer) OnTextDelta(text string) {
 
 	if r.section != sectionText {
 		if r.section == sectionThinking || r.section == sectionTool {
-			r.ensureNewline(r.StatusOut)
+			r.ensureStatusNewline()
 			if r.Out == r.StatusOut {
 				_, _ = io.WriteString(r.Out, "\n")
+				r.outEndsNewline = true
+				r.statusEndsNewline = true
+			} else if r.outHasText {
+				// Separate pre-tool and post-tool stdout chunks cleanly when Out != StatusOut.
+				r.ensureOutNewline()
+				_, _ = io.WriteString(r.Out, "\n")
+				r.outEndsNewline = true
 			}
 		}
 		r.section = sectionText
 	}
 	_, _ = io.WriteString(r.Out, text)
-	r.lastCharNewln = strings.HasSuffix(text, "\n")
+	r.outHasText = true
+	r.outEndsNewline = strings.HasSuffix(text, "\n")
+	if r.Out == r.StatusOut {
+		r.statusEndsNewline = r.outEndsNewline
+	}
 }
 
 func (r *TerminalRenderer) OnToolCallStart(id string, _ string, summary string) {
@@ -134,10 +167,13 @@ func (r *TerminalRenderer) OnToolCallStart(id string, _ string, summary string) 
 		r.toolStarts = make(map[string]time.Time)
 	}
 	r.toolStarts[id] = time.Now()
-	r.ensureNewline(r.StatusOut)
+	r.ensureStatusNewline()
 	r.section = sectionTool
 	fmt.Fprintf(r.StatusOut, "%s %s\n", r.style(ansiCyan+ansiBold, "▸"), r.style(ansiCyan, summary))
-	r.lastCharNewln = true
+	r.statusEndsNewline = true
+	if r.Out == r.StatusOut {
+		r.outEndsNewline = true
+	}
 }
 
 func (r *TerminalRenderer) OnToolCallResult(id string, _ string, res tools.Result) {
@@ -158,20 +194,26 @@ func (r *TerminalRenderer) OnToolCallResult(id string, _ string, res tools.Resul
 	} else {
 		fmt.Fprintf(r.StatusOut, "  %s %s%s\n", r.style(ansiGreen, "✓"), r.style(ansiDim, preview), durTag)
 	}
-	r.lastCharNewln = true
+	r.statusEndsNewline = true
+	if r.Out == r.StatusOut {
+		r.outEndsNewline = true
+	}
 }
 
 func (r *TerminalRenderer) OnSubagentStart(targetAgent, task string, depth int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.ensureNewline(r.StatusOut)
+	r.ensureStatusNewline()
 	r.section = sectionTool
 	fmt.Fprintf(r.StatusOut, "%s %s\n",
 		r.style(ansiYellow+ansiBold, fmt.Sprintf("↳ subagent[%d] %s:", depth, targetAgent)),
 		r.style(ansiDim, singleLine(task, 100)),
 	)
-	r.lastCharNewln = true
+	r.statusEndsNewline = true
+	if r.Out == r.StatusOut {
+		r.outEndsNewline = true
+	}
 }
 
 func (r *TerminalRenderer) OnSubagentEnd(targetAgent string, err error) {
@@ -183,7 +225,10 @@ func (r *TerminalRenderer) OnSubagentEnd(targetAgent string, err error) {
 	} else {
 		fmt.Fprintf(r.StatusOut, "  %s subagent %s finished\n", r.style(ansiGreen, "✓"), targetAgent)
 	}
-	r.lastCharNewln = true
+	r.statusEndsNewline = true
+	if r.Out == r.StatusOut {
+		r.outEndsNewline = true
+	}
 }
 
 func (r *TerminalRenderer) OnUsage(u llm.Usage) {
@@ -197,11 +242,8 @@ func (r *TerminalRenderer) OnTurnEnd(_ string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.section == sectionText {
-		r.ensureNewline(r.Out)
-	} else {
-		r.ensureNewline(r.StatusOut)
-	}
+	r.ensureOutNewline()
+	r.ensureStatusNewline()
 	if r.ShowUsage && r.hasTurnUsage && (r.turnUsage.InputTokens > 0 || r.turnUsage.OutputTokens > 0) {
 		var parts []string
 		parts = append(parts, fmt.Sprintf("in=%d", r.turnUsage.InputTokens))
@@ -212,12 +254,17 @@ func (r *TerminalRenderer) OnTurnEnd(_ string) {
 		if r.turnUsage.CacheReadTokens > 0 {
 			parts = append(parts, fmt.Sprintf("cache_read=%d", r.turnUsage.CacheReadTokens))
 		}
+		if r.turnUsage.CacheWriteTokens > 0 {
+			parts = append(parts, fmt.Sprintf("cache_write=%d", r.turnUsage.CacheWriteTokens))
+		}
 		fmt.Fprintf(r.StatusOut, "%s\n", r.style(ansiDim, "[tokens: "+strings.Join(parts, " ")+"]"))
 	}
 	r.section = sectionIdle
 	r.turnUsage = llm.Usage{}
 	r.hasTurnUsage = false
-	r.lastCharNewln = true
+	r.outHasText = false
+	r.outEndsNewline = true
+	r.statusEndsNewline = true
 	clear(r.toolStarts)
 }
 
@@ -225,11 +272,14 @@ func (r *TerminalRenderer) OnTurnEnd(_ string) {
 func (r *TerminalRenderer) Reset() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.ensureNewline(r.StatusOut)
+	r.ensureOutNewline()
+	r.ensureStatusNewline()
 	r.section = sectionIdle
 	r.turnUsage = llm.Usage{}
 	r.hasTurnUsage = false
-	r.lastCharNewln = true
+	r.outHasText = false
+	r.outEndsNewline = true
+	r.statusEndsNewline = true
 	clear(r.toolStarts)
 }
 

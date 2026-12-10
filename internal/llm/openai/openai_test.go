@@ -120,6 +120,60 @@ func TestChatProviderStreamAndToolCalls(t *testing.T) {
 	}
 }
 
+func TestChatProviderPreservesInTurnReasoningContentOnly(t *testing.T) {
+	model := &config.ModelConfig{
+		Name:      "deepseek-reasoner",
+		Provider:  config.ProviderOpenAI,
+		URL:       "https://api.deepseek.com",
+		Model:     "deepseek-reasoner",
+		Tools:     true,
+		Streaming: true,
+	}
+	req := &llm.GenerateRequest{
+		Model: model,
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart("Turn 1")}},
+			{Role: llm.RoleAssistant, Parts: []llm.ContentPart{
+				llm.ThinkingPart("Old turn thinking", ""),
+				llm.TextPart("Turn 1 answer"),
+			}},
+			{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart("Turn 2")}},
+			{Role: llm.RoleAssistant, Parts: []llm.ContentPart{
+				llm.ThinkingPart("Current turn reasoning", ""),
+				llm.ToolCallPart("call_1", "read_file", json.RawMessage(`{"path":"a.txt"}`)),
+			}},
+			{Role: llm.RoleTool, Parts: []llm.ContentPart{
+				llm.ToolResultPart("call_1", "read_file", []llm.ContentPart{llm.TextPart("ok")}, false),
+			}},
+		},
+	}
+
+	payload, err := buildChatPayload(req)
+	if err != nil {
+		t.Fatalf("buildChatPayload: %v", err)
+	}
+	wireMsgs := payload["messages"].([]map[string]any)
+	// wireMsgs[1] is Turn 1 assistant (before last user message): must NOT include reasoning_content.
+	if _, hasOld := wireMsgs[1]["reasoning_content"]; hasOld {
+		t.Fatalf("expected old turn assistant message to omit reasoning_content, got %+v", wireMsgs[1])
+	}
+	// wireMsgs[3] is Turn 2 assistant (after last user message): MUST preserve reasoning_content.
+	if got, _ := wireMsgs[3]["reasoning_content"].(string); got != "Current turn reasoning" {
+		t.Fatalf("expected in-turn assistant message reasoning_content=%q, got %+v", "Current turn reasoning", wireMsgs[3])
+	}
+
+	// Official OpenAI URL never injects reasoning_content.
+	model.URL = "https://api.openai.com/v1"
+	payloadOfficial, err := buildChatPayload(req)
+	if err != nil {
+		t.Fatalf("buildChatPayload official: %v", err)
+	}
+	wireOfficial := payloadOfficial["messages"].([]map[string]any)
+	if _, has := wireOfficial[3]["reasoning_content"]; has {
+		t.Fatalf("official OpenAI URL must not send reasoning_content, got %+v", wireOfficial[3])
+	}
+}
+
 func TestResponsesProviderStream(t *testing.T) {
 	var capturedBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
