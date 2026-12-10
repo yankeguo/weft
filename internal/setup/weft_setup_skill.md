@@ -14,7 +14,6 @@ Every `weft` root directory follows a strict, container-friendly layout:
 ```text
 <weft-root>/
 ├── .env                          # Local secrets (KEY=VALUE). Never committed to git.
-├── .env.example                  # Committed placeholder template listing required env vars.
 ├── .gitignore                    # Should ignore .env, data/, bin/
 ├── models/                       # Model definitions: relative path without .md = model name.
 │   ├── claude-sonnet-4-6.md      #   -> model name: "claude-sonnet-4-6"
@@ -102,7 +101,6 @@ Every `weft` root directory follows a strict, container-friendly layout:
 ## 5. Secret & Container Best Practices
 
 - Never commit `.env` or `./data/` to Git. Keep `.gitignore` covering `.env`, `data/`, `bin/`.
-- Keep `.env.example` updated whenever adding a new `${ENV_VAR}` in `./models/*.md`.
 - `.env` is read only into weft's isolated config lookup map and is never leaked into `bash` tool subprocesses. Real OS environment variables always take precedence over `.env` (ideal for Docker/Kubernetes).
 - Typical container layout:
   ```dockerfile
@@ -117,5 +115,5 @@ Every `weft` root directory follows a strict, container-friendly layout:
 - Inspect existing files (`glob`, `read_file`) before proposing or making changes.
 - When the user asks to add a model, call `search_models_dev` first to retrieve exact model IDs, API URLs, context/output limits, vision support, reasoning efforts, and env variable names from `models.dev`.
 - Whenever you add or edit `./models/*.md`, `./agents/*.md`, or `./skills/*/SKILL.md`, ensure front matter YAML is valid and cross-references (`agent.model`, `agent.subagents`, `agent.skills`) match existing files.
-- If you add a new `${ENV_VAR}` to a model, also add an empty entry for it in `.env.example` (and never put secret values in `.env.example` or `.md` files).
+- Never put secret API key values in `.md` files; reference them as `${ENV_VAR}` and store local values in `./.env`.
 - Remind the user they can run `/check` to re-validate the directory or `/fix` to send remaining diagnostics into the conversation at any time.

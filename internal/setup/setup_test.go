@@ -36,10 +36,20 @@ func TestBootstrapRoot(t *testing.T) {
 		if len(entries) != 0 {
 			t.Fatalf("expected models/ to stay empty, got %d entries", len(entries))
 		}
-		for _, rel := range []string{".gitignore", ".env.example", "agents/default.md", "skills/code-review/SKILL.md"} {
+		skillEntries, err := os.ReadDir(filepath.Join(root, "skills"))
+		if err != nil {
+			t.Fatalf("read skills dir: %v", err)
+		}
+		if len(skillEntries) != 0 {
+			t.Fatalf("expected skills/ to stay empty, got %d entries", len(skillEntries))
+		}
+		for _, rel := range []string{".gitignore", "agents/default.md"} {
 			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
 				t.Fatalf("expected %s to exist: %v", rel, err)
 			}
+		}
+		if len(res.CreatedFiles) != 2 {
+			t.Fatalf("expected exactly 2 starter files (.gitignore and agents/default.md), got %v", res.CreatedFiles)
 		}
 	})
 

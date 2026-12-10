@@ -42,14 +42,9 @@ type placeholderFile struct {
 	content string
 }
 
-// placeholderTemplates populates an empty weft root with starter files —
-// intentionally omitting ./models/ so the interactive models.dev wizard configures the first default model.
+// placeholderTemplates populates an empty weft root with minimal starter files —
+// intentionally keeping ./models/ and ./skills/ empty for guided setup and on-demand authoring.
 var placeholderTemplates = []placeholderFile{
-	{
-		relPath: ".env.example",
-		content: `# Copy to .env for local testing (or pass as container environment variables).
-`,
-	},
 	{
 		relPath: ".gitignore",
 		content: `.env
@@ -61,59 +56,19 @@ bin/
 		relPath: "agents/default.md",
 		content: `---
 default: true
-description: General-purpose engineering assistant with full workspace tools.
+description: General-purpose assistant with workspace tools.
 tools:
   - "*"
 skills:
   - "*"
-subagents:
-  - reviewer
 max_turns: 50
 ---
-You are the default general-purpose assistant.
+You are the default assistant.
 
 Guidelines:
 - Prefer reading existing files and verifying facts before making claims.
 - Keep edits minimal, clean, and well-tested.
 - When a relevant skill is listed in <available_skills>, call load_skill before applying it.
-- Delegate focused code reviews to the reviewer subagent when helpful.
-`,
-	},
-	{
-		relPath: "agents/reviewer.md",
-		content: `---
-description: Read-only code reviewer focusing on correctness, edge cases, and maintainability.
-thinking: high
-tools:
-  - read_file
-  - glob
-  - grep
-  - load_skill
-disallowed_tools:
-  - write_file
-  - edit_file
-  - bash
-skills:
-  - "*"
-max_turns: 25
----
-You are a meticulous, read-only code reviewer. Inspect the relevant code thoroughly and report concrete bugs, security risks, and maintainability concerns with exact file paths and line numbers.
-`,
-	},
-	{
-		relPath: "skills/code-review/SKILL.md",
-		content: `---
-name: code-review
-description: Structured checklist for reviewing code changes for correctness, edge cases, concurrency safety, and tests.
----
-# Code Review Checklist
-
-When reviewing code changes:
-1. Check correctness and boundary conditions (nil/empty inputs, error paths, resource cleanup).
-2. Check concurrency and data-race safety (shared maps, goroutine leaks, context cancellation).
-3. Check security boundaries (path traversal, command injection, secret leakage).
-4. Verify tests cover happy paths and failure modes.
-5. Group findings by severity: Critical, Major, Minor.
 `,
 	},
 }
@@ -290,7 +245,6 @@ func WriteModelDraft(rootDir string, d ModelDraft) (string, error) {
 	}
 
 	if envVar := strings.TrimSpace(d.EnvVar); envVar != "" {
-		_ = ensureEnvExampleKey(filepath.Join(rootDir, ".env.example"), envVar)
 		if val := strings.TrimSpace(d.APIKeyValue); val != "" {
 			if err := UpsertDotEnv(filepath.Join(rootDir, ".env"), envVar, val); err != nil {
 				return target, fmt.Errorf("update .env: %w", err)
@@ -344,23 +298,6 @@ func UpsertDotEnv(path, key, value string) error {
 	}
 	out := strings.Join(lines, "\n") + "\n"
 	return os.WriteFile(path, []byte(out), 0o600)
-}
-
-func ensureEnvExampleKey(path, key string) error {
-	existing, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return os.WriteFile(path, []byte(key+"=\n"), 0o644)
-		}
-		return err
-	}
-	for _, line := range strings.Split(string(existing), "\n") {
-		if k, _, ok := strings.Cut(strings.TrimSpace(line), "="); ok && strings.TrimSpace(k) == key {
-			return nil
-		}
-	}
-	content := strings.TrimRight(string(existing), "\n") + "\n" + key + "=\n"
-	return os.WriteFile(path, []byte(content), 0o644)
 }
 
 func formatEnvValue(v string) string {
