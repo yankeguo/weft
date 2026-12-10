@@ -157,6 +157,7 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 	obs := r.observer()
 	return r.runLoop(ctx, loopParams{
 		user:             req.UserContext.User,
+		sessionID:        req.Session.Meta.ID,
 		workDir:          req.UserContext.WorkDir,
 		agent:            req.Agent,
 		model:            req.Model,
@@ -170,6 +171,7 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 
 type loopParams struct {
 	user                 string
+	sessionID            string
 	workDir              string
 	agent                *config.AgentConfig
 	model                *config.ModelConfig
@@ -215,7 +217,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 				defer localMgr.Close()
 				mgr = localMgr
 			}
-			mcpTools, serverIns, err := mgr.PrepareTools(ctx, allowedMCP, p.isolation, p.user, p.workDir)
+			mcpTools, serverIns, err := mgr.PrepareTools(ctx, allowedMCP, p.isolation, p.user, p.sessionID, p.workDir)
 			if err != nil {
 				return nil, err
 			}
@@ -271,6 +273,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 	subRunner := &subagentAdapter{
 		runner:    r,
 		user:      p.user,
+		sessionID: p.sessionID,
 		workDir:   p.workDir,
 		isolation: p.isolation,
 		confined:  sbFS != nil,
@@ -488,6 +491,7 @@ func (r *Runner) observer() Observer {
 type subagentAdapter struct {
 	runner    *Runner
 	user      string
+	sessionID string
 	workDir   string
 	isolation *sandbox.UserIsolation
 	confined  bool
@@ -516,6 +520,7 @@ func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task str
 	obs.OnSubagentStart(targetAgent, task, depth)
 	res, err := a.runner.runLoop(ctx, loopParams{
 		user:      a.user,
+		sessionID: a.sessionID,
 		workDir:   a.workDir,
 		agent:     ag,
 		model:     model,

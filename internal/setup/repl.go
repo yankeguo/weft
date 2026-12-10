@@ -434,10 +434,10 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 			return false, nil
 		}
 		tw := tabwriter.NewWriter(st.opts.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tTRANSPORT\tENABLED\tAPPROVAL\tTARGET")
+		fmt.Fprintln(tw, "NAME\tTRANSPORT\tSCOPE\tENABLED\tAPPROVAL\tTARGET")
 		for _, n := range names {
 			srv := reg.MCPServers[n]
-			fmt.Fprintf(tw, "%s\t%s\t%v\t%s\t%s\n", srv.Name, srv.Transport, srv.Enabled, srv.EffectiveApproval(), srv.TargetSummary())
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\t%s\n", srv.Name, srv.Transport, srv.EffectiveScope(), srv.Enabled, srv.EffectiveApproval(), srv.TargetSummary())
 		}
 		return false, tw.Flush()
 	case "/clear":
@@ -764,11 +764,11 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 			return tui.CommandResult{Output: "No MCP servers in `./mcp_servers/`."}
 		}
 		var sb strings.Builder
-		sb.WriteString("| Name | Transport | Enabled | Approval | Target |\n| --- | --- | --- | --- | --- |\n")
+		sb.WriteString("| Name | Transport | Scope | Enabled | Approval | Target |\n| --- | --- | --- | --- | --- | --- |\n")
 		for _, n := range names {
 			srv := reg.MCPServers[n]
-			fmt.Fprintf(&sb, "| `%s` | `%s` | `%v` | `%s` | `%s` |\n",
-				srv.Name, srv.Transport, srv.Enabled, srv.EffectiveApproval(), srv.TargetSummary())
+			fmt.Fprintf(&sb, "| `%s` | `%s` | `%s` | `%v` | `%s` | `%s` |\n",
+				srv.Name, srv.Transport, srv.EffectiveScope(), srv.Enabled, srv.EffectiveApproval(), srv.TargetSummary())
 		}
 		return tui.CommandResult{Output: sb.String()}
 

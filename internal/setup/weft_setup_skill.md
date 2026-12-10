@@ -120,6 +120,9 @@ Every `weft` root directory follows a strict, container-friendly layout:
     - `ask` — require approval unless the server annotates the tool with `annotations.readOnlyHint: true`.
     - `always` — always require approval (blocked under `--approval readonly`).
     - `never` — treat all tools on this server as read-only / non-mutating.
+  - `scope` (optional string, default `user`):
+    - `user` — reuse one connection per `(server, user, workspace)` across sessions (recommended for stateless servers).
+    - `session` — isolate connections per `(server, user, session)` and close them on `/new`, `/clear`, or `/resume` (recommended for stateful servers such as browsers or in-memory REPLs).
   - `tools` / `disallowed_tools` (optional string lists, glob-capable): filter remote tool names exposed by this server.
   - **For `transport: stdio`**:
     - `command` (required string, supports `${VAR}`): executable name or path.

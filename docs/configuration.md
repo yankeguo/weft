@@ -150,6 +150,7 @@ workdir: ""                      # Optional working directory (defaults to user 
 enabled: true                    # Optional (default: true)
 timeout: 60s                     # Optional per-request timeout (default: 60s)
 approval: ask                    # ask (default) | always | never
+scope: user                      # user (default) | session (use session for stateful MCP servers)
 tools: ["*"]                     # Optional remote tool allowlist (glob-capable)
 disallowed_tools: []             # Optional remote tool denylist (glob-capable)
 ---
@@ -197,6 +198,9 @@ Use GitHub MCP tools for repository, issue, and pull-request lookups.
   - `ask` (default): treats tools annotated with `annotations.readOnlyHint: true` as non-mutating and requires approval for all other tools.
   - `always`: marks all tools on this server as mutating (always asks in `ask` mode; blocked in `readonly` mode).
   - `never`: marks all tools on this server as read-only / non-mutating.
+- **Connection scope (`scope`)**:
+  - `user` (default): caches and reuses one live connection per `(server, user, workspace)` across sessions within a CLI/TUI process (avoids repeated cold starts for stateless servers).
+  - `session`: isolates each connection per `(server, user, session)` and automatically closes the previous session's connection on `/new`, `/clear`, or `/resume` (recommended for stateful servers such as browser automation or in-memory REPLs).
 - **Linux multi-UID sandboxing**: In container mode, `stdio` MCP servers inherit the active user's non-root UID/GID, scrubbed allowlist base environment (plus only the server's explicit `env:` map), and isolated `workspace/` working directory, while `./mcp_servers/` is hardened to `0700 root:root`.
 - **Testing**: Run `weft mcp tools <name>` to perform a live MCP handshake and list all discovered remote tools.
 
@@ -222,7 +226,7 @@ GEMINI_API_KEY=AIza...
 
 Run `weft check` (or `/check` inside `weft setup`) to validate:
 
-- YAML front matter syntax, supported `provider` values, and valid MCP `transport` / `approval` / `command` / `url` fields.
+- YAML front matter syntax, supported `provider` values, and valid MCP `transport` / `approval` / `scope` / `command` / `url` fields.
 - Unresolved `${VAR}` references and likely hardcoded API keys or secrets (in `./models/*.md` and `./mcp_servers/*.md`).
 - Positive `timeout`, non-negative `max_turns` / `budget_tokens`, and Anthropic `max_tokens > budget_tokens`.
 - Missing default model when agents omit `model:`, multiple `default: true` declarations, and unknown `model`, `tools`, `skills`, `mcp_servers`, or `subagents` cross-references.

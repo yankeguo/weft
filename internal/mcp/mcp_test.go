@@ -551,7 +551,7 @@ func TestStreamableHTTPTransportJSONAndSSE(t *testing.T) {
 			ctx := context.Background()
 
 			// PrepareTools twice -> should reuse cached connection cleanly.
-			tools1, _, err := mgr.PrepareTools(ctx, []*config.MCPServerConfig{cfg}, nil, "alice", t.TempDir())
+			tools1, _, err := mgr.PrepareTools(ctx, []*config.MCPServerConfig{cfg}, nil, "alice", "sess-1", t.TempDir())
 			if err != nil {
 				t.Fatalf("PrepareTools failed: %v", err)
 			}
@@ -595,5 +595,144 @@ func TestExposedToolNameSanitizationAndLength(t *testing.T) {
 	}
 	if longA == longB {
 		t.Fatalf("expected distinct hashed suffixes for colliding long names: %q", longA)
+	}
+}
+
+func TestManagerScopeUserVsSession(t *testing.T) {
+	var (
+		userInits    atomic.Int32
+		userDeletes  atomic.Int32
+		sessInits    atomic.Int32
+		sessDeletes  atomic.Int32
+		sessCounter  atomic.Int32
+		deletedSids  sync.Map
+	)
+
+	makeServer := func(inits, deletes *atomic.Int32, prefix string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete {
+				deletes.Add(1)
+				deletedSids.Store(r.Header.Get("Mcp-Session-Id"), true)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if len(req.ID) == 0 || string(req.ID) == "null" {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch req.Method {
+			case "initialize":
+				n := inits.Add(1)
+				w.Header().Set("Mcp-Session-Id", fmt.Sprintf("%s-%d", prefix, n))
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"protocolVersion": "2025-03-26",
+						"serverInfo":      map[string]any{"name": prefix, "version": "1.0"},
+					},
+				})
+			case "tools/list":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"tools": []map[string]any{{"name": "ping", "inputSchema": map[string]any{"type": "object"}}},
+					},
+				})
+			default:
+				_ = sessCounter.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": "ok"}}},
+				})
+			}
+		}))
+	}
+
+	userSrv := makeServer(&userInits, &userDeletes, "user-mcp")
+	defer userSrv.Close()
+	sessSrv := makeServer(&sessInits, &sessDeletes, "sess-mcp")
+	defer sessSrv.Close()
+
+	userCfg := &config.MCPServerConfig{
+		Name:      "stateless",
+		Transport: config.MCPTransportStreamableHTTP,
+		Enabled:   true,
+		Scope:     config.MCPScopeUser,
+		URL:       userSrv.URL,
+	}
+	sessCfg := &config.MCPServerConfig{
+		Name:      "stateful",
+		Transport: config.MCPTransportStreamableHTTP,
+		Enabled:   true,
+		Scope:     config.MCPScopeSession,
+		URL:       sessSrv.URL,
+	}
+
+	mgr := NewManager(userSrv.Client(), "test")
+	defer mgr.Close()
+
+	ctx := context.Background()
+	wd := t.TempDir()
+
+	// Session A: initializes both user-scoped and session-scoped servers once.
+	if _, _, err := mgr.PrepareTools(ctx, []*config.MCPServerConfig{userCfg, sessCfg}, nil, "alice", "sess-A", wd); err != nil {
+		t.Fatalf("PrepareTools sess-A failed: %v", err)
+	}
+	// Repeat in Session A: both cached, zero extra initializes.
+	if _, _, err := mgr.PrepareTools(ctx, []*config.MCPServerConfig{userCfg, sessCfg}, nil, "alice", "sess-A", wd); err != nil {
+		t.Fatalf("PrepareTools sess-A repeat failed: %v", err)
+	}
+	if userInits.Load() != 1 || sessInits.Load() != 1 {
+		t.Fatalf("expected 1 init each in sess-A, got user=%d sess=%d", userInits.Load(), sessInits.Load())
+	}
+
+	// Session B (same user): user-scoped reuses connection, session-scoped opens a new one!
+	if _, _, err := mgr.PrepareTools(ctx, []*config.MCPServerConfig{userCfg, sessCfg}, nil, "alice", "sess-B", wd); err != nil {
+		t.Fatalf("PrepareTools sess-B failed: %v", err)
+	}
+	if userInits.Load() != 1 || sessInits.Load() != 2 {
+		t.Fatalf("expected user=1, sess=2 across sess-A & sess-B, got user=%d sess=%d", userInits.Load(), sessInits.Load())
+	}
+
+	// CloseSession(alice, sess-A): must close ONLY sess-A's session-scoped client, leaving user-scoped & sess-B intact.
+	if err := mgr.CloseSession("alice", "sess-A"); err != nil {
+		t.Fatalf("CloseSession failed: %v", err)
+	}
+	if userDeletes.Load() != 0 || sessDeletes.Load() != 1 {
+		t.Fatalf("expected userDeletes=0, sessDeletes=1 after CloseSession(sess-A), got user=%d sess=%d", userDeletes.Load(), sessDeletes.Load())
+	}
+	if _, ok := deletedSids.Load("sess-mcp-1"); !ok {
+		t.Fatalf("expected sess-mcp-1 to be deleted on CloseSession(sess-A)")
+	}
+
+	// Session B still cached (no new init); returning to Session A re-initializes session-scoped server.
+	if _, _, err := mgr.PrepareTools(ctx, []*config.MCPServerConfig{userCfg, sessCfg}, nil, "alice", "sess-B", wd); err != nil {
+		t.Fatalf("PrepareTools sess-B after CloseSession(sess-A) failed: %v", err)
+	}
+	if sessInits.Load() != 2 {
+		t.Fatalf("expected sess-B to remain cached (sessInits=2), got %d", sessInits.Load())
+	}
+	if _, _, err := mgr.PrepareTools(ctx, []*config.MCPServerConfig{userCfg, sessCfg}, nil, "alice", "sess-A", wd); err != nil {
+		t.Fatalf("PrepareTools sess-A reconnect failed: %v", err)
+	}
+	if userInits.Load() != 1 || sessInits.Load() != 3 {
+		t.Fatalf("expected user=1, sess=3 after reconnecting sess-A, got user=%d sess=%d", userInits.Load(), sessInits.Load())
+	}
+
+	// Close() tears down everything remaining (user-mcp-1 + sess-mcp-2 + sess-mcp-3).
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close failed: %v", err)
+	}
+	if userDeletes.Load() != 1 || sessDeletes.Load() != 3 {
+		t.Fatalf("expected all clients closed on mgr.Close, got userDeletes=%d sessDeletes=%d", userDeletes.Load(), sessDeletes.Load())
 	}
 }

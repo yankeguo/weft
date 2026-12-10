@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/yankeguo/weft/internal/setup"
@@ -354,6 +355,7 @@ func TestCLIMCPCommandsAndAgentToolExecution(t *testing.T) {
 	mcpMD := fmt.Sprintf(`---
 transport: streamable-http
 description: Calculator MCP
+scope: session
 url: %s/mcp
 headers:
   Authorization: Bearer ${CALC_MCP_TOKEN}
@@ -390,13 +392,13 @@ Always prefer calc MCP for arithmetic.
 		t.Fatalf("weft mcp list failed: err=%v\n%s", err, out)
 	}
 
-	// weft mcp show calc masks resolved secrets
+	// weft mcp show calc masks resolved secrets and reports scope
 	out, _, err = runCLI("mcp", "show", "calc")
 	if err != nil {
 		t.Fatalf("weft mcp show failed: %v", err)
 	}
-	if !strings.Contains(out, "${CALC_MCP_TOKEN} (resolved)") || strings.Contains(out, "mcp-live-secret") {
-		t.Fatalf("weft mcp show leaked or missed masked header:\n%s", out)
+	if !strings.Contains(out, "${CALC_MCP_TOKEN} (resolved)") || !strings.Contains(out, "Scope:       session") || strings.Contains(out, "mcp-live-secret") {
+		t.Fatalf("weft mcp show leaked or missed masked header/scope:\n%s", out)
 	}
 
 	// weft mcp tools calc performs live handshake & lists exposed tool
@@ -418,5 +420,85 @@ Always prefer calc MCP for arithmetic.
 	}
 	if !strings.Contains(capturedSystem, "<mcp_servers>") || !strings.Contains(capturedSystem, "Always prefer calc MCP") || !strings.Contains(capturedSystem, "Use add to sum numbers.") {
 		t.Fatalf("expected both Markdown and server initialize instructions in system prompt:\n%s", capturedSystem)
+	}
+}
+
+func TestCLIChatNewSessionResetsOnlySessionScopedMCP(t *testing.T) {
+	var userInits, userDeletes, sessInits, sessDeletes atomic.Int32
+
+	makeMCP := func(inits, deletes *atomic.Int32) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete {
+				deletes.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if len(req.ID) == 0 || string(req.ID) == "null" {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if req.Method == "initialize" {
+				n := inits.Add(1)
+				w.Header().Set("Mcp-Session-Id", fmt.Sprintf("sid-%d", n))
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"protocolVersion": "2025-03-26", "serverInfo": map[string]any{"name": "s", "version": "1"}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"tools": []map[string]any{}},
+			})
+		}))
+	}
+
+	userMCP := makeMCP(&userInits, &userDeletes)
+	defer userMCP.Close()
+	sessMCP := makeMCP(&sessInits, &sessDeletes)
+	defer sessMCP.Close()
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer llmSrv.Close()
+
+	root := t.TempDir()
+	_, _ = setup.BootstrapRoot(root)
+	_ = os.WriteFile(filepath.Join(root, "models", "m.md"), []byte(fmt.Sprintf("---\nprovider: openai\nurl: %s\nmodel: mock\ndefault: true\ntools: true\n---\n", llmSrv.URL)), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "mcp_servers", "u.md"), []byte(fmt.Sprintf("---\ntransport: streamable-http\nscope: user\nurl: %s\n---\n", userMCP.URL)), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "mcp_servers", "s.md"), []byte(fmt.Sprintf("---\ntransport: streamable-http\nscope: session\nurl: %s\n---\n", sessMCP.URL)), 0o644)
+
+	var out, errBuf bytes.Buffer
+	app := &App{
+		Stdin:      strings.NewReader("turn 1\n/new\nturn 2\n/exit\n"),
+		Stdout:     &out,
+		Stderr:     &errBuf,
+		HTTPClient: llmSrv.Client(),
+		RootDir:    root,
+		Version:    "test",
+	}
+	if err := app.Run(context.Background(), []string{"chat"}); err != nil {
+		t.Fatalf("chat failed: %v\nstderr=%s", err, errBuf.String())
+	}
+
+	// user-scoped initialized once (reused across /new) and closed once on exit;
+	// session-scoped initialized twice (once per session) and deleted twice (once on /new, once on exit).
+	if userInits.Load() != 1 || userDeletes.Load() != 1 {
+		t.Fatalf("expected user-scoped inits=1 deletes=1, got inits=%d deletes=%d", userInits.Load(), userDeletes.Load())
+	}
+	if sessInits.Load() != 2 || sessDeletes.Load() != 2 {
+		t.Fatalf("expected session-scoped inits=2 deletes=2 across /new + exit, got inits=%d deletes=%d", sessInits.Load(), sessDeletes.Load())
 	}
 }

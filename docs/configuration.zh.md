@@ -150,6 +150,7 @@ workdir: ""                      # 可选工作目录（默认使用当前用户
 enabled: true                    # 可选（默认 true）
 timeout: 60s                     # 可选单次请求超时（默认 60s）
 approval: ask                    # ask（默认） | always | never
+scope: user                      # user（默认，用户内复用） | session（按会话隔离，适合有状态 MCP）
 tools: ["*"]                     # 可选远端工具白名单（支持通配符）
 disallowed_tools: []             # 可选远端工具黑名单（支持通配符）
 ---
@@ -197,6 +198,9 @@ tools:
   - `ask`（默认）：若服务端将工具标注为 `annotations.readOnlyHint: true` 则视为只读免审批，其余工具触发审批。
   - `always`：该服务器所有工具均视为有副作用（`ask` 模式弹窗确认，`readonly` 模式拦截）。
   - `never`：该服务器所有工具均视为只读免审批。
+- **连接作用域（`scope`）**：
+  - `user`（默认）：在当前进程内按 `(server, user, workspace)` 缓存复用连接，跨会话免冷启动（适合无状态 MCP 服务器）。
+  - `session`：按 `(server, user, session)` 严格隔离连接，在 `/new`、`/clear` 或 `/resume` 切换会话时自动关闭旧会话的 MCP 连接（适合浏览器自动化、内存 REPL 等有状态 MCP 服务器）。
 - **Linux 多 UID 隔离**：在容器模式下，`stdio` MCP 子进程自动继承当前用户的非 root UID/GID、清洗后的基础环境（仅叠加配置中显式声明的 `env:`）以及用户独立 `workspace/` 工作目录，且 `./mcp_servers/` 目录会被加固为 `0700 root:root`。
 - **连通性测试**：使用 `weft mcp tools <name>` 可发起实时握手并列出过滤后的远端工具清单。
 
@@ -222,7 +226,7 @@ GEMINI_API_KEY=AIza...
 
 运行 `weft check`（或在 `weft setup` 中输入 `/check`）会自动检查：
 
-- YAML Front Matter 语法、受支持的 `provider` 协议以及 MCP 的 `transport` / `approval` / `command` / `url` 合法性。
+- YAML Front Matter 语法、受支持的 `provider` 协议以及 MCP 的 `transport` / `approval` / `scope` / `command` / `url` 合法性。
 - `./models/*.md` 与 `./mcp_servers/*.md` 中未设置的 `${VAR}` 环境变量引用及疑似硬编码密钥。
 - `timeout` 为正时长、`max_turns`/`budget_tokens` 非负，以及 Anthropic `max_tokens > budget_tokens`。
 - Agent 未指定 `model:` 且缺少 `default: true` 默认模型、多个 `default: true` 声明，以及无效的 `model`、`tools`、`skills`、`mcp_servers`、`subagents` 引用。

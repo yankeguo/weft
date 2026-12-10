@@ -305,7 +305,7 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 			} else if !st.ag.AllowsMCPServer(n) {
 				status = "not bound to agent"
 			}
-			fmt.Fprintf(st.app.Stdout, "  - %-18s %-15s (%s)  %s\n", srv.Name, srv.Transport, status, srv.TargetSummary())
+			fmt.Fprintf(st.app.Stdout, "  - %-18s %-15s scope=%-7s (%s)  %s\n", srv.Name, srv.Transport, srv.EffectiveScope(), status, srv.TargetSummary())
 		}
 		return false, nil
 
@@ -432,6 +432,9 @@ func (st *replState) resumeSession(target string) (*session.Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	if st.sess != nil && st.sess.Meta.ID != loaded.Meta.ID && st.mcpMgr != nil {
+		_ = st.mcpMgr.CloseSession(st.uctx.User, st.sess.Meta.ID)
+	}
 	st.sess = loaded
 	st.usage = loaded.Usage
 	st.pendingImages = nil
@@ -455,6 +458,9 @@ func (st *replState) startNewSession() (*session.Session, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	if st.sess != nil && st.mcpMgr != nil {
+		_ = st.mcpMgr.CloseSession(st.uctx.User, st.sess.Meta.ID)
 	}
 	st.sess = sess
 	st.usage = llm.Usage{}
@@ -856,7 +862,7 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 			return tui.CommandResult{Output: "No MCP servers configured in `./mcp_servers/`."}
 		}
 		var sb strings.Builder
-		sb.WriteString("| Server | Transport | Status | Approval | Target |\n| --- | --- | --- | --- | --- |\n")
+		sb.WriteString("| Server | Transport | Scope | Status | Approval | Target |\n| --- | --- | --- | --- | --- | --- |\n")
 		for _, n := range names {
 			srv := c.st.reg.MCPServers[n]
 			status := "active"
@@ -865,8 +871,8 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 			} else if !c.st.ag.AllowsMCPServer(n) {
 				status = "unbound"
 			}
-			fmt.Fprintf(&sb, "| `%s` | `%s` | %s | `%s` | `%s` |\n",
-				srv.Name, srv.Transport, status, srv.EffectiveApproval(), srv.TargetSummary())
+			fmt.Fprintf(&sb, "| `%s` | `%s` | `%s` | %s | `%s` | `%s` |\n",
+				srv.Name, srv.Transport, srv.EffectiveScope(), status, srv.EffectiveApproval(), srv.TargetSummary())
 		}
 		return tui.CommandResult{Output: sb.String()}
 

@@ -391,6 +391,7 @@ type rawMCPServerFrontMatter struct {
 	Tools           []string          `yaml:"tools"`
 	DisallowedTools []string          `yaml:"disallowed_tools"`
 	Approval        string            `yaml:"approval"`
+	Scope           string            `yaml:"scope"`
 }
 
 func loadMCPServersDir(reg *Registry, dir string, lookup func(string) (string, bool)) {
@@ -516,6 +517,7 @@ func loadMCPServersDir(reg *Registry, dir string, lookup func(string) (string, b
 			Tools:           fm.Tools,
 			DisallowedTools: fm.DisallowedTools,
 			Approval:        strings.ToLower(strings.TrimSpace(fm.Approval)),
+			Scope:           strings.ToLower(strings.TrimSpace(fm.Scope)),
 			MissingEnvVars:  dedupeStrings(missing),
 			Instructions:    strings.TrimSpace(body),
 		}

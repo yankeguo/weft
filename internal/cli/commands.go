@@ -375,13 +375,14 @@ func (a *App) cmdMCP(ctx context.Context, base commonFlags, args []string) error
 			rows = append(rows, []string{
 				srv.Name,
 				srv.Transport,
+				srv.EffectiveScope(),
 				fmt.Sprintf("%v", srv.Enabled),
 				srv.EffectiveApproval(),
 				srv.TargetSummary(),
 				config.RelDisplayPath(reg.RootDir, srv.SourcePath),
 			})
 		}
-		a.renderCLITable([]string{"NAME", "TRANSPORT", "ENABLED", "APPROVAL", "TARGET", "SOURCE"}, rows)
+		a.renderCLITable([]string{"NAME", "TRANSPORT", "SCOPE", "ENABLED", "APPROVAL", "TARGET", "SOURCE"}, rows)
 		return nil
 
 	case "show":
@@ -480,6 +481,7 @@ func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
 		fmt.Fprintf(a.Stdout, "Description: %s\n", srv.Description)
 	}
 	fmt.Fprintf(a.Stdout, "Approval:    %s\n", srv.EffectiveApproval())
+	fmt.Fprintf(a.Stdout, "Scope:       %s\n", srv.EffectiveScope())
 	fmt.Fprintf(a.Stdout, "Timeout:     %s\n", srv.EffectiveTimeout())
 	switch srv.Transport {
 	case config.MCPTransportStdio:

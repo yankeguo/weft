@@ -234,6 +234,7 @@ url: https://api.githubcopilot.com/mcp/
 headers:
   Authorization: Bearer ${OS_MCP_TOKEN}
 approval: always
+scope: session
 ---
 Use for PR lookups.
 `)
@@ -288,8 +289,11 @@ Hi
 	}
 
 	gh := reg.MCPServers["corp/github"]
-	if gh.Transport != MCPTransportStreamableHTTP || !gh.Enabled || gh.EffectiveApproval() != MCPApprovalAlways {
+	if gh.Transport != MCPTransportStreamableHTTP || !gh.Enabled || gh.EffectiveApproval() != MCPApprovalAlways || gh.EffectiveScope() != MCPScopeSession {
 		t.Fatalf("unexpected corp/github mcp server: %+v", gh)
+	}
+	if local.EffectiveScope() != MCPScopeUser {
+		t.Fatalf("expected default scope=user for local, got %q", local.EffectiveScope())
 	}
 
 	// Agent MCP binding & glob tool permissions
@@ -325,7 +329,7 @@ Hi
 	}
 
 	// Broken MCP server definitions should yield validation errors + hardcoded secret warnings.
-	writeFile(t, filepath.Join(root, "mcp_servers", "broken_stdio.md"), "---\ntransport: stdio\napproval: bogus\nenv:\n  KEY: sk-hardcoded\n---\n")
+	writeFile(t, filepath.Join(root, "mcp_servers", "broken_stdio.md"), "---\ntransport: stdio\napproval: bogus\nscope: global\nenv:\n  KEY: sk-hardcoded\n---\n")
 	writeFile(t, filepath.Join(root, "mcp_servers", "broken_http.md"), "---\ntransport: streamable-http\nurl: ftp://invalid\nheaders:\n  Authorization: Bearer raw-hardcoded-token\n---\n")
 	reg2, err := Load(root)
 	if err != nil {
@@ -340,6 +344,7 @@ Hi
 	for _, want := range []string{
 		"requires a non-empty command",
 		`invalid approval "bogus"`,
+		`invalid scope "global"`,
 		"requires a valid http(s) url",
 		`env "KEY" appears to contain a hardcoded secret`,
 		`header "Authorization" appears to contain a hardcoded secret`,

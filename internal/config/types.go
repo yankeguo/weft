@@ -59,6 +59,11 @@ const (
 	MCPApprovalNever  = "never"
 )
 
+const (
+	MCPScopeUser    = "user"
+	MCPScopeSession = "session"
+)
+
 // NormalizeMCPTransport normalizes common MCP transport aliases into canonical form.
 func NormalizeMCPTransport(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
@@ -88,6 +93,16 @@ func IsValidMCPTransport(t string) bool {
 func IsValidMCPApproval(policy string) bool {
 	switch strings.ToLower(strings.TrimSpace(policy)) {
 	case "", MCPApprovalAsk, MCPApprovalAlways, MCPApprovalNever:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidMCPScope reports whether scope is a supported MCP connection lifecycle scope.
+func IsValidMCPScope(scope string) bool {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "", MCPScopeUser, MCPScopeSession:
 		return true
 	default:
 		return false
@@ -449,6 +464,7 @@ type MCPServerConfig struct {
 	Tools           []string          // optional remote tool allowlist (empty or ["*"] = all)
 	DisallowedTools []string          // optional remote tool denylist
 	Approval        string            // "" / "ask" | "always" | "never"
+	Scope           string            // "" / "user" (default) | "session"
 	MissingEnvVars  []string
 	Instructions    string // optional Markdown body appended to system prompt when active
 }
@@ -474,6 +490,14 @@ func (m *MCPServerConfig) EffectiveApproval() string {
 	default:
 		return MCPApprovalAsk
 	}
+}
+
+// EffectiveScope returns the effective MCP connection lifecycle scope (default "user").
+func (m *MCPServerConfig) EffectiveScope() string {
+	if m != nil && strings.ToLower(strings.TrimSpace(m.Scope)) == MCPScopeSession {
+		return MCPScopeSession
+	}
+	return MCPScopeUser
 }
 
 // AllowsTool reports whether a remote tool name exposed by this server should be registered.
@@ -891,6 +915,13 @@ func (r *Registry) Validate() []Diagnostic {
 				Severity: "error",
 				File:     srv.SourcePath,
 				Message:  fmt.Sprintf("mcp_server %q has invalid approval %q (expected ask|always|never)", name, srv.Approval),
+			})
+		}
+		if !IsValidMCPScope(srv.Scope) {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     srv.SourcePath,
+				Message:  fmt.Sprintf("mcp_server %q has invalid scope %q (expected user|session)", name, srv.Scope),
 			})
 		}
 		headerKeys := make([]string, 0, len(srv.RawHeaders))
