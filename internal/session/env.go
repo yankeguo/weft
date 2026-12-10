@@ -249,11 +249,12 @@ func ParseSetArgs(rest string) (key, value string, err error) {
 	}
 
 	if err := dotenv.ValidateUserEnvKey(key); err != nil {
-		// Never echo raw key if it may contain a mistyped secret (e.g. KEY:secret=val).
-		if strings.ContainsAny(key, ":/\\") {
-			return "", "", errors.New(usageErr)
+		// Never echo raw key input because a user may have mistyped a secret
+		// in the key position (e.g. `sk-secret123=val` or `KEY:secret=val`).
+		if dotenv.IsReservedOrBlockedEnvKey(key) {
+			return "", "", errors.New("environment variable name is reserved or blocked by weft sandbox policy")
 		}
-		return "", "", err
+		return "", "", errors.New("invalid environment variable name: must match [A-Za-z_][A-Za-z0-9_]* (<= 128 chars); " + usageErr)
 	}
 	if value == "" {
 		return "", "", fmt.Errorf("value for %s must not be empty (unset %s to remove)", key, key)

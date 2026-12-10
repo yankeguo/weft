@@ -118,17 +118,22 @@ func TestUserEnvPersistenceAndParsing(t *testing.T) {
 		"UPLOAD_TOKEN:super_secret_999",
 		"=super_secret_999",
 		"UPLOAD_TOKEN:super_secret_999=abc",
+		"sk-secret123=val",
+		"sk-super_secret_999 extra",
 	} {
 		_, _, err := ParseSetArgs(leaky)
 		if err == nil {
 			t.Fatalf("expected error for %q", leaky)
 		}
-		if strings.Contains(err.Error(), "super_secret_999") {
+		if strings.Contains(err.Error(), "super_secret_999") || strings.Contains(err.Error(), "sk-secret123") {
 			t.Fatalf("ParseSetArgs(%q) leaked secret in error: %v", leaky, err)
 		}
 		if strings.Contains(err.Error(), "/set") {
 			t.Fatalf("ParseSetArgs(%q) should use neutral wording without /set: %v", leaky, err)
 		}
+	}
+	if _, _, err := ParseSetArgs("LD_PRELOAD=/tmp/evil.so"); err == nil || !strings.Contains(err.Error(), "reserved or blocked") {
+		t.Fatalf("expected reserved/blocked error for LD_PRELOAD, got %v", err)
 	}
 	if _, _, err := ParseSetArgs("UPLOAD_TOKEN bad\x00val"); err == nil {
 		t.Fatal("expected error for NUL byte in ParseSetArgs")
