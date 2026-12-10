@@ -3,14 +3,20 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
 	"github.com/yankeguo/weft/internal/sandbox"
 )
+
+// ErrApprovalTimeout indicates a human-in-the-loop tool approval request expired
+// before an operator responded.
+var ErrApprovalTimeout = errors.New("approval timed out")
 
 // ApprovalMode controls how mutating tools are authorized.
 type ApprovalMode string
@@ -154,13 +160,55 @@ func DefaultRegistry() *Registry {
 	return r
 }
 
-// Register adds or replaces a tool in the registry.
+var builtinProtectedNames = map[string]bool{
+	"read_file":      true,
+	"write_file":     true,
+	"edit_file":      true,
+	"glob":           true,
+	"grep":           true,
+	"bash":           true,
+	"load_skill":     true,
+	"delegate_agent": true,
+}
+
+// Register adds or replaces a tool in the registry. Nil or unnamed tools are ignored.
 func (r *Registry) Register(t Tool) {
-	name := t.Name()
+	if r == nil || t == nil {
+		return
+	}
+	name := strings.TrimSpace(t.Name())
+	if name == "" {
+		return
+	}
+	if r.tools == nil {
+		r.tools = make(map[string]Tool)
+	}
 	if _, exists := r.tools[name]; !exists {
 		r.order = append(r.order, name)
 	}
 	r.tools[name] = t
+}
+
+// RegisterDynamic registers a per-turn dynamic tool (such as a channel or MCP tool)
+// without allowing it to overwrite built-in tools or previously registered tools.
+// Returns true if the tool was registered, false if rejected.
+func (r *Registry) RegisterDynamic(t Tool) bool {
+	if r == nil || t == nil {
+		return false
+	}
+	name := strings.TrimSpace(t.Name())
+	if name == "" || builtinProtectedNames[name] {
+		return false
+	}
+	if r.tools == nil {
+		r.tools = make(map[string]Tool)
+	}
+	if _, exists := r.tools[name]; exists {
+		return false
+	}
+	r.order = append(r.order, name)
+	r.tools[name] = t
+	return true
 }
 
 // Get retrieves a tool by name.

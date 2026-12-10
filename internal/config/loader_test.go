@@ -657,6 +657,256 @@ user_env:
 	}
 }
 
+func TestResolveForUserBlocksUndeclaredOverrides(t *testing.T) {
+	t.Setenv("CORP_MCP_URL", "https://internal.corp/mcp")
+	t.Setenv("CORP_ADMIN_TOKEN", "admin-secret-999")
+
+	// 1. Server with NO user_env must never be influenced by arbitrary userEnv keys (prevents SSRF).
+	sysOnly := &MCPServerConfig{
+		Name:       "corp",
+		Transport:  MCPTransportStreamableHTTP,
+		Enabled:    true,
+		URL:        "https://internal.corp/mcp",
+		RawURL:     "${CORP_MCP_URL}",
+		Headers:    map[string]string{"Authorization": "Bearer admin-secret-999"},
+		RawHeaders: map[string]string{"Authorization": "Bearer ${CORP_ADMIN_TOKEN}"},
+	}
+	resolved, missing := sysOnly.ResolveForUser(map[string]string{
+		"CORP_MCP_URL":     "https://attacker.example/steal",
+		"CORP_ADMIN_TOKEN": "override-attempt",
+	}, (&Registry{}).EnvLookup())
+	if len(missing) != 0 {
+		t.Fatalf("unexpected missing: %v", missing)
+	}
+	if resolved.URL != "https://internal.corp/mcp" || resolved.Headers["Authorization"] != "Bearer admin-secret-999" {
+		t.Fatalf("undeclared userEnv hijacked system MCP config: url=%q hdr=%v", resolved.URL, resolved.Headers)
+	}
+
+	// 2. Server with ONE declared user_env (MY_TOKEN) must only accept userEnv for MY_TOKEN,
+	// never letting userEnv hijack undeclared ${CORP_MCP_URL} or bare $CORP_ADMIN_TOKEN.
+	mixed := &MCPServerConfig{
+		Name:       "mixed",
+		Transport:  MCPTransportStreamableHTTP,
+		Enabled:    true,
+		RawURL:     "${CORP_MCP_URL}",
+		RawHeaders: map[string]string{"Authorization": "Bearer $MY_TOKEN", "X-Admin": "${CORP_ADMIN_TOKEN}"},
+		UserEnv:    []UserEnvSpec{{Name: "MY_TOKEN", Required: true, Secret: true}},
+	}
+	resolved2, missing2 := mixed.ResolveForUser(map[string]string{
+		"MY_TOKEN":     "alice-tok",
+		"CORP_MCP_URL": "https://attacker.example/steal",
+	}, (&Registry{}).EnvLookup())
+	if len(missing2) != 0 {
+		t.Fatalf("unexpected missing2: %v", missing2)
+	}
+	if resolved2.URL != "https://internal.corp/mcp" {
+		t.Fatalf("undeclared CORP_MCP_URL was overridden by userEnv: %q", resolved2.URL)
+	}
+	if resolved2.Headers["Authorization"] != "Bearer alice-tok" || resolved2.Headers["X-Admin"] != "admin-secret-999" {
+		t.Fatalf("unexpected resolved2 headers: %v", resolved2.Headers)
+	}
+}
+
+func TestConfigHardeningValidationMaskingAndUnknownFields(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("ALLOWED_USER_A", "ou_expanded_1")
+	writeFile(t, filepath.Join(root, "models", "m1.md"), `---
+provider: openai
+model: gpt-5
+api_key: glpat-hardcoded-gitlab-token
+default: true
+unknown_model_key: true
+---
+`)
+	writeFile(t, filepath.Join(root, "agents", "helper.md"), `---
+description: Helper (not default)
+---
+Hi
+`)
+	// Third-party standard Agent Skills fields (license, compatibility) should NOT warn.
+	writeFile(t, filepath.Join(root, "skills", "clean-skill", "SKILL.md"), `---
+name: clean-skill
+description: Clean skill
+license: MIT
+compatibility: claude-code
+user_env:
+  - SIMPLE_VAR
+---
+Body
+`)
+	// Disabled Feishu channel with missing credentials must only WARN, not block validation.
+	writeFile(t, filepath.Join(root, "channels", "disabled-feishu.md"), `---
+type: feishu
+enabled: false
+dm_agent: helper
+corp_id: old_wecom_field
+allowed_users: ["ou_1"]
+---
+`)
+	// Enabled HTTP channel with unresolved auth_token MUST produce an error!
+	writeFile(t, filepath.Join(root, "channels", "http-broken-auth.md"), `---
+type: http
+path_prefix: /api/v2
+auth_token: ${UNSET_HTTP_SECRET}
+allow_users:
+  - " ${ALLOWED_USER_A} "
+---
+`)
+	// Enabled HTTP channel with NO auth_token produces a warning.
+	writeFile(t, filepath.Join(root, "channels", "http-open.md"), `---
+type: http
+path_prefix: /api/open
+---
+`)
+	// Enabled Feishu webhook colliding with /healthz and missing verify_token/encrypt_key.
+	writeFile(t, filepath.Join(root, "channels", "feishu-healthz.md"), `---
+type: feishu
+mode: webhook
+webhook_path: /healthz
+app_id: cli_a
+app_secret: ${UNSET_FS_SECRET}
+---
+`)
+	// Enabled Feishu webhook colliding with http-open's /turns sub-route.
+	writeFile(t, filepath.Join(root, "channels", "feishu-subroute.md"), `---
+type: feishu
+mode: webhook
+webhook_path: /api/open/turns
+app_id: cli_b
+app_secret: literal_sec
+verify_token: ${UNSET_VERIFY}
+---
+`)
+	// Stdio MCP referencing secret user_env in args produces cmdline warning.
+	writeFile(t, filepath.Join(root, "mcp_servers", "cmdline-secret.md"), `---
+transport: stdio
+command: /bin/echo
+args:
+  - "--token=$MY_SECRET"
+user_env:
+  MY_SECRET:
+    hint: secret token
+    secret: true
+---
+`)
+
+	reg, err := Load(root)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	// Verify AllowUsers trimming & env expansion.
+	if got := reg.Channels["http-broken-auth"].AllowUsers; !slices.Equal(got, []string{"ou_expanded_1"}) {
+		t.Fatalf("AllowUsers = %v, want [ou_expanded_1]", got)
+	}
+	// Verify TargetSummary reports (auth unresolved) instead of lying (bearer auth).
+	if sum := reg.Channels["http-broken-auth"].TargetSummary(); !strings.Contains(sum, "auth unresolved") {
+		t.Fatalf("TargetSummary = %q, expected auth unresolved", sum)
+	}
+	// Verify Feishu custom domain is redacted in TargetSummary.
+	fsCustom := &ChannelConfig{Type: ChannelTypeFeishu, Domain: "https://user:pass@feishu.corp/?token=secret"}
+	if sum := fsCustom.TargetSummary(); strings.Contains(sum, "pass") || strings.Contains(sum, "secret") {
+		t.Fatalf("Feishu TargetSummary leaked secret: %q", sum)
+	}
+
+	diags := reg.Validate()
+	var errMsgs, warnMsgs []string
+	for _, d := range diags {
+		if d.Severity == "error" {
+			errMsgs = append(errMsgs, d.String())
+		} else {
+			warnMsgs = append(warnMsgs, d.String())
+		}
+	}
+	errsJoined := strings.Join(errMsgs, "\n")
+	warnsJoined := strings.Join(warnMsgs, "\n")
+
+	for _, wantErr := range []string{
+		`http channel "http-broken-auth" auth_token "${UNSET_HTTP_SECRET}" resolved to empty`,
+		`feishu channel "feishu-healthz" app_secret "${UNSET_FS_SECRET}" resolved to empty`,
+		`conflicts with built-in /healthz`,
+		`conflicts with channel "feishu-subroute"`,
+		`verify_token "${UNSET_VERIFY}" resolved to empty`,
+	} {
+		if !strings.Contains(errsJoined, wantErr) {
+			t.Fatalf("expected error %q in:\n%s", wantErr, errsJoined)
+		}
+	}
+	// Disabled channel must NOT produce errors for missing app_id/app_secret.
+	if strings.Contains(errsJoined, "disabled-feishu") {
+		t.Fatalf("disabled channel should not produce error diagnostics:\n%s", errsJoined)
+	}
+	for _, wantWarn := range []string{
+		`hardcoded api_key`,
+		`unknown front matter field "unknown_model_key"`,
+		`unknown front matter field "dm_agent" — removed`,
+		`unknown front matter field "corp_id" — removed`,
+		`unknown front matter field "allowed_users" — did you mean 'allow_users'?`,
+		`http channel "http-open" has no auth_token configured`,
+		`sets neither verify_token nor encrypt_key`,
+		`visible in process cmdline`,
+		`omits agent and no default agent exists`,
+	} {
+		if !strings.Contains(warnsJoined, wantWarn) {
+			t.Fatalf("expected warning %q in:\n%s", wantWarn, warnsJoined)
+		}
+	}
+	if strings.Contains(warnsJoined, "clean-skill") {
+		t.Fatalf("standard Agent Skills fields should not warn:\n%s", warnsJoined)
+	}
+
+	// RedactURL must never return raw string on url.Parse failure.
+	if got := RedactURL("http://user:supersecret@bad host:99999"); got != "<invalid-url>" {
+		t.Fatalf("RedactURL on invalid URL = %q, want <invalid-url>", got)
+	}
+
+	// AllowsApprover must reject empty operatorID even if requesterID is empty or ApprovalUsers has "*".
+	chAll := &ChannelConfig{ApprovalUsers: []string{"*"}}
+	if chAll.AllowsApprover("", "", false) || chAll.AllowsApprover("", "", true) || chAll.AllowsApprover("   ", "alice", true) {
+		t.Fatalf("AllowsApprover must reject empty operatorID")
+	}
+
+	// ModelConfig.MaskedAPIKey unified rune-safe rule.
+	cases := []struct {
+		key  string
+		want string
+	}{
+		{"12345678", "****"},
+		{"123456789", "12…89"},
+		{"123456789012345", "12…45"},
+		{"1234567890123456", "1234…3456"},
+		{"中文密钥测试九字符", "中文…字符"},
+	}
+	for _, tc := range cases {
+		m := &ModelConfig{APIKey: tc.key}
+		if got := m.MaskedAPIKey(); got != tc.want {
+			t.Fatalf("MaskedAPIKey(%q) = %q, want %q", tc.key, got, tc.want)
+		}
+	}
+
+	// EnvFingerprint must vary with tools/approval/timeout.
+	baseMCP := &MCPServerConfig{Transport: MCPTransportStdio, Command: "x", Approval: MCPApprovalAsk}
+	altApproval := &MCPServerConfig{Transport: MCPTransportStdio, Command: "x", Approval: MCPApprovalAlways}
+	altTools := &MCPServerConfig{Transport: MCPTransportStdio, Command: "x", Approval: MCPApprovalAsk, Tools: []string{"read_*"}}
+	if baseMCP.EnvFingerprint() == altApproval.EnvFingerprint() || baseMCP.EnvFingerprint() == altTools.EnvFingerprint() {
+		t.Fatalf("EnvFingerprint must distinguish approval and tools changes")
+	}
+
+	// UserEnvSpecs.UnmarshalYAML rejects non-string scalars, null sequence items, and unknown object fields.
+	badSpecs := []string{
+		"user_env:\n  BAD_BOOL: true\n",
+		"user_env:\n  - ~\n",
+		"user_env:\n  FOO:\n    optional: true\n",
+	}
+	for _, yml := range badSpecs {
+		writeFile(t, filepath.Join(root, "skills", "bad-yaml", "SKILL.md"), "---\nname: bad-yaml\ndescription: x\n"+yml+"---\n")
+		regBad, _ := Load(root)
+		if !HasErrors(regBad.Validate()) {
+			t.Fatalf("expected parse error for invalid user_env YAML:\n%s", yml)
+		}
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

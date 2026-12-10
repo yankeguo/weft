@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -13,14 +14,29 @@ import (
 	"github.com/yankeguo/weft/internal/tools"
 )
 
+const maxHistoryOutputBytes = 32 * 1024
+
 // FileSender is implemented by channels that can upload and deliver files to the active chat.
 type FileSender interface {
 	SendFile(ctx context.Context, filename string, data []byte, mimeType string) (string, error)
 }
 
+// PathAwareFileSender is optionally implemented by a FileSender that also wants the
+// normalized workspace-relative slash path (e.g. "out/report.txt") for download URLs
+// or structured delivery events.
+type PathAwareFileSender interface {
+	SendFileWithPath(ctx context.Context, workspacePath, filename string, data []byte, mimeType string) (string, error)
+}
+
 // ImageSender is implemented by channels that can upload and deliver images to the active chat.
 type ImageSender interface {
 	SendImage(ctx context.Context, filename string, data []byte, mimeType string) (string, error)
+}
+
+// PathAwareImageSender is optionally implemented by an ImageSender that also wants the
+// normalized workspace-relative slash path for download URLs or structured delivery events.
+type PathAwareImageSender interface {
+	SendImageWithPath(ctx context.Context, workspacePath, filename string, data []byte, mimeType string) (string, error)
 }
 
 // HistoryMessage represents a normalized historical message returned by HistoryReader.
@@ -107,16 +123,18 @@ func (t *sendFileTool) Execute(ctx context.Context, ectx *tools.ExecContext, arg
 	if p == "" {
 		return tools.ErrorResult("path is required"), nil
 	}
-	data, err := readSandboxedFile(ectx, p)
+	data, relSlash, err := readSandboxedFile(ectx, p)
 	if err != nil {
 		return tools.ErrorResult(err.Error()), nil
 	}
-	filename := strings.TrimSpace(in.Filename)
-	if filename == "" {
-		filename = filepath.Base(p)
-	}
+	filename := sanitizeOutboundFilename(in.Filename, filepath.Base(p))
 	mimeType := http.DetectContentType(data[:min(len(data), 512)])
-	detail, err := t.sender.SendFile(ctx, filename, data, mimeType)
+	var detail string
+	if ps, ok := t.sender.(PathAwareFileSender); ok {
+		detail, err = ps.SendFileWithPath(ctx, relSlash, filename, data, mimeType)
+	} else {
+		detail, err = t.sender.SendFile(ctx, filename, data, mimeType)
+	}
 	if err != nil {
 		return tools.ErrorResult(fmt.Sprintf("send file %s: %v", filename, err)), nil
 	}
@@ -162,7 +180,7 @@ func (t *sendImageTool) Execute(ctx context.Context, ectx *tools.ExecContext, ar
 	if p == "" {
 		return tools.ErrorResult("path is required"), nil
 	}
-	data, err := readSandboxedFile(ectx, p)
+	data, relSlash, err := readSandboxedFile(ectx, p)
 	if err != nil {
 		return tools.ErrorResult(err.Error()), nil
 	}
@@ -170,8 +188,13 @@ func (t *sendImageTool) Execute(ctx context.Context, ectx *tools.ExecContext, ar
 	if !strings.HasPrefix(mimeType, "image/") {
 		return tools.ErrorResult(fmt.Sprintf("file %s is %s, not a supported image", p, mimeType)), nil
 	}
-	filename := filepath.Base(p)
-	detail, err := t.sender.SendImage(ctx, filename, data, mimeType)
+	filename := sanitizeOutboundFilename("", filepath.Base(p))
+	var detail string
+	if ps, ok := t.sender.(PathAwareImageSender); ok {
+		detail, err = ps.SendImageWithPath(ctx, relSlash, filename, data, mimeType)
+	} else {
+		detail, err = t.sender.SendImage(ctx, filename, data, mimeType)
+	}
 	if err != nil {
 		return tools.ErrorResult(fmt.Sprintf("send image %s: %v", filename, err)), nil
 	}
@@ -244,7 +267,12 @@ func (t *readHistoryTool) Execute(ctx context.Context, _ *tools.ExecContext, arg
 			fmt.Fprintf(&sb, "%s (%s): %s\n", sender, m.MessageID, m.Text)
 		}
 	}
-	return tools.TextResult(strings.TrimSpace(sb.String())), nil
+	out := strings.TrimSpace(sb.String())
+	if len(out) > maxHistoryOutputBytes {
+		const suffix = "\n... [history truncated at 32 KiB]"
+		out = TruncateUTF8Bytes(out, maxHistoryOutputBytes-len(suffix)) + suffix
+	}
+	return tools.TextResult(out), nil
 }
 
 type reactTool struct {
@@ -299,28 +327,82 @@ func (t *reactTool) Execute(ctx context.Context, _ *tools.ExecContext, args json
 	return tools.TextResult(fmt.Sprintf("Added reaction %s to message %s.", emoji, msgID)), nil
 }
 
-func readSandboxedFile(ectx *tools.ExecContext, rawPath string) ([]byte, error) {
+func readSandboxedFile(ectx *tools.ExecContext, rawPath string) ([]byte, string, error) {
 	if ectx == nil || ectx.Sandbox == nil {
-		return nil, fmt.Errorf("sandboxed filesystem is required to send workspace files")
+		return nil, "", fmt.Errorf("sandboxed filesystem is required to send workspace files")
 	}
 	// Reject paths escaping workspace (including read-only skills) so channel file tools
 	// can only deliver files from the user's own workspace.
 	cleaned := filepath.Clean(rawPath)
 	if filepath.IsAbs(cleaned) {
-		rel, err := filepath.Rel(ectx.Sandbox.WorkDir(), cleaned)
-		if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-			return nil, fmt.Errorf("access denied: %q must be inside user workspace", rawPath)
+		workDir := ectx.Sandbox.WorkDir()
+		rel, ok := workspaceRelPath(workDir, cleaned)
+		if !ok {
+			if evalWork, err := filepath.EvalSymlinks(workDir); err == nil && evalWork != workDir {
+				rel, ok = workspaceRelPath(evalWork, cleaned)
+			}
+		}
+		if !ok {
+			return nil, "", fmt.Errorf("access denied: %q must be inside user workspace", rawPath)
 		}
 		cleaned = rel
 	} else if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return nil, fmt.Errorf("access denied: %q escapes user workspace", rawPath)
+		return nil, "", fmt.Errorf("access denied: %q escapes user workspace", rawPath)
 	}
 	data, err := ectx.Sandbox.ReadFile(cleaned, session.MaxAssetBytes)
 	if err != nil {
-		return nil, fmt.Errorf("read workspace file %s: %w", rawPath, err)
+		return nil, "", fmt.Errorf("read workspace file %s: %w", rawPath, err)
 	}
 	if len(data) == 0 {
-		return nil, fmt.Errorf("workspace file %s is empty", rawPath)
+		return nil, "", fmt.Errorf("workspace file %s is empty", rawPath)
 	}
-	return data, nil
+	return data, filepath.ToSlash(cleaned), nil
+}
+
+func workspaceRelPath(base, target string) (string, bool) {
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+// sanitizeOutboundFilename strips directory components, CRLF/quotes/control characters,
+// and leading dots so LLM-supplied filenames cannot inject HTTP multipart headers.
+func sanitizeOutboundFilename(raw, fallback string) string {
+	for _, candidate := range []string{raw, fallback} {
+		s := strings.ReplaceAll(strings.TrimSpace(candidate), "\\", "/")
+		s = path.Base(s)
+		if s == "" || s == "." || s == ".." || s == "/" {
+			continue
+		}
+		var sb strings.Builder
+		sb.Grow(len(s))
+		for _, r := range s {
+			if r < 0x20 || r == 0x7f || r == '/' || r == '\\' || r == '"' || r == '\'' || r == ';' {
+				sb.WriteByte('_')
+				continue
+			}
+			sb.WriteRune(r)
+		}
+		out := strings.TrimSpace(sb.String())
+		for strings.HasPrefix(out, ".") {
+			out = strings.TrimPrefix(out, ".")
+			out = strings.TrimSpace(out)
+		}
+		if out == "" {
+			continue
+		}
+		runes := []rune(out)
+		if len(runes) > 180 {
+			ext := path.Ext(out)
+			extRunes := []rune(ext)
+			if len(extRunes) > 20 {
+				extRunes = nil
+			}
+			out = string(runes[:180-len(extRunes)]) + string(extRunes)
+		}
+		return out
+	}
+	return "file.bin"
 }

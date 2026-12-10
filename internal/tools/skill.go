@@ -73,10 +73,11 @@ func (t *LoadSkillTool) Execute(_ context.Context, ectx *ExecContext, args json.
 		}
 	}
 	if len(sk.UserEnv) > 0 {
-		var passVals map[string]string
-		if ectx.Isolation != nil && ectx.Isolation.RootDir != "" {
-			_, _, passVals = sandbox.ResolveBashEnvPass(ectx.Isolation.RootDir)
+		rootDir := ""
+		if ectx.Isolation != nil {
+			rootDir = ectx.Isolation.RootDir
 		}
+		_, _, passVals := sandbox.ResolveBashEnvPass(rootDir)
 		sb.WriteString("User environment variables:\n")
 		for _, spec := range sk.UserEnv {
 			isSet := false
@@ -86,7 +87,7 @@ func (t *LoadSkillTool) Execute(_ context.Context, ectx *ExecContext, args json.
 				isSet = true
 			}
 			if isSet {
-				fmt.Fprintf(&sb, "- %s: [SET] (available as $%s in bash; do not ask for or print its value)\n", spec.Name, spec.Name)
+				fmt.Fprintf(&sb, "- %s: [SET] (available as $%s in bash; never print, echo, or trace its value via set -x / curl -v / env)\n", spec.Name, spec.Name)
 			} else {
 				reqTag := "required"
 				if !spec.Required {
@@ -97,7 +98,7 @@ func (t *LoadSkillTool) Execute(_ context.Context, ectx *ExecContext, args json.
 				} else {
 					fmt.Fprintf(&sb, "- %s: [NOT SET] (%s)\n", spec.Name, reqTag)
 				}
-				fmt.Fprintf(&sb, "  -> Tell the user how to obtain it and ask them to run `/set %s <value>` before running commands that depend on `$%s`.\n", spec.Name, spec.Name)
+				fmt.Fprintf(&sb, "  -> Tell the user how to obtain it and ask them to run `/set %s <value>` (in a direct message — never ask users to paste personal secrets in a group chat) before running commands that depend on `$%s`.\n", spec.Name, spec.Name)
 			}
 		}
 	}

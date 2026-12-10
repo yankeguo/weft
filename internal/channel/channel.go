@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,6 +12,10 @@ import (
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/tools"
 )
+
+// ErrAccessDenied is passed to an ExplicitResponder's Finish callback when an
+// inbound message is rejected by channel allow_users, allow_chats, or group_policy.
+var ErrAccessDenied = errors.New("access denied by channel policy")
 
 // Capabilities describes what a channel driver natively supports.
 // It is used both to generate accurate <channel_context> guidance and for introspection.
@@ -95,6 +100,12 @@ type StateStoreAware interface {
 	AttachStateStore(st *StateStore)
 }
 
+// LoggerAware is optionally implemented by drivers that wish to emit diagnostic
+// or operational log lines through the Runtime's synchronized logger.
+type LoggerAware interface {
+	SetLogger(logf func(format string, args ...any))
+}
+
 // Driver is the minimal contract every built-in channel implements.
 type Driver interface {
 	Name() string
@@ -150,28 +161,37 @@ func BuildChannelContext(cfg *config.ChannelConfig, caps Capabilities, isGroup b
 
 // FormatInboundUserText prepends dynamic per-message context (sender, quote, staged files)
 // to the user's message rather than the system prompt so prefix prompt caching stays intact.
+// Untrusted metadata values are sanitized so they cannot break out of <message_meta>.
 func FormatInboundUserText(msg InboundMessage, stagedFiles []string, notes []string) string {
 	var meta []string
 	if msg.IsGroup {
-		sender := msg.SenderName
+		sender := sanitizeMetaSingleLine(msg.SenderName)
 		if sender == "" {
-			sender = msg.SenderID
+			sender = sanitizeMetaSingleLine(msg.SenderID)
 		}
 		if sender != "" {
 			meta = append(meta, fmt.Sprintf("Sender: %s (group chat)", sender))
 		}
-	} else if msg.SenderName != "" {
-		meta = append(meta, fmt.Sprintf("Sender: %s", msg.SenderName))
+	} else if s := sanitizeMetaSingleLine(msg.SenderName); s != "" {
+		meta = append(meta, fmt.Sprintf("Sender: %s", s))
 	}
-	if q := strings.TrimSpace(msg.QuotedText); q != "" {
+	if q := sanitizeMetaBlock(strings.TrimSpace(msg.QuotedText)); q != "" {
 		meta = append(meta, fmt.Sprintf("Quoted message:\n> %s", strings.ReplaceAll(q, "\n", "\n> ")))
 	}
 	if len(stagedFiles) > 0 {
-		meta = append(meta, "Attached files saved in workspace:\n- "+strings.Join(stagedFiles, "\n- "))
+		cleanFiles := make([]string, 0, len(stagedFiles))
+		for _, f := range stagedFiles {
+			if cf := sanitizeMetaSingleLine(f); cf != "" {
+				cleanFiles = append(cleanFiles, cf)
+			}
+		}
+		if len(cleanFiles) > 0 {
+			meta = append(meta, "Attached files saved in workspace:\n- "+strings.Join(cleanFiles, "\n- "))
+		}
 	}
 	for _, n := range notes {
-		if strings.TrimSpace(n) != "" {
-			meta = append(meta, "Note: "+strings.TrimSpace(n))
+		if cn := sanitizeMetaSingleLine(n); cn != "" {
+			meta = append(meta, "Note: "+cn)
 		}
 	}
 
@@ -184,4 +204,43 @@ func FormatInboundUserText(msg InboundMessage, stagedFiles []string, notes []str
 		return header
 	}
 	return header + "\n\n" + body
+}
+
+func sanitizeMetaSingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return sanitizeMetaBlock(strings.TrimSpace(s))
+}
+
+func sanitizeMetaBlock(s string) string {
+	if s == "" {
+		return ""
+	}
+	// Neutralize any case variant of <message_meta> / </message_meta> so untrusted
+	// sender names, quotes, or filenames cannot prematurely close the metadata block.
+	lower := strings.ToLower(s)
+	if !strings.Contains(lower, "message_meta") {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s) + 16)
+	for i := 0; i < len(s); {
+		if s[i] == '<' {
+			rest := lower[i:]
+			if strings.HasPrefix(rest, "</message_meta>") {
+				out.WriteString("&lt;/message_meta&gt;")
+				i += len("</message_meta>")
+				continue
+			}
+			if strings.HasPrefix(rest, "<message_meta>") {
+				out.WriteString("&lt;message_meta&gt;")
+				i += len("<message_meta>")
+				continue
+			}
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
 }

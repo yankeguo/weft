@@ -14,6 +14,14 @@ import (
 	"github.com/yankeguo/weft/internal/tools"
 )
 
+// Sentinel errors returned by ApprovalBroker and BrokerApprover so channel drivers
+// can map outcomes cleanly (e.g. HTTP 404 vs 403, or updating timed-out cards).
+var (
+	ErrApprovalNotFound     = errors.New("approval not found or already resolved")
+	ErrUnauthorizedApprover = errors.New("operator is not authorized to resolve approval")
+	ErrApprovalTimeout      = tools.ErrApprovalTimeout
+)
+
 // ApprovalDecision represents a human operator's decision for a pending tool approval.
 type ApprovalDecision string
 
@@ -22,6 +30,20 @@ const (
 	DecisionSession ApprovalDecision = "session"
 	DecisionDeny    ApprovalDecision = "deny"
 )
+
+// Label returns a concise, user-facing status label for interactive IM approval cards.
+func (d ApprovalDecision) Label() string {
+	switch d {
+	case DecisionOnce:
+		return "✅ 已批准（本次）"
+	case DecisionSession:
+		return "✅ 已批准（本会话始终允许）"
+	case DecisionDeny:
+		return "❌ 已拒绝"
+	default:
+		return string(d)
+	}
+}
 
 // ParseApprovalDecision normalizes decision strings from interactive buttons or REST calls.
 func ParseApprovalDecision(raw string) (ApprovalDecision, error) {
@@ -40,6 +62,7 @@ func ParseApprovalDecision(raw string) (ApprovalDecision, error) {
 // PendingApproval describes an awaiting tool approval request.
 type PendingApproval struct {
 	ID          string
+	RunID       string
 	SessionKey  string
 	RequesterID string
 	IsGroup     bool
@@ -97,21 +120,28 @@ func (b *ApprovalBroker) IsSessionAllowed(sessionKey, toolName string) bool {
 }
 
 // ClearSession removes sticky per-session tool approvals (e.g. on /new or /reset).
+// Persistence is serialized under b.mu so concurrent Resolve(DecisionSession) cannot
+// resurrect cleared approvals in approvals.json out of order.
 func (b *ApprovalBroker) ClearSession(sessionKey string) {
 	b.mu.Lock()
 	delete(b.sessionAllowed, sessionKey)
-	st := b.state
-	b.mu.Unlock()
-	if st != nil {
-		_ = st.ClearSessionApprovals(sessionKey)
+	if b.state != nil {
+		_ = b.state.ClearSessionApprovals(sessionKey)
 	}
+	b.mu.Unlock()
 }
 
 // Register creates a pending approval entry with a unique random ID.
 func (b *ApprovalBroker) Register(sessionKey, requesterID string, isGroup bool, req tools.ApprovalRequest) *PendingApproval {
+	return b.RegisterWithRun("", sessionKey, requesterID, isGroup, req)
+}
+
+// RegisterWithRun creates a pending approval entry bound to runID with a unique random ID.
+func (b *ApprovalBroker) RegisterWithRun(runID, sessionKey, requesterID string, isGroup bool, req tools.ApprovalRequest) *PendingApproval {
 	id := generateApprovalID()
 	p := &PendingApproval{
 		ID:          id,
+		RunID:       runID,
 		SessionKey:  sessionKey,
 		RequesterID: requesterID,
 		IsGroup:     isGroup,
@@ -125,50 +155,61 @@ func (b *ApprovalBroker) Register(sessionKey, requesterID string, isGroup bool, 
 	return p
 }
 
-// Cancel removes a pending approval if still unresolved.
-func (b *ApprovalBroker) Cancel(id string) {
+// Cancel removes a pending approval if still unresolved and reports whether this call
+// actually canceled it (false means Resolve or an earlier Cancel already claimed it).
+func (b *ApprovalBroker) Cancel(id string) bool {
 	b.mu.Lock()
-	if p, ok := b.pending[id]; ok {
+	defer b.mu.Unlock()
+	if p, ok := b.pending[id]; ok && !p.done {
 		p.done = true
 		delete(b.pending, id)
+		return true
 	}
-	b.mu.Unlock()
+	return false
 }
 
 // Resolve submits an operator decision for approvalID, validating operator authorization
 // against cfg.AllowsApprover when cfg != nil and checkOperator is true.
 func (b *ApprovalBroker) Resolve(id string, decision ApprovalDecision, operatorID string, cfg *config.ChannelConfig, checkOperator bool) (*PendingApproval, error) {
+	return b.ResolveForRun("", id, decision, operatorID, cfg, checkOperator)
+}
+
+// ResolveForRun submits an operator decision for approvalID, additionally requiring that
+// runID match PendingApproval.RunID whenever runID is non-empty.
+func (b *ApprovalBroker) ResolveForRun(runID, id string, decision ApprovalDecision, operatorID string, cfg *config.ChannelConfig, checkOperator bool) (*PendingApproval, error) {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	p, ok := b.pending[id]
 	if !ok || p.done {
-		b.mu.Unlock()
-		return nil, fmt.Errorf("approval %q not found or already resolved", id)
+		return nil, fmt.Errorf("%w: %q", ErrApprovalNotFound, id)
+	}
+	if runID != "" && p.RunID != runID {
+		return nil, fmt.Errorf("%w: %q does not belong to run %q", ErrApprovalNotFound, id, runID)
 	}
 	if checkOperator && cfg != nil && !cfg.AllowsApprover(operatorID, p.RequesterID, p.IsGroup) {
-		b.mu.Unlock()
-		return nil, fmt.Errorf("operator %q is not authorized to resolve approval %q", operatorID, id)
+		return nil, fmt.Errorf("%w: operator %q cannot resolve approval %q", ErrUnauthorizedApprover, operatorID, id)
 	}
 	p.done = true
 	delete(b.pending, id)
-	var persistState *StateStore
 	if decision == DecisionSession {
 		if b.sessionAllowed[p.SessionKey] == nil {
 			b.sessionAllowed[p.SessionKey] = make(map[string]bool)
 		}
 		b.sessionAllowed[p.SessionKey][p.Request.ToolName] = true
-		persistState = b.state
+		if b.state != nil {
+			_ = b.state.RecordSessionApproval(p.SessionKey, p.Request.ToolName)
+		}
 	}
-	b.mu.Unlock()
-
-	if persistState != nil {
-		_ = persistState.RecordSessionApproval(p.SessionKey, p.Request.ToolName)
-	}
-
+	// Send while holding b.mu (buffered cap 1, never blocks) so Wait() draining p.ch
+	// after Cancel()==false is guaranteed to see the winning outcome immediately.
 	p.ch <- approvalOutcome{decision: decision, operatorID: operatorID}
 	return p, nil
 }
 
 // Wait blocks until the pending approval is resolved, ctx is canceled, or timeout elapses.
+// On timeout, it returns (DecisionDeny, "", ErrApprovalTimeout). If Resolve won the race
+// right as the timer or context fired, the winning decision is honored rather than dropped.
 func (b *ApprovalBroker) Wait(ctx context.Context, p *PendingApproval, timeout time.Duration) (ApprovalDecision, string, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
@@ -180,23 +221,38 @@ func (b *ApprovalBroker) Wait(ctx context.Context, p *PendingApproval, timeout t
 	case out := <-p.ch:
 		return out.decision, out.operatorID, nil
 	case <-ctx.Done():
-		b.Cancel(p.ID)
+		if !b.Cancel(p.ID) {
+			select {
+			case out := <-p.ch:
+				return out.decision, out.operatorID, nil
+			default:
+			}
+		}
 		return DecisionDeny, "", ctx.Err()
 	case <-timer.C:
-		b.Cancel(p.ID)
-		return DecisionDeny, "", nil
+		if !b.Cancel(p.ID) {
+			select {
+			case out := <-p.ch:
+				return out.decision, out.operatorID, nil
+			default:
+			}
+		}
+		return DecisionDeny, "", ErrApprovalTimeout
 	}
 }
 
 // BrokerApprover adapts an ApprovalBroker plus a channel-specific prompt sender into tools.Approver.
 type BrokerApprover struct {
 	Broker      *ApprovalBroker
+	RunID       string
+	RunIDFunc   func() string
 	SessionKey  string
 	RequesterID string
 	IsGroup     bool
 	Timeout     time.Duration
 	SendPrompt  func(ctx context.Context, pending *PendingApproval) error
 	OnTimeout   func(ctx context.Context, pending *PendingApproval)
+	OnCancel    func(ctx context.Context, pending *PendingApproval)
 }
 
 // Approve implements tools.Approver.
@@ -207,7 +263,11 @@ func (a *BrokerApprover) Approve(ctx context.Context, req tools.ApprovalRequest)
 	if a.Broker.IsSessionAllowed(a.SessionKey, req.ToolName) {
 		return true, nil
 	}
-	p := a.Broker.Register(a.SessionKey, a.RequesterID, a.IsGroup, req)
+	runID := a.RunID
+	if runID == "" && a.RunIDFunc != nil {
+		runID = a.RunIDFunc()
+	}
+	p := a.Broker.RegisterWithRun(runID, a.SessionKey, a.RequesterID, a.IsGroup, req)
 	if a.SendPrompt != nil {
 		if err := a.SendPrompt(ctx, p); err != nil {
 			a.Broker.Cancel(p.ID)
@@ -216,16 +276,26 @@ func (a *BrokerApprover) Approve(ctx context.Context, req tools.ApprovalRequest)
 	}
 	decision, _, err := a.Broker.Wait(ctx, p, a.Timeout)
 	if err != nil {
+		if errors.Is(err, ErrApprovalTimeout) {
+			if a.OnTimeout != nil {
+				cbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				a.OnTimeout(cbCtx, p)
+				cancel()
+			}
+			return false, ErrApprovalTimeout
+		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if a.OnCancel != nil {
+				cbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				a.OnCancel(cbCtx, p)
+				cancel()
+			}
 			return false, err
 		}
 		return false, err
 	}
 	if decision == DecisionOnce || decision == DecisionSession {
 		return true, nil
-	}
-	if a.OnTimeout != nil && decision == DecisionDeny {
-		// OnTimeout is only relevant when unresolved, handled safely if needed.
 	}
 	return false, nil
 }

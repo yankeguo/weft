@@ -420,10 +420,14 @@ func (m *ModelConfig) MaskedAPIKey() string {
 		}
 		return "(none)"
 	}
-	if len(k) <= 8 {
+	runes := []rune(k)
+	if len(runes) <= 8 {
 		return "****"
 	}
-	return k[:4] + "..." + k[len(k)-4:]
+	if len(runes) < 16 {
+		return string(runes[:2]) + "…" + string(runes[len(runes)-2:])
+	}
+	return string(runes[:4]) + "…" + string(runes[len(runes)-4:])
 }
 
 // EffectiveThinking applies an optional ThinkingConfig override on top of the model default.
@@ -573,6 +577,7 @@ type UserEnvSpec struct {
 type UserEnvSpecs []UserEnvSpec
 
 func (u *UserEnvSpecs) UnmarshalYAML(node *yaml.Node) error {
+	node = derefYAMLNode(node)
 	if node == nil || node.Kind == 0 || (node.Kind == yaml.ScalarNode && node.Tag == "!!null") {
 		*u = nil
 		return nil
@@ -581,9 +586,16 @@ func (u *UserEnvSpecs) UnmarshalYAML(node *yaml.Node) error {
 	case yaml.MappingNode:
 		var specs []UserEnvSpec
 		for i := 0; i+1 < len(node.Content); i += 2 {
-			kNode := node.Content[i]
-			vNode := node.Content[i+1]
-			name := strings.TrimSpace(kNode.Value)
+			kNode := derefYAMLNode(node.Content[i])
+			vNode := derefYAMLNode(node.Content[i+1])
+			if kNode == nil || kNode.Kind != yaml.ScalarNode || kNode.Tag != "!!str" {
+				return fmt.Errorf("user_env: mapping keys must be strings")
+			}
+			var name string
+			if err := kNode.Decode(&name); err != nil {
+				return fmt.Errorf("user_env: decode key: %w", err)
+			}
+			name = strings.TrimSpace(name)
 			spec := UserEnvSpec{
 				Name:     name,
 				Required: true,
@@ -591,10 +603,26 @@ func (u *UserEnvSpecs) UnmarshalYAML(node *yaml.Node) error {
 			}
 			switch vNode.Kind {
 			case yaml.ScalarNode:
-				if vNode.Tag != "!!null" {
-					spec.Hint = strings.TrimSpace(vNode.Value)
+				if vNode.Tag == "!!null" {
+					// Allowed shorthand: KEY: ~ or KEY:
+				} else if vNode.Tag != "!!str" {
+					return fmt.Errorf("user_env.%s: expected hint string or object, got %s", name, vNode.Tag)
+				} else {
+					var hint string
+					if err := vNode.Decode(&hint); err != nil {
+						return fmt.Errorf("user_env.%s: %w", name, err)
+					}
+					spec.Hint = strings.TrimSpace(hint)
 				}
 			case yaml.MappingNode:
+				if err := checkAllowedYAMLMappingKeys(vNode, map[string]bool{
+					"hint":        true,
+					"description": true,
+					"required":    true,
+					"secret":      true,
+				}); err != nil {
+					return fmt.Errorf("user_env.%s: %w", name, err)
+				}
 				var raw struct {
 					Hint        string `yaml:"hint"`
 					Description string `yaml:"description"`
@@ -624,15 +652,33 @@ func (u *UserEnvSpecs) UnmarshalYAML(node *yaml.Node) error {
 
 	case yaml.SequenceNode:
 		var specs []UserEnvSpec
-		for idx, el := range node.Content {
+		for idx, rawEl := range node.Content {
+			el := derefYAMLNode(rawEl)
 			spec := UserEnvSpec{
 				Required: true,
 				Secret:   true,
 			}
 			switch el.Kind {
 			case yaml.ScalarNode:
-				spec.Name = strings.TrimSpace(el.Value)
+				if el.Tag == "!!null" || el.Tag != "!!str" {
+					return fmt.Errorf("user_env[%d]: expected variable name string, got %s", idx, el.Tag)
+				}
+				var name string
+				if err := el.Decode(&name); err != nil {
+					return fmt.Errorf("user_env[%d]: %w", idx, err)
+				}
+				spec.Name = strings.TrimSpace(name)
 			case yaml.MappingNode:
+				if err := checkAllowedYAMLMappingKeys(el, map[string]bool{
+					"name":        true,
+					"key":         true,
+					"hint":        true,
+					"description": true,
+					"required":    true,
+					"secret":      true,
+				}); err != nil {
+					return fmt.Errorf("user_env[%d]: %w", idx, err)
+				}
 				var raw struct {
 					Name        string `yaml:"name"`
 					Key         string `yaml:"key"`
@@ -669,6 +715,27 @@ func (u *UserEnvSpecs) UnmarshalYAML(node *yaml.Node) error {
 	default:
 		return fmt.Errorf("user_env: expected mapping or list")
 	}
+}
+
+func derefYAMLNode(n *yaml.Node) *yaml.Node {
+	for i := 0; i < 8 && n != nil && n.Kind == yaml.AliasNode && n.Alias != nil; i++ {
+		n = n.Alias
+	}
+	return n
+}
+
+func checkAllowedYAMLMappingKeys(m *yaml.Node, allowed map[string]bool) error {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		kNode := derefYAMLNode(m.Content[i])
+		var key string
+		if kNode == nil || kNode.Kind != yaml.ScalarNode || kNode.Decode(&key) != nil {
+			return fmt.Errorf("non-string field key")
+		}
+		if !allowed[key] {
+			return fmt.Errorf("unknown field %q", key)
+		}
+	}
+	return nil
 }
 
 // SkillConfig represents a discovered ./skills/<name>/SKILL.md definition.
@@ -757,17 +824,33 @@ func (m *MCPServerConfig) AllowsTool(remoteName string) bool {
 	return matchAnyToolPattern(m.Tools, remoteName)
 }
 
+// DisplayCommand returns a secret-safe stdio command string (preferring RawCommand
+// when it contains ${VAR} or declared $VAR interpolation).
+func (m *MCPServerConfig) DisplayCommand() string {
+	if m == nil {
+		return ""
+	}
+	if strings.Contains(m.RawCommand, "${") || m.HasUserEnvPlaceholder(m.RawCommand) {
+		return m.RawCommand
+	}
+	if m.Command != "" {
+		return m.Command
+	}
+	return m.RawCommand
+}
+
 // TargetSummary returns a concise secret-safe command or URL summary for CLI tables.
 func (m *MCPServerConfig) TargetSummary() string {
 	if m == nil {
 		return ""
 	}
 	if m.Transport == MCPTransportStdio {
+		cmd := m.DisplayCommand()
 		args := m.DisplayArgs()
 		if len(args) == 0 {
-			return m.Command
+			return cmd
 		}
-		return m.Command + " " + strings.Join(args, " ")
+		return cmd + " " + strings.Join(args, " ")
 	}
 	return m.DisplayURL()
 }
@@ -801,8 +884,10 @@ func (m *MCPServerConfig) HasUserEnvPlaceholder(raw string) bool {
 }
 
 // ResolveForUser returns a per-user clone of m with Command, WorkDir, Args, URL, Env, and
-// Headers expanded against userEnv (highest precedence) with fallback to sysLookup (OS env > ./.env).
-// Both ${VAR} and bare $VAR (for declared user_env or keys set in userEnv) are expanded.
+// Headers expanded against declared per-user variables from userEnv (highest precedence)
+// with fallback to sysLookup (OS env > ./.env).
+// Undeclared userEnv keys are never consulted, preventing unprivileged users from
+// overriding system-level MCP URLs, commands, or credentials.
 //
 // For stdio transport, any declared user_env key that has a value is also injected directly
 // into the subprocess environment if not already mapped explicitly in Env.
@@ -816,14 +901,25 @@ func (m *MCPServerConfig) ResolveForUser(
 	if m == nil {
 		return nil, nil
 	}
+	// Fast path: servers without user_env declarations must never be influenced by userEnv.
+	if len(m.UserEnv) == 0 {
+		return m, nil
+	}
+
 	declared := m.DeclaredUserEnvSet()
+	scopedUserEnv := make(map[string]string, len(declared))
+	for k := range declared {
+		if v, ok := userEnv[k]; ok && v != "" {
+			scopedUserEnv[k] = v
+		}
+	}
 
 	var missingRequired []UserEnvSpec
 	for _, spec := range m.UserEnv {
 		if !spec.Required {
 			continue
 		}
-		val, ok := userEnv[spec.Name]
+		val, ok := scopedUserEnv[spec.Name]
 		if (!ok || val == "") && sysLookup != nil {
 			val, ok = sysLookup(spec.Name)
 		}
@@ -832,29 +928,24 @@ func (m *MCPServerConfig) ResolveForUser(
 		}
 	}
 
-	// Fast path when there are no per-user env declarations and no user env overrides.
-	if len(m.UserEnv) == 0 && len(userEnv) == 0 {
-		return m, nil
-	}
-
 	cp := *m
 	rawCmd := m.RawCommand
 	if rawCmd == "" {
 		rawCmd = m.Command
 	}
-	cp.Command, _ = dotenv.ExpandUserTemplate(rawCmd, userEnv, declared, sysLookup)
+	cp.Command, _ = dotenv.ExpandUserTemplate(rawCmd, scopedUserEnv, declared, sysLookup)
 
 	rawWD := m.RawWorkDir
 	if rawWD == "" {
 		rawWD = m.WorkDir
 	}
-	cp.WorkDir, _ = dotenv.ExpandUserTemplate(rawWD, userEnv, declared, sysLookup)
+	cp.WorkDir, _ = dotenv.ExpandUserTemplate(rawWD, scopedUserEnv, declared, sysLookup)
 
 	rawURL := m.RawURL
 	if rawURL == "" {
 		rawURL = m.URL
 	}
-	cp.URL, _ = dotenv.ExpandUserTemplate(rawURL, userEnv, declared, sysLookup)
+	cp.URL, _ = dotenv.ExpandUserTemplate(rawURL, scopedUserEnv, declared, sysLookup)
 
 	srcArgs := m.RawArgs
 	if len(srcArgs) == 0 {
@@ -863,7 +954,7 @@ func (m *MCPServerConfig) ResolveForUser(
 	if len(srcArgs) > 0 {
 		cp.Args = make([]string, len(srcArgs))
 		for i, a := range srcArgs {
-			cp.Args[i], _ = dotenv.ExpandUserTemplate(a, userEnv, declared, sysLookup)
+			cp.Args[i], _ = dotenv.ExpandUserTemplate(a, scopedUserEnv, declared, sysLookup)
 		}
 	}
 
@@ -874,14 +965,14 @@ func (m *MCPServerConfig) ResolveForUser(
 	if len(srcEnv) > 0 || (m.Transport == MCPTransportStdio && len(m.UserEnv) > 0) {
 		cp.Env = make(map[string]string, len(srcEnv)+len(m.UserEnv))
 		for k, v := range srcEnv {
-			cp.Env[k], _ = dotenv.ExpandUserTemplate(v, userEnv, declared, sysLookup)
+			cp.Env[k], _ = dotenv.ExpandUserTemplate(v, scopedUserEnv, declared, sysLookup)
 		}
 		if m.Transport == MCPTransportStdio {
 			for _, spec := range m.UserEnv {
 				if _, exists := cp.Env[spec.Name]; exists {
 					continue
 				}
-				if v, ok := userEnv[spec.Name]; ok && v != "" {
+				if v, ok := scopedUserEnv[spec.Name]; ok && v != "" {
 					cp.Env[spec.Name] = v
 				} else if sysLookup != nil {
 					if sv, ok := sysLookup(spec.Name); ok && sv != "" {
@@ -899,7 +990,7 @@ func (m *MCPServerConfig) ResolveForUser(
 	if len(srcHeaders) > 0 {
 		cp.Headers = make(map[string]string, len(srcHeaders))
 		for k, v := range srcHeaders {
-			cp.Headers[k], _ = dotenv.ExpandUserTemplate(v, userEnv, declared, sysLookup)
+			cp.Headers[k], _ = dotenv.ExpandUserTemplate(v, scopedUserEnv, declared, sysLookup)
 		}
 	}
 
@@ -907,23 +998,24 @@ func (m *MCPServerConfig) ResolveForUser(
 }
 
 // EnvFingerprint returns a deterministic SHA-256 fingerprint of this resolved MCP server's
-// effective connection parameters (command, args, workdir, url, env, headers) so cached
-// connections are automatically refreshed whenever a user updates credentials via /set.
+// effective connection and policy parameters (command, args, workdir, url, env, headers,
+// tools, disallowed_tools, approval, timeout) so cached connections are automatically
+// refreshed whenever credentials or server settings change.
 func (m *MCPServerConfig) EnvFingerprint() string {
 	if m == nil {
 		return ""
 	}
 	h := sha256.New()
-	write := func(parts ...string) {
+	write := func(tag string, parts ...string) {
+		fmt.Fprintf(h, "%s[%d]:", tag, len(parts))
 		for _, p := range parts {
-			_, _ = h.Write([]byte(p))
-			_, _ = h.Write([]byte{0})
+			fmt.Fprintf(h, "%d:%s\x00", len(p), p)
 		}
 	}
-	write("t", m.Transport, "c", m.Command, "w", m.WorkDir, "u", m.URL)
-	for _, a := range m.Args {
-		write("a", a)
-	}
+	write("base", m.Transport, m.Command, m.WorkDir, m.URL, m.EffectiveApproval(), m.EffectiveTimeout().String())
+	write("args", m.Args...)
+	write("tools", m.Tools...)
+	write("disallowed", m.DisallowedTools...)
 	if len(m.Env) > 0 {
 		keys := make([]string, 0, len(m.Env))
 		for k := range m.Env {
@@ -931,7 +1023,7 @@ func (m *MCPServerConfig) EnvFingerprint() string {
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
-			write("e", k, m.Env[k])
+			write("env", k, m.Env[k])
 		}
 	}
 	if len(m.Headers) > 0 {
@@ -941,7 +1033,7 @@ func (m *MCPServerConfig) EnvFingerprint() string {
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
-			write("h", k, m.Headers[k])
+			write("hdr", k, m.Headers[k])
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)[:12])
@@ -979,6 +1071,7 @@ func (m *MCPServerConfig) DisplayArgs() []string {
 }
 
 // RedactURL strips userinfo passwords and query string values from URLs for safe logging/display.
+// Invalid URLs are never echoed verbatim to prevent leaking credentials from malformed inputs.
 func RedactURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -986,7 +1079,7 @@ func RedactURL(raw string) string {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return trimmed
+		return "<invalid-url>"
 	}
 	if u.RawQuery != "" {
 		u.RawQuery = "REDACTED"
@@ -1223,13 +1316,18 @@ func (c *ChannelConfig) AllowsChat(chatID string) bool {
 
 // AllowsApprover reports whether operatorID is permitted to approve a tool call.
 func (c *ChannelConfig) AllowsApprover(operatorID, requesterID string, isGroup bool) bool {
+	op := strings.TrimSpace(operatorID)
+	if op == "" {
+		return false
+	}
+	req := strings.TrimSpace(requesterID)
 	if !isGroup {
-		return operatorID == requesterID
+		return req != "" && op == req
 	}
 	if c != nil && len(c.ApprovalUsers) > 0 {
-		return slices.Contains(c.ApprovalUsers, "*") || slices.Contains(c.ApprovalUsers, operatorID)
+		return slices.Contains(c.ApprovalUsers, "*") || slices.Contains(c.ApprovalUsers, op)
 	}
-	return operatorID == requesterID
+	return req != "" && op == req
 }
 
 // TargetSummary returns a concise secret-safe endpoint/mode summary for CLI tables.
@@ -1246,6 +1344,8 @@ func (c *ChannelConfig) TargetSummary() string {
 		dom := strings.TrimSpace(c.Domain)
 		if dom == "" {
 			dom = "feishu"
+		} else if !strings.EqualFold(dom, "feishu") && !strings.EqualFold(dom, "lark") {
+			dom = RedactURL(dom)
 		}
 		return fmt.Sprintf("websocket (%s)", dom)
 	case ChannelTypeWeCom:
@@ -1259,8 +1359,11 @@ func (c *ChannelConfig) TargetSummary() string {
 		if p == "" {
 			p = "/"
 		}
-		if c.AuthToken != "" || c.RawAuthToken != "" {
+		if strings.TrimSpace(c.AuthToken) != "" {
 			return p + " (bearer auth)"
+		}
+		if strings.TrimSpace(c.RawAuthToken) != "" {
+			return p + " (auth unresolved)"
 		}
 		return p
 	default:
@@ -1757,6 +1860,25 @@ func (r *Registry) Validate() []Diagnostic {
 				})
 			}
 		}
+		if srv.Transport == MCPTransportStdio && len(srv.UserEnv) > 0 && len(srv.RawArgs) > 0 {
+			warnedArgSecrets := make(map[string]bool)
+			for _, spec := range srv.UserEnv {
+				if !spec.Secret || spec.Name == "" || warnedArgSecrets[spec.Name] {
+					continue
+				}
+				for _, arg := range srv.RawArgs {
+					if dotenv.ReferencesVar(arg, spec.Name) {
+						warnedArgSecrets[spec.Name] = true
+						diags = append(diags, Diagnostic{
+							Severity: "warning",
+							File:     srv.SourcePath,
+							Message:  fmt.Sprintf("mcp_server %q references secret user_env %q in stdio args (visible in process cmdline); pass via env instead", name, spec.Name),
+						})
+						break
+					}
+				}
+			}
+		}
 		for _, arg := range srv.RawArgs {
 			if looksLikeHardcodedSecret(arg) && !srv.HasUserEnvPlaceholder(arg) {
 				diags = append(diags, Diagnostic{
@@ -1808,12 +1930,37 @@ func (r *Registry) Validate() []Diagnostic {
 		}
 	}
 
-	// Validate channels and detect conflicting HTTP routes or duplicate bot credentials among enabled channels.
-	httpRoutes := make(map[string]string) // route -> channel name
+	// Validate channels and detect conflicting HTTP routes (including /healthz and sub-routes)
+	// or duplicate bot credentials among enabled channels.
+	type registeredRoute struct {
+		pattern string
+		owner   string
+	}
+	httpRoutes := []registeredRoute{{pattern: "/healthz", owner: "built-in /healthz"}}
+	registerHTTPRoute := func(file, chName, field, pattern string) {
+		for _, prev := range httpRoutes {
+			conflict := prev.pattern == pattern ||
+				(strings.HasSuffix(prev.pattern, "/") && strings.HasPrefix(pattern, prev.pattern)) ||
+				(strings.HasSuffix(pattern, "/") && strings.HasPrefix(prev.pattern, pattern))
+			if conflict {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     file,
+					Message:  fmt.Sprintf("channel %q %s %q conflicts with %s (%q)", chName, field, pattern, prev.owner, prev.pattern),
+				})
+				return
+			}
+		}
+		httpRoutes = append(httpRoutes, registeredRoute{pattern: pattern, owner: fmt.Sprintf("channel %q", chName)})
+	}
 	feishuApps := make(map[string]string) // app_id -> channel name
 	wecomBots := make(map[string]string)  // bot_id -> channel name
 	for _, name := range r.ChannelNames() {
 		ch := r.Channels[name]
+		credSeverity := "error"
+		if !ch.Enabled {
+			credSeverity = "warning"
+		}
 		if !IsValidChannelType(ch.Type) {
 			diags = append(diags, Diagnostic{
 				Severity: "error",
@@ -1859,6 +2006,12 @@ func (r *Registry) Validate() []Diagnostic {
 					Message:  fmt.Sprintf("channel %q agent references unknown agent %q", name, ch.Agent),
 				})
 			}
+		} else if len(r.Agents) > 0 && r.DefaultAgentName() == "" {
+			diags = append(diags, Diagnostic{
+				Severity: "warning",
+				File:     ch.SourcePath,
+				Message:  fmt.Sprintf("channel %q omits agent and no default agent exists in ./agents/; will use built-in fallback agent", name),
+			})
 		}
 
 		switch ch.Type {
@@ -1879,18 +2032,26 @@ func (r *Registry) Validate() []Diagnostic {
 					})
 				}
 			}
-			if strings.TrimSpace(ch.AppID) == "" && strings.TrimSpace(ch.RawAppID) == "" {
+			if strings.TrimSpace(ch.AppID) == "" {
+				msg := fmt.Sprintf("feishu channel %q requires app_id", name)
+				if strings.TrimSpace(ch.RawAppID) != "" {
+					msg = fmt.Sprintf("feishu channel %q app_id %q resolved to empty", name, ch.RawAppID)
+				}
 				diags = append(diags, Diagnostic{
-					Severity: "error",
+					Severity: credSeverity,
 					File:     ch.SourcePath,
-					Message:  fmt.Sprintf("feishu channel %q requires app_id", name),
+					Message:  msg,
 				})
 			}
-			if strings.TrimSpace(ch.AppSecret) == "" && strings.TrimSpace(ch.RawAppSecret) == "" {
+			if strings.TrimSpace(ch.AppSecret) == "" {
+				msg := fmt.Sprintf("feishu channel %q requires app_secret", name)
+				if strings.TrimSpace(ch.RawAppSecret) != "" {
+					msg = fmt.Sprintf("feishu channel %q app_secret %q resolved to empty", name, ch.RawAppSecret)
+				}
 				diags = append(diags, Diagnostic{
-					Severity: "error",
+					Severity: credSeverity,
 					File:     ch.SourcePath,
-					Message:  fmt.Sprintf("feishu channel %q requires app_secret", name),
+					Message:  msg,
 				})
 			}
 			for _, sec := range []struct{ field, raw string }{
@@ -1906,6 +2067,30 @@ func (r *Registry) Validate() []Diagnostic {
 					})
 				}
 			}
+			if ch.EffectiveMode() == ChannelModeWebhook {
+				if strings.TrimSpace(ch.RawVerifyToken) != "" && strings.TrimSpace(ch.VerifyToken) == "" {
+					diags = append(diags, Diagnostic{
+						Severity: credSeverity,
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("feishu webhook channel %q verify_token %q resolved to empty", name, ch.RawVerifyToken),
+					})
+				}
+				if strings.TrimSpace(ch.RawEncryptKey) != "" && strings.TrimSpace(ch.EncryptKey) == "" {
+					diags = append(diags, Diagnostic{
+						Severity: credSeverity,
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("feishu webhook channel %q encrypt_key %q resolved to empty", name, ch.RawEncryptKey),
+					})
+				}
+				if ch.Enabled && strings.TrimSpace(ch.RawVerifyToken) == "" && strings.TrimSpace(ch.VerifyToken) == "" &&
+					strings.TrimSpace(ch.RawEncryptKey) == "" && strings.TrimSpace(ch.EncryptKey) == "" {
+					diags = append(diags, Diagnostic{
+						Severity: "warning",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("feishu webhook channel %q sets neither verify_token nor encrypt_key (unauthenticated webhook)", name),
+					})
+				}
+			}
 			if ch.Enabled && ch.AppID != "" {
 				if prev, exists := feishuApps[ch.AppID]; exists {
 					diags = append(diags, Diagnostic{
@@ -1918,16 +2103,7 @@ func (r *Registry) Validate() []Diagnostic {
 				}
 			}
 			if ch.Enabled && ch.EffectiveMode() == ChannelModeWebhook {
-				route := ch.EffectiveWebhookPath()
-				if prev, exists := httpRoutes[route]; exists {
-					diags = append(diags, Diagnostic{
-						Severity: "error",
-						File:     ch.SourcePath,
-						Message:  fmt.Sprintf("channel %q webhook_path %q conflicts with channel %q", name, route, prev),
-					})
-				} else {
-					httpRoutes[route] = name
-				}
+				registerHTTPRoute(ch.SourcePath, name, "webhook_path", ch.EffectiveWebhookPath())
 			}
 
 		case ChannelTypeWeCom:
@@ -1940,18 +2116,26 @@ func (r *Registry) Validate() []Diagnostic {
 					})
 				}
 			}
-			if strings.TrimSpace(ch.BotID) == "" && strings.TrimSpace(ch.RawBotID) == "" {
+			if strings.TrimSpace(ch.BotID) == "" {
+				msg := fmt.Sprintf("wecom channel %q requires bot_id", name)
+				if strings.TrimSpace(ch.RawBotID) != "" {
+					msg = fmt.Sprintf("wecom channel %q bot_id %q resolved to empty", name, ch.RawBotID)
+				}
 				diags = append(diags, Diagnostic{
-					Severity: "error",
+					Severity: credSeverity,
 					File:     ch.SourcePath,
-					Message:  fmt.Sprintf("wecom channel %q requires bot_id", name),
+					Message:  msg,
 				})
 			}
-			if strings.TrimSpace(ch.Secret) == "" && strings.TrimSpace(ch.RawSecret) == "" {
+			if strings.TrimSpace(ch.Secret) == "" {
+				msg := fmt.Sprintf("wecom channel %q requires secret", name)
+				if strings.TrimSpace(ch.RawSecret) != "" {
+					msg = fmt.Sprintf("wecom channel %q secret %q resolved to empty", name, ch.RawSecret)
+				}
 				diags = append(diags, Diagnostic{
-					Severity: "error",
+					Severity: credSeverity,
 					File:     ch.SourcePath,
-					Message:  fmt.Sprintf("wecom channel %q requires secret", name),
+					Message:  msg,
 				})
 			}
 			if looksLikeChannelSecret(ch.RawSecret) {
@@ -1981,16 +2165,23 @@ func (r *Registry) Validate() []Diagnostic {
 					Message:  fmt.Sprintf("channel %q auth_token appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name),
 				})
 			}
+			if strings.TrimSpace(ch.RawAuthToken) != "" && strings.TrimSpace(ch.AuthToken) == "" {
+				diags = append(diags, Diagnostic{
+					Severity: credSeverity,
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("http channel %q auth_token %q resolved to empty (check ./.env or OS env)", name, ch.RawAuthToken),
+				})
+			} else if ch.Enabled && strings.TrimSpace(ch.RawAuthToken) == "" && strings.TrimSpace(ch.AuthToken) == "" {
+				diags = append(diags, Diagnostic{
+					Severity: "warning",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("http channel %q has no auth_token configured (unauthenticated HTTP API)", name),
+				})
+			}
 			if ch.Enabled {
 				prefix := ch.EffectivePathPrefix()
-				if prev, exists := httpRoutes[prefix]; exists {
-					diags = append(diags, Diagnostic{
-						Severity: "error",
-						File:     ch.SourcePath,
-						Message:  fmt.Sprintf("channel %q path_prefix %q conflicts with channel %q", name, prefix, prev),
-					})
-				} else {
-					httpRoutes[prefix] = name
+				for _, sub := range []string{"/turns", "/runs/", "/files", "/threads/reset"} {
+					registerHTTPRoute(ch.SourcePath, name, "path_prefix", prefix+sub)
 				}
 			}
 		}
@@ -2072,7 +2263,7 @@ func looksLikeHardcodedSecret(raw string) bool {
 		return false
 	}
 	for _, prefix := range []string{
-		"sk-", "AIza", "xai-", "gsk_", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "Bearer ", "Basic ",
+		"sk-", "AIza", "xai-", "gsk_", "ghp_", "gho_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "Bearer ", "Basic ",
 	} {
 		if strings.HasPrefix(s, prefix) {
 			return true

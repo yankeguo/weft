@@ -159,15 +159,12 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 		)
 	}
 
-	// Preflight provider construction before persisting the user message so
-	// configuration errors do not leave orphaned user messages in session.jsonl.
+	// Preflight provider construction, per-user env loading, and workspace sandbox
+	// before persisting the user message so setup/config errors do not leave orphaned
+	// user messages in session.jsonl.
 	provider, err := r.buildProvider(req.Model)
 	if err != nil {
 		return nil, err
-	}
-
-	if err := r.Store.AppendMessage(req.Session, userMsg); err != nil {
-		return nil, fmt.Errorf("persist user message: %w", err)
 	}
 
 	obs := req.Observer
@@ -182,21 +179,41 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 	if err != nil {
 		return nil, fmt.Errorf("load user env: %w", err)
 	}
-	if len(userEnv) > 0 {
-		if iso == nil {
-			iso = &sandbox.UserIsolation{
-				Mode:    sandbox.ModeOff,
-				User:    req.UserContext.User,
-				WorkDir: req.UserContext.WorkDir,
-			}
-			if r.Registry != nil {
-				iso.RootDir = r.Registry.RootDir
-			}
+	// Always ensure iso carries RootDir so WEFT_BASH_ENV_PASS works consistently in
+	// bash and load_skill even when ModeOff and userEnv is empty.
+	if iso == nil {
+		iso = &sandbox.UserIsolation{
+			Mode:    sandbox.ModeOff,
+			User:    req.UserContext.User,
+			WorkDir: req.UserContext.WorkDir,
 		}
-		iso = iso.WithUserEnv(userEnv)
-	} else if iso != nil {
-		iso = iso.WithoutUserEnv()
+		if r.Registry != nil {
+			iso.RootDir = r.Registry.RootDir
+		}
+	} else if iso.RootDir == "" && r.Registry != nil && r.Registry.RootDir != "" {
+		cp := *iso
+		cp.RootDir = r.Registry.RootDir
+		iso = &cp
 	}
+
+	var preflightFS *sandbox.FS
+	if req.UserContext.WorkDir != "" {
+		allowedSkills := PermittedSkills(r.Registry, req.Agent)
+		skillMap := make(map[string]*config.SkillConfig, len(allowedSkills))
+		for _, sk := range allowedSkills {
+			skillMap[sk.Name] = sk
+		}
+		preflightFS, err = sandbox.OpenFS(req.UserContext.WorkDir, skillMap, iso.Cred)
+		if err != nil {
+			return nil, fmt.Errorf("open workspace sandbox: %w", err)
+		}
+		defer preflightFS.Close()
+	}
+
+	if err := r.Store.AppendMessage(req.Session, userMsg); err != nil {
+		return nil, fmt.Errorf("persist user message: %w", err)
+	}
+
 	approver := req.Approver
 	if approver == nil {
 		approver = r.Approver
@@ -215,6 +232,7 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 		thinkingOverride: req.ThinkingOverride,
 		sess:             req.Session,
 		isolation:        iso,
+		sbFS:             preflightFS,
 		userEnv:          userEnv,
 		extraTools:       req.ExtraTools,
 		channelContext:   req.ChannelContext,
@@ -239,6 +257,7 @@ type loopParams struct {
 	sess                 *session.Session // nil for isolated in-memory loops
 	messages             []llm.Message    // used when sess == nil
 	isolation            *sandbox.UserIsolation
+	sbFS                 *sandbox.FS // optional preflighted sandbox FS owned by caller
 	userEnv              map[string]string
 	approver             tools.Approver
 	approvalMode         tools.ApprovalMode
@@ -266,8 +285,21 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		clonedToolReg = true
 		for _, et := range p.extraTools {
 			if et != nil {
-				toolReg.Register(et)
+				toolReg.RegisterDynamic(et)
 			}
+		}
+	}
+
+	// Scope per-user env injected into bash strictly for the active agent: exclude keys
+	// declared only in MCP servers or disallowed skills so bash never sees MCP-only or
+	// unpermitted-skill secrets. Full p.userEnv is still passed to MCP resolution (which
+	// filters per server to declared user_env keys) and load_skill status checks.
+	bashIso := p.isolation
+	if bashIso != nil {
+		if bashUserEnv := filterBashUserEnv(r.Registry, p.agent, p.userEnv); len(bashUserEnv) > 0 {
+			bashIso = bashIso.WithUserEnv(bashUserEnv)
+		} else {
+			bashIso = bashIso.WithoutUserEnv()
 		}
 	}
 
@@ -313,7 +345,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 						clonedToolReg = true
 					}
 					for _, mt := range prep.Tools {
-						toolReg.Register(mt)
+						toolReg.RegisterDynamic(mt)
 					}
 				}
 			}
@@ -350,8 +382,8 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 
 	// Enforce kernel-level os.Root confinement for all persistent user sessions
 	// and explicitly isolated runs (ephemeral `weft setup` runs keep root access).
-	var sbFS *sandbox.FS
-	if p.workDir != "" && (p.sess != nil || p.isolation != nil) {
+	sbFS := p.sbFS
+	if sbFS == nil && p.workDir != "" && (p.sess != nil || p.isolation != nil) {
 		var cred sandbox.Credential
 		if p.isolation != nil {
 			cred = p.isolation.Cred
@@ -476,7 +508,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 			Approver:       turnApprover,
 			PathPolicy:     r.PathPolicy,
 			Sandbox:        sbFS,
-			Isolation:      p.isolation,
+			Isolation:      bashIso,
 			UserEnv:        p.userEnv,
 			SubagentRunner: subRunner,
 			Depth:          p.depth,
@@ -592,6 +624,11 @@ func (r *Runner) executeOneTool(
 			Detail:   detail,
 		})
 		if err != nil {
+			if errors.Is(err, tools.ErrApprovalTimeout) {
+				res := tools.ErrorResult(fmt.Sprintf("execution of %s timed out waiting for approval", tc.ToolName))
+				obs.OnToolCallResult(tc.ToolCallID, tc.ToolName, res)
+				return res, nil
+			}
 			obs.OnToolCallResult(tc.ToolCallID, tc.ToolName, tools.ErrorResult(abortedToolMessage(err)))
 			return tools.Result{}, err
 		}
@@ -616,6 +653,58 @@ func abortedToolMessage(err error) string {
 		return "tool execution interrupted before completion"
 	}
 	return fmt.Sprintf("tool execution aborted: %v", err)
+}
+
+func filterBashUserEnv(reg *config.Registry, ag *config.AgentConfig, userEnv map[string]string) map[string]string {
+	if len(userEnv) == 0 {
+		return nil
+	}
+	if reg == nil {
+		return userEnv
+	}
+	allowedBySkill := make(map[string]bool)
+	for _, sk := range PermittedSkills(reg, ag) {
+		for _, sp := range sk.UserEnv {
+			if sp.Name != "" {
+				allowedBySkill[sp.Name] = true
+			}
+		}
+	}
+	declaredSomewhere := make(map[string]bool)
+	for _, sk := range reg.Skills {
+		if sk == nil {
+			continue
+		}
+		for _, sp := range sk.UserEnv {
+			if sp.Name != "" {
+				declaredSomewhere[sp.Name] = true
+			}
+		}
+	}
+	for _, srv := range reg.MCPServers {
+		if srv == nil {
+			continue
+		}
+		for _, sp := range srv.UserEnv {
+			if sp.Name != "" {
+				declaredSomewhere[sp.Name] = true
+			}
+		}
+	}
+	scoped := make(map[string]string, len(userEnv))
+	for k, v := range userEnv {
+		if v == "" {
+			continue
+		}
+		if declaredSomewhere[k] && !allowedBySkill[k] {
+			continue
+		}
+		scoped[k] = v
+	}
+	if len(scoped) == 0 {
+		return nil
+	}
+	return scoped
 }
 
 func hasUsage(u llm.Usage) bool {

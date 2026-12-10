@@ -6,10 +6,14 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/sandbox"
 	"github.com/yankeguo/weft/internal/session"
 )
+
+const maxRuntimeMCPInstructionsBytes = 8 * 1024
 
 // ComposeSystemPrompt builds the complete system prompt in deterministic order:
 // 1. Runtime environment metadata
@@ -153,16 +157,16 @@ func ComposeSystemPromptWithOptions(
 						fmt.Fprintf(&sb, "- `%s` (set with `/set %s <value>`)\n", spec.Name, spec.Name)
 					}
 				}
-				sb.WriteString("If the user's request depends on this MCP server, share the hint(s) above and ask the user to run `/set <KEY> <value>` and then retry.")
+				sb.WriteString("If the user's request depends on this MCP server, share the hint(s) above and ask the user to run `/set <KEY> <value>` (in a direct message — never ask users to paste personal secrets in a group chat; CLI users can also run `weft env set <KEY>`) and then retry.")
 				mcpNotes = append(mcpNotes, sb.String())
 				continue
 			}
 			var parts []string
 			if srv.Instructions != "" {
-				parts = append(parts, srv.Instructions)
+				parts = append(parts, sanitizeMCPPromptBlock(srv.Instructions))
 			}
 			if rtIns := strings.TrimSpace(serverInstructions[srv.Name]); rtIns != "" && rtIns != srv.Instructions {
-				parts = append(parts, rtIns)
+				parts = append(parts, sanitizeMCPPromptBlock(truncatePromptUTF8(rtIns, maxRuntimeMCPInstructionsBytes)))
 			}
 			if len(parts) > 0 {
 				mcpNotes = append(mcpNotes, fmt.Sprintf("## MCP Server: %s\n%s", srv.Name, strings.Join(parts, "\n\n")))
@@ -256,7 +260,9 @@ func CollectDeclaredUserEnv(reg *config.Registry, ag *config.AgentConfig) []Decl
 				entry.Spec.Secret = true
 			}
 		}
-		entry.Sources = append(entry.Sources, source)
+		if !slices.Contains(entry.Sources, source) {
+			entry.Sources = append(entry.Sources, source)
+		}
 	}
 	for _, sk := range PermittedSkills(reg, ag) {
 		for _, sp := range sk.UserEnv {
@@ -276,10 +282,23 @@ func CollectDeclaredUserEnv(reg *config.Registry, ag *config.AgentConfig) []Decl
 }
 
 // FormatUserEnvReport renders a secret-safe Markdown overview of declared and configured
-// per-user environment variables for `/env`.
+// per-user environment variables for `/env`, checking both per-user env.json and system
+// fallback sources (WEFT_BASH_ENV_PASS for skills, OS env > ./.env for MCP servers).
 func FormatUserEnvReport(reg *config.Registry, ag *config.AgentConfig, userEnv map[string]string, user string) string {
 	declared := CollectDeclaredUserEnv(reg, ag)
 	declaredSet := make(map[string]bool, len(declared))
+
+	var (
+		sysLookup func(string) (string, bool)
+		bashPass  map[string]string
+	)
+	if reg != nil {
+		sysLookup = reg.EnvLookup()
+		if reg.RootDir != "" {
+			_, _, bashPass = sandbox.ResolveBashEnvPass(reg.RootDir)
+		}
+	}
+
 	var sb strings.Builder
 
 	if len(declared) > 0 {
@@ -290,10 +309,38 @@ func FormatUserEnvReport(reg *config.Registry, ag *config.AgentConfig, userEnv m
 			if val, ok := userEnv[item.Spec.Name]; ok && val != "" {
 				preview := session.MaskEnvValue(val)
 				if !item.Spec.Secret {
-					preview = val
+					preview = sanitizeEnvPreview(val)
 				}
-				fmt.Fprintf(&sb, "- `%s` (%s): **SET** (`%s`)\n", item.Spec.Name, src, preview)
-			} else {
+				fmt.Fprintf(&sb, "- `%s` (%s): **SET** (user, %s)\n", item.Spec.Name, src, formatInlineMarkdownCode(preview))
+				continue
+			}
+
+			hasSkillSrc, hasMCPSrc := false, false
+			for _, s := range item.Sources {
+				if strings.HasPrefix(s, "skill:") {
+					hasSkillSrc = true
+				} else if strings.HasPrefix(s, "mcp:") {
+					hasMCPSrc = true
+				}
+			}
+			inBashPass := bashPass != nil && bashPass[item.Spec.Name] != ""
+			inSysEnv := false
+			if sysLookup != nil {
+				if sv, ok := sysLookup(item.Spec.Name); ok && sv != "" {
+					inSysEnv = true
+				}
+			}
+
+			switch {
+			case hasSkillSrc && hasMCPSrc && inBashPass && inSysEnv:
+				fmt.Fprintf(&sb, "- `%s` (%s): **SET** (env fallback)\n", item.Spec.Name, src)
+			case hasSkillSrc && !hasMCPSrc && inBashPass:
+				fmt.Fprintf(&sb, "- `%s` (%s): **SET** (env fallback)\n", item.Spec.Name, src)
+			case hasMCPSrc && !hasSkillSrc && inSysEnv:
+				fmt.Fprintf(&sb, "- `%s` (%s): **SET** (env fallback)\n", item.Spec.Name, src)
+			case hasSkillSrc && hasMCPSrc && inSysEnv && !inBashPass:
+				fmt.Fprintf(&sb, "- `%s` (%s): **SET** (env fallback for MCP; unset for bash)\n", item.Spec.Name, src)
+			default:
 				req := "required"
 				if !item.Spec.Required {
 					req = "optional"
@@ -320,7 +367,7 @@ func FormatUserEnvReport(reg *config.Registry, ag *config.AgentConfig, userEnv m
 		}
 		sb.WriteString("Additional configured variables:\n")
 		for _, k := range extraKeys {
-			fmt.Fprintf(&sb, "- `%s`: **SET** (`%s`)\n", k, session.MaskEnvValue(userEnv[k]))
+			fmt.Fprintf(&sb, "- `%s`: **SET** (user, `%s`)\n", k, session.MaskEnvValue(userEnv[k]))
 		}
 	}
 
@@ -329,6 +376,73 @@ func FormatUserEnvReport(reg *config.Registry, ag *config.AgentConfig, userEnv m
 	}
 	sb.WriteString("\nUse `/set <KEY> <VALUE>` to save or `/unset <KEY>` to remove.")
 	return sb.String()
+}
+
+func sanitizeEnvPreview(val string) string {
+	s := strings.ReplaceAll(val, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.TrimSpace(s)
+}
+
+func formatInlineMarkdownCode(s string) string {
+	if !strings.ContainsRune(s, '`') {
+		return "`" + s + "`"
+	}
+	maxRun, cur := 0, 0
+	for _, r := range s {
+		if r == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	fence := strings.Repeat("`", maxRun+1)
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
+		return fence + " " + s + " " + fence
+	}
+	return fence + s + fence
+}
+
+func truncatePromptUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "\n... [truncated]"
+}
+
+func sanitizeMCPPromptBlock(s string) string {
+	lower := strings.ToLower(s)
+	if !strings.Contains(lower, "mcp_servers") {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s) + 16)
+	for i := 0; i < len(s); {
+		if s[i] == '<' {
+			rest := lower[i:]
+			if strings.HasPrefix(rest, "</mcp_servers>") {
+				out.WriteString("&lt;/mcp_servers&gt;")
+				i += len("</mcp_servers>")
+				continue
+			}
+			if strings.HasPrefix(rest, "<mcp_servers>") {
+				out.WriteString("&lt;mcp_servers&gt;")
+				i += len("<mcp_servers>")
+				continue
+			}
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
 }
 
 // PermittedSubagents returns all agents from reg that ag is allowed to delegate to, sorted by name.

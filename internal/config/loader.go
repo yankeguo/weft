@@ -1,17 +1,20 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/yankeguo/weft/internal/dotenv"
 	"github.com/yankeguo/weft/internal/frontmatter"
+	"go.yaml.in/yaml/v4"
 )
 
 // IsWeftRoot reports whether dir looks like a weft root directory
@@ -125,7 +128,7 @@ func loadModelsDir(reg *Registry, dir string, lookup func(string) (string, bool)
 			return nil
 		}
 
-		fm, body, hasFM, err := frontmatter.Decode[rawModelFrontMatter](raw)
+		fm, body, hasFM, unknownKeys, err := decodeFrontMatterWithUnknowns[rawModelFrontMatter](raw, nil)
 		if err != nil {
 			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
 			return nil
@@ -133,6 +136,14 @@ func loadModelsDir(reg *Registry, dir string, lookup func(string) (string, bool)
 		if !hasFM {
 			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: "model file is missing YAML front matter"})
 			return nil
+		}
+		appendUnknownKeyDiagnostics(reg, "model", name, path, unknownKeys, nil)
+		if prev, exists := reg.Models[name]; exists {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
+				Severity: "warning",
+				File:     path,
+				Message:  fmt.Sprintf("duplicate model name %q (overrides %s)", name, RelDisplayPath(reg.RootDir, prev.SourcePath)),
+			})
 		}
 
 		provider := strings.ToLower(strings.TrimSpace(fm.Provider))
@@ -303,10 +314,18 @@ func loadAgentsDir(reg *Registry, dir string) {
 			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
 			return nil
 		}
-		fm, body, _, err := frontmatter.Decode[rawAgentFrontMatter](raw)
+		fm, body, _, unknownKeys, err := decodeFrontMatterWithUnknowns[rawAgentFrontMatter](raw, nil)
 		if err != nil {
 			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
 			return nil
+		}
+		appendUnknownKeyDiagnostics(reg, "agent", name, path, unknownKeys, nil)
+		if prev, exists := reg.Agents[name]; exists {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
+				Severity: "warning",
+				File:     path,
+				Message:  fmt.Sprintf("duplicate agent name %q (overrides %s)", name, RelDisplayPath(reg.RootDir, prev.SourcePath)),
+			})
 		}
 
 		reg.Agents[name] = &AgentConfig{
@@ -360,7 +379,7 @@ func loadSkillsDir(reg *Registry, dir string) {
 			continue
 		}
 
-		fm, body, _, err := frontmatter.Decode[rawSkillFrontMatter](raw)
+		fm, body, _, unknownKeys, err := decodeFrontMatterWithUnknowns[rawSkillFrontMatter](raw, standardSkillExtraKeys)
 		if err != nil {
 			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: skillFile, Message: err.Error()})
 			continue
@@ -370,6 +389,7 @@ func loadSkillsDir(reg *Registry, dir string) {
 		if name == "" {
 			name = entry.Name()
 		}
+		appendUnknownKeyDiagnostics(reg, "skill", name, skillFile, unknownKeys, nil)
 		if prev, exists := reg.Skills[name]; exists {
 			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
 				Severity: "warning",
@@ -441,7 +461,7 @@ func loadMCPServersDir(reg *Registry, dir string, lookup func(string) (string, b
 			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
 			return nil
 		}
-		fm, body, hasFM, err := frontmatter.Decode[rawMCPServerFrontMatter](raw)
+		fm, body, hasFM, unknownKeys, err := decodeFrontMatterWithUnknowns[rawMCPServerFrontMatter](raw, nil)
 		if err != nil {
 			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
 			return nil
@@ -449,6 +469,14 @@ func loadMCPServersDir(reg *Registry, dir string, lookup func(string) (string, b
 		if !hasFM {
 			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: "mcp_server file is missing YAML front matter"})
 			return nil
+		}
+		appendUnknownKeyDiagnostics(reg, "mcp_server", name, path, unknownKeys, nil)
+		if prev, exists := reg.MCPServers[name]; exists {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
+				Severity: "warning",
+				File:     path,
+				Message:  fmt.Sprintf("duplicate mcp_server name %q (overrides %s)", name, RelDisplayPath(reg.RootDir, prev.SourcePath)),
+			})
 		}
 
 		rawTransport := strings.TrimSpace(fm.Transport)
@@ -632,7 +660,7 @@ func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, boo
 			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
 			return nil
 		}
-		fm, body, hasFM, err := frontmatter.Decode[rawChannelFrontMatter](raw)
+		fm, body, hasFM, unknownKeys, err := decodeFrontMatterWithUnknowns[rawChannelFrontMatter](raw, nil)
 		if err != nil {
 			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
 			return nil
@@ -640,6 +668,14 @@ func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, boo
 		if !hasFM {
 			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: "channel file is missing YAML front matter"})
 			return nil
+		}
+		appendUnknownKeyDiagnostics(reg, "channel", name, path, unknownKeys, channelFieldHints)
+		if prev, exists := reg.Channels[name]; exists {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
+				Severity: "warning",
+				File:     path,
+				Message:  fmt.Sprintf("duplicate channel name %q (overrides %s)", name, RelDisplayPath(reg.RootDir, prev.SourcePath)),
+			})
 		}
 
 		rawType := strings.TrimSpace(fm.Type)
@@ -683,6 +719,20 @@ func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, boo
 			return strings.TrimSpace(exp), rawVal
 		}
 
+		expandList := func(items []string) []string {
+			if len(items) == 0 {
+				return nil
+			}
+			out := make([]string, 0, len(items))
+			for _, it := range items {
+				ev, _ := expand(it)
+				if ev != "" {
+					out = append(out, ev)
+				}
+			}
+			return out
+		}
+
 		domainExp, _ := expand(fm.Domain)
 		appIDExp, rawAppID := expand(fm.AppID)
 		appSecretExp, rawAppSecret := expand(fm.AppSecret)
@@ -697,6 +747,10 @@ func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, boo
 		pathPrefixExp, _ := expand(fm.PathPrefix)
 		authTokenExp, rawAuthToken := expand(fm.AuthToken)
 
+		allowUsersExp := expandList(fm.AllowUsers)
+		allowChatsExp := expandList(fm.AllowChats)
+		approvalUsersExp := expandList(fm.ApprovalUsers)
+
 		reg.Channels[name] = &ChannelConfig{
 			Name:            name,
 			SourcePath:      path,
@@ -709,9 +763,9 @@ func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, boo
 			GroupApproval:   strings.ToLower(strings.TrimSpace(fm.GroupApproval)),
 			GroupPolicy:     strings.ToLower(strings.TrimSpace(fm.GroupPolicy)),
 			SessionScope:    strings.ToLower(strings.TrimSpace(fm.SessionScope)),
-			AllowUsers:      fm.AllowUsers,
-			AllowChats:      fm.AllowChats,
-			ApprovalUsers:   fm.ApprovalUsers,
+			AllowUsers:      allowUsersExp,
+			AllowChats:      allowChatsExp,
+			ApprovalUsers:   approvalUsersExp,
 			Streaming:       streaming,
 			ApprovalTimeout: approvalTimeout,
 			Mode:            strings.TrimSpace(fm.Mode),
@@ -790,4 +844,119 @@ func dedupeStrings(in []string) []string {
 		out = append(out, s)
 	}
 	return out
+}
+
+// standardSkillExtraKeys are optional metadata fields defined by the open Agent Skills
+// specification that should not produce unknown-key warnings on third-party skills.
+var standardSkillExtraKeys = map[string]bool{
+	"license":       true,
+	"compatibility": true,
+	"allowed-tools": true,
+}
+
+var commonFieldHints = map[string]string{
+	"user-env":         "did you mean 'user_env'?",
+	"userEnv":          "did you mean 'user_env'?",
+	"user_envs":        "did you mean 'user_env'?",
+	"disallowed-tools": "did you mean 'disallowed_tools'?",
+	"mcp-servers":      "did you mean 'mcp_servers'?",
+	"max-turns":        "did you mean 'max_turns'?",
+}
+
+var channelFieldHints = map[string]string{
+	"dm_agent":         "removed (channels use 1:1 channel-agent binding via 'agent')",
+	"group_agent":      "removed (channels use 1:1 channel-agent binding via 'agent')",
+	"corp_id":          "removed (WeCom now uses AI Bot WebSocket with 'bot_id' and 'secret')",
+	"corp_secret":      "removed (WeCom now uses AI Bot WebSocket with 'bot_id' and 'secret')",
+	"agent_id":         "removed (WeCom now uses AI Bot WebSocket with 'bot_id' and 'secret')",
+	"token":            "removed (WeCom now uses AI Bot WebSocket with 'bot_id' and 'secret')",
+	"encoding_aes_key": "removed (WeCom now uses AI Bot WebSocket with 'bot_id' and 'secret')",
+	"msg_format":       "removed (WeCom AI Bot WebSocket uses native Markdown streaming)",
+	"base_url":         "removed (use 'ws_url' for WeCom or 'domain' for Feishu)",
+	"allowed_users":    "did you mean 'allow_users'?",
+	"allowed_chats":    "did you mean 'allow_chats'?",
+	"approvers":        "did you mean 'approval_users'?",
+}
+
+func decodeFrontMatterWithUnknowns[T any](raw []byte, extraAllowed map[string]bool) (meta T, body string, hasFM bool, unknownKeys []string, err error) {
+	fmBytes, body, hasFM, err := frontmatter.Parse(raw)
+	if err != nil {
+		return meta, "", false, nil, err
+	}
+	if !hasFM || len(bytes.TrimSpace(fmBytes)) == 0 {
+		return meta, body, hasFM, nil, nil
+	}
+
+	var doc yaml.Node
+	if err := yaml.Unmarshal(fmBytes, &doc); err != nil {
+		return meta, "", true, nil, fmt.Errorf("parse YAML front matter: %w", err)
+	}
+	if err := doc.Decode(&meta); err != nil {
+		return meta, "", true, nil, fmt.Errorf("parse YAML front matter: %w", err)
+	}
+
+	root := &doc
+	if root.Kind == yaml.DocumentNode && len(root.Content) > 0 {
+		root = derefYAMLNode(root.Content[0])
+	}
+	if root != nil && root.Kind == yaml.MappingNode {
+		known := structYAMLKeys(reflect.TypeFor[T]())
+		for i := 0; i+1 < len(root.Content); i += 2 {
+			kNode := derefYAMLNode(root.Content[i])
+			var key string
+			if kNode == nil || kNode.Kind != yaml.ScalarNode || kNode.Decode(&key) != nil {
+				continue
+			}
+			if !known[key] && !extraAllowed[key] {
+				unknownKeys = append(unknownKeys, key)
+			}
+		}
+		unknownKeys = dedupeStrings(unknownKeys)
+		slices.Sort(unknownKeys)
+	}
+	return meta, body, true, unknownKeys, nil
+}
+
+func structYAMLKeys(t reflect.Type) map[string]bool {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	keys := make(map[string]bool)
+	if t.Kind() != reflect.Struct {
+		return keys
+	}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		tag := f.Tag.Get("yaml")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = strings.ToLower(f.Name)
+		}
+		keys[name] = true
+	}
+	return keys
+}
+
+func appendUnknownKeyDiagnostics(reg *Registry, kind, owner, file string, unknownKeys []string, extraHints map[string]string) {
+	for _, k := range unknownKeys {
+		hint := ""
+		if extraHints != nil {
+			hint = extraHints[k]
+		}
+		if hint == "" {
+			hint = commonFieldHints[k]
+		}
+		msg := fmt.Sprintf("%s %q has unknown front matter field %q", kind, owner, k)
+		if hint != "" {
+			msg += " — " + hint
+		}
+		reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
+			Severity: "warning",
+			File:     file,
+			Message:  msg,
+		})
+	}
 }
