@@ -430,7 +430,6 @@ description: Feishu office bot
 app_id: ${FS_APP_ID}
 app_secret: ${FS_APP_SECRET}
 agent: default
-group_agent: group
 approval: ask
 group_approval: readonly
 group_policy: mention
@@ -439,6 +438,15 @@ approval_users: ["ou_admin"]
 ---
 Keep answers crisp for Feishu cards.
 `)
+	writeFile(t, filepath.Join(root, "channels", "feishu-2.md"), `---
+type: feishu
+description: Feishu group specialist bot
+app_id: cli_second_bot
+app_secret: ${FS_APP_SECRET}
+agent: group
+---
+Second Feishu bot bound to group agent.
+`)
 	writeFile(t, filepath.Join(root, "channels", "corp", "wecom.md"), `---
 type: wecom
 corp_id: ${WC_CORP_ID}
@@ -446,6 +454,7 @@ corp_secret: ${WC_CORP_SECRET}
 agent_id: ${WC_AGENT_ID}
 token: ${WC_TOKEN}
 encoding_aes_key: ${WC_AES}
+agent: default
 msg_format: text
 ---
 Keep answers plain for WeCom.
@@ -465,16 +474,16 @@ auth_token: ${HTTP_TOK}
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if len(reg.Channels) != 3 {
-		t.Fatalf("expected 3 channels, got %d (%v)", len(reg.Channels), reg.ChannelNames())
+	if len(reg.Channels) != 4 {
+		t.Fatalf("expected 4 channels, got %d (%v)", len(reg.Channels), reg.ChannelNames())
 	}
 
 	fs := reg.Channels["feishu"]
 	if fs == nil || fs.Type != ChannelTypeFeishu || fs.AppID != "cli_test_id" || fs.AppSecret != "fs_secret_val" {
 		t.Fatalf("unexpected feishu channel: %+v", fs)
 	}
-	if fs.EffectiveAgent(false) != "default" || fs.EffectiveAgent(true) != "group" {
-		t.Fatalf("unexpected effective agents: dm=%q group=%q", fs.EffectiveAgent(false), fs.EffectiveAgent(true))
+	if fs.EffectiveAgent() != "default" || reg.Channels["feishu-2"].EffectiveAgent() != "group" {
+		t.Fatalf("unexpected effective agents: fs=%q fs2=%q", fs.EffectiveAgent(), reg.Channels["feishu-2"].EffectiveAgent())
 	}
 	if fs.EffectiveApproval(false) != ChannelApprovalAsk || fs.EffectiveApproval(true) != ChannelApprovalReadOnly {
 		t.Fatalf("unexpected approvals: dm=%q group=%q", fs.EffectiveApproval(false), fs.EffectiveApproval(true))

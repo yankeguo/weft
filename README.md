@@ -26,8 +26,9 @@ Every model endpoint, agent persona, thinking policy, multimodal capability, ski
 ├── agents/               # Agent definitions (<name>.md; strongly bound to a model)
 ├── skills/               # Agent Skills (<name>/SKILL.md + companion files)
 ├── mcp_servers/          # MCP server definitions (<name>.md; stdio, sse, streamable-http)
-├── channels/             # IM & HTTP channel definitions (<name>.md; feishu, wecom, http)
+├── channels/             # IM & HTTP channel definitions (<name>.md; 1 channel = 1 bound agent)
 └── data/                 # Runtime state (mount a single Volume here in containers)
+    ├── channels/<name>/  # Per-channel persistent state (threads.json, dedup.json, approvals.json)
     └── users/<user>/
         ├── workspace/    # Working directory switched into automatically at startup
         └── sessions/<id>/{session.jsonl, assets/}

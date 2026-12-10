@@ -78,6 +78,10 @@ func (d *Driver) OnSessionReset(sessionKey string) {
 	d.broker.ClearSession(sessionKey)
 }
 
+func (d *Driver) AttachStateStore(st *channel.StateStore) {
+	d.broker.AttachStateStore(st)
+}
+
 func (d *Driver) NewResponder(_ context.Context, inbound channel.InboundMessage) (channel.TurnResponder, error) {
 	return &wecomResponder{
 		driver:  d,

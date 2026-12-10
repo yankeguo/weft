@@ -680,7 +680,7 @@ func (a *App) cmdChannels(base commonFlags, args []string) error {
 		rows := make([][]string, 0, len(names))
 		for _, n := range names {
 			ch := reg.Channels[n]
-			agentLabel := ch.EffectiveAgent(false)
+			agentLabel := ch.EffectiveAgent()
 			if agentLabel == "" {
 				agentLabel = "(default)"
 			}
@@ -705,7 +705,7 @@ func (a *App) cmdChannels(base commonFlags, args []string) error {
 		if !ok {
 			return fmt.Errorf("channel %q not found", fs.Arg(1))
 		}
-		a.printChannelDetail(ch)
+		a.printChannelDetail(reg.RootDir, ch)
 		return nil
 
 	default:
@@ -713,15 +713,18 @@ func (a *App) cmdChannels(base commonFlags, args []string) error {
 	}
 }
 
-func (a *App) printChannelDetail(ch *config.ChannelConfig) {
+func (a *App) printChannelDetail(rootDir string, ch *config.ChannelConfig) {
 	fmt.Fprintf(a.Stdout, "Name:          %s\n", ch.Name)
 	fmt.Fprintf(a.Stdout, "Enabled:       %v\n", ch.Enabled)
 	fmt.Fprintf(a.Stdout, "Type:          %s\n", ch.Type)
 	fmt.Fprintf(a.Stdout, "Source:        %s\n", ch.SourcePath)
+	if stateDir, err := channel.ChannelStateDir(rootDir, ch.Name); err == nil {
+		fmt.Fprintf(a.Stdout, "State Dir:     %s\n", config.RelDisplayPath(rootDir, stateDir))
+	}
 	if ch.Description != "" {
 		fmt.Fprintf(a.Stdout, "Description:   %s\n", ch.Description)
 	}
-	fmt.Fprintf(a.Stdout, "Agent:         dm=%s group=%s\n", emptyOrDefault(ch.EffectiveAgent(false), "(default)"), emptyOrDefault(ch.EffectiveAgent(true), "(default)"))
+	fmt.Fprintf(a.Stdout, "Agent:         %s\n", emptyOrDefault(ch.EffectiveAgent(), "(default)"))
 	fmt.Fprintf(a.Stdout, "Approval:      dm=%s group=%s (timeout=%s)\n", ch.EffectiveApproval(false), ch.EffectiveApproval(true), ch.EffectiveApprovalTimeout())
 	fmt.Fprintf(a.Stdout, "Group Policy:  %s (session_scope=%s)\n", ch.EffectiveGroupPolicy(), ch.EffectiveSessionScope())
 	fmt.Fprintf(a.Stdout, "Streaming:     %v\n", ch.Streaming)

@@ -43,10 +43,12 @@ type activeRun struct {
 }
 
 // Runtime coordinates multiple built-in channel Drivers, shared HTTP routing,
-// per-user/group isolation, thread-to-session bindings, slash commands, and MCP pooling.
+// per-user/group isolation, channel state persistence (./data/channels/<name>/),
+// built-in slash commands, and MCP pooling.
 type Runtime struct {
 	reg           *config.Registry
 	drivers       map[string]Driver
+	states        map[string]*StateStore // channel name -> ./data/channels/<name>/
 	driverOrder   []string
 	store         *session.Store
 	mcpMgr        *mcp.Manager
@@ -59,13 +61,13 @@ type Runtime struct {
 	threadLocks map[string]*sync.Mutex // user\x00channel\x00threadKey -> lock
 	activeByKey map[string]*activeRun  // user\x00channel\x00threadKey -> current running turn
 	activeByID  map[string]*activeRun  // runID -> current running turn
-	dedup       map[string]time.Time   // channel\x00msgID -> seenAt
 	httpSrv     *http.Server
 	httpAddr    string
 	wg          sync.WaitGroup
 }
 
-// NewRuntime initializes a channel Runtime ready to Start.
+// NewRuntime initializes a channel Runtime ready to Start and opens per-channel
+// persistent StateStores under <rootDir>/data/channels/<channel-name>/.
 func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	if opts.Registry == nil {
 		return nil, errors.New("config registry is required")
@@ -84,6 +86,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	rt := &Runtime{
 		reg:           opts.Registry,
 		drivers:       make(map[string]Driver, len(opts.Drivers)),
+		states:        make(map[string]*StateStore, len(opts.Drivers)),
 		store:         store,
 		mcpMgr:        mcpMgr,
 		runner:        runner,
@@ -93,16 +96,28 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		threadLocks:   make(map[string]*sync.Mutex),
 		activeByKey:   make(map[string]*activeRun),
 		activeByID:    make(map[string]*activeRun),
-		dedup:         make(map[string]time.Time),
 	}
 	for _, d := range opts.Drivers {
 		if d == nil {
 			continue
 		}
+		st, err := OpenStateStore(opts.Registry.RootDir, d.Name())
+		if err != nil {
+			return nil, fmt.Errorf("open channel state store for %q: %w", d.Name(), err)
+		}
+		if sa, ok := d.(StateStoreAware); ok {
+			sa.AttachStateStore(st)
+		}
 		rt.drivers[d.Name()] = d
+		rt.states[d.Name()] = st
 		rt.driverOrder = append(rt.driverOrder, d.Name())
 	}
 	return rt, nil
+}
+
+// StateStoreFor returns the persistent StateStore for channelName under ./data/channels/<name>/.
+func (rt *Runtime) StateStoreFor(channelName string) *StateStore {
+	return rt.states[channelName]
 }
 
 // Store returns the Runtime's session store (used by HTTP channel helpers).
@@ -187,6 +202,7 @@ func (rt *Runtime) Start(ctx context.Context) error {
 		srv := &http.Server{
 			Handler:           mux,
 			ReadHeaderTimeout: 15 * time.Second,
+			BaseContext:       func(net.Listener) context.Context { return runCtx },
 		}
 		rt.mu.Lock()
 		rt.httpSrv = srv
@@ -220,7 +236,10 @@ func (rt *Runtime) Start(ctx context.Context) error {
 		cancel()
 	}
 
-	// Graceful shutdown: stop HTTP listener, close drivers, drain turns, close MCP pools.
+	// Graceful shutdown: cancel in-flight request/driver contexts first so active SSE
+	// streams unwind promptly, then shut down the HTTP listener, close drivers, drain
+	// background turns, and close MCP connection pools.
+	cancel()
 	rt.mu.Lock()
 	srv := rt.httpSrv
 	rt.mu.Unlock()
@@ -232,7 +251,6 @@ func (rt *Runtime) Start(ctx context.Context) error {
 	for _, name := range rt.driverOrder {
 		_ = rt.drivers[name].Close()
 	}
-	cancel()
 	rt.wg.Wait()
 	_ = rt.mcpMgr.Close()
 	return firstErr
@@ -263,9 +281,10 @@ func (rt *Runtime) HandleMessage(ctx context.Context, msg InboundMessage) {
 		return
 	}
 	cfg := drv.Config()
+	chState := rt.states[cfg.Name]
 
-	// 1. Deduplication for callback retries.
-	if msg.MessageID != "" && !rt.markSeen(msg.ChannelName, msg.MessageID) {
+	// 1. Persistent deduplication for callback retries (stored in ./data/channels/<name>/dedup.json).
+	if msg.MessageID != "" && chState != nil && !chState.MarkSeen(msg.MessageID, defaultDedupTTL) {
 		return
 	}
 
@@ -330,11 +349,8 @@ func (rt *Runtime) HandleMessage(ctx context.Context, msg InboundMessage) {
 		return
 	}
 
-	defaultAgentName := cfg.EffectiveAgent(msg.IsGroup)
-	if msg.AgentOverride != "" {
-		defaultAgentName = msg.AgentOverride
-	}
-	ag, err := rt.reg.ResolveAgent(defaultAgentName)
+	// Strictly bind this channel to its single configured agent (1 channel = 1 agent).
+	ag, err := rt.reg.ResolveAgent(cfg.EffectiveAgent())
 	if err != nil {
 		_ = resp.Finish(ctx, "", err)
 		return
@@ -347,27 +363,21 @@ func (rt *Runtime) HandleMessage(ctx context.Context, msg InboundMessage) {
 
 	// 6. Handle built-in slash commands before invoking the LLM.
 	if strings.HasPrefix(trimmed, "/") && len(msg.Attachments) == 0 {
-		if handled, reply, cmdErr := rt.handleSlashCommand(drv, uctx, cfg, threadKey, lockKey, trimmed, ag, model); handled {
+		if handled, reply, cmdErr := rt.handleSlashCommand(drv, chState, uctx, cfg, msg.ChatID, msg.IsGroup, threadKey, lockKey, trimmed, ag, model); handled {
 			_ = resp.Finish(ctx, reply, cmdErr)
 			return
 		}
 	}
 
-	// 7. Resolve or create thread-bound session.
-	sess, _, err := rt.store.ResolveOrCreateThread(uctx, cfg.Name, threadKey, ag.Name, model.Name)
+	// 7. Resolve or create thread-bound session persisted in ./data/channels/<name>/threads.json.
+	sess, err := rt.resolveOrCreateChannelSession(chState, uctx, cfg, msg.ChatID, msg.IsGroup, threadKey, ag.Name, model.Name)
 	if err != nil {
 		_ = resp.Finish(ctx, "", fmt.Errorf("resolve session: %w", err))
 		return
 	}
-
-	// Honor previously switched session agent unless an explicit per-request override was given.
-	if msg.AgentOverride == "" && sess.Meta.Agent != "" && sess.Meta.Agent != ag.Name {
-		if restored, rerr := rt.reg.ResolveAgent(sess.Meta.Agent); rerr == nil {
-			if rm, merr := rt.reg.ResolveModel(restored); merr == nil {
-				ag = restored
-				model = rm
-			}
-		}
+	// If the channel's configured agent changed across restarts, enforce the channel's bound agent.
+	if sess.Meta.Agent != ag.Name || sess.Meta.Model != model.Name {
+		_ = rt.store.AppendAgentSwitch(sess, ag.Name, model.Name)
 	}
 
 	// 8. Stage inbound attachments safely via sandbox.FS.
@@ -499,62 +509,164 @@ func (rt *Runtime) HandleMessage(ctx context.Context, msg InboundMessage) {
 	}
 }
 
-func (rt *Runtime) handleSlashCommand(
-	drv Driver,
+func (rt *Runtime) resolveOrCreateChannelSession(
+	chState *StateStore,
 	uctx *session.UserContext,
 	cfg *config.ChannelConfig,
+	chatID string,
+	isGroup bool,
+	threadKey, agentName, modelName string,
+) (*session.Session, error) {
+	stateKey := uctx.User + "\x00" + threadKey
+	if chState != nil {
+		if binding, ok := chState.GetThread(stateKey); ok && binding.User == uctx.User {
+			if sess, err := rt.store.Load(uctx.User, binding.SessionID); err == nil {
+				return sess, nil
+			}
+		}
+	}
+	sess, err := rt.store.Create(uctx, session.Meta{
+		Channel:   cfg.Name,
+		ThreadKey: threadKey,
+		Agent:     agentName,
+		Model:     modelName,
+		WorkDir:   uctx.WorkDir,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if chState != nil {
+		if err := chState.SetThread(stateKey, ThreadBinding{
+			User:      uctx.User,
+			SessionID: sess.Meta.ID,
+			ChatID:    chatID,
+			IsGroup:   isGroup,
+			UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return sess, nil
+}
+
+// ResetChannelThread starts a fresh session for (channelName, userKey, threadKey),
+// persists the updated binding under ./data/channels/<channelName>/threads.json,
+// closes session-scoped MCP servers, and clears sticky session approvals.
+func (rt *Runtime) ResetChannelThread(channelName, userKey, threadKey string) (*session.Session, *config.AgentConfig, *config.ModelConfig, error) {
+	drv, ok := rt.drivers[channelName]
+	if !ok {
+		return nil, nil, nil, fmt.Errorf("unknown channel %q", channelName)
+	}
+	cfg := drv.Config()
+	chState := rt.states[channelName]
+	if strings.TrimSpace(threadKey) == "" {
+		threadKey = "default"
+	}
+	uctx, err := session.ResolveUserContext(rt.reg.RootDir, userKey)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ag, err := rt.reg.ResolveAgent(cfg.EffectiveAgent())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	model, err := rt.reg.ResolveModel(ag)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	lockKey := uctx.User + "\x00" + cfg.Name + "\x00" + threadKey
+	stateKey := uctx.User + "\x00" + threadKey
+	if chState != nil {
+		if prev, ok := chState.GetThread(stateKey); ok && prev.User == uctx.User {
+			_ = rt.mcpMgr.CloseSession(uctx.User, prev.SessionID)
+		}
+	}
+	if rl, ok := drv.(SessionResetListener); ok {
+		rl.OnSessionReset(lockKey)
+	}
+	sess, err := rt.store.Create(uctx, session.Meta{
+		Channel:   cfg.Name,
+		ThreadKey: threadKey,
+		Agent:     ag.Name,
+		Model:     model.Name,
+		WorkDir:   uctx.WorkDir,
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if chState != nil {
+		if err := chState.SetThread(stateKey, ThreadBinding{
+			User:      uctx.User,
+			SessionID: sess.Meta.ID,
+			UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return sess, ag, model, nil
+}
+
+func (rt *Runtime) handleSlashCommand(
+	drv Driver,
+	chState *StateStore,
+	uctx *session.UserContext,
+	cfg *config.ChannelConfig,
+	chatID string,
+	isGroup bool,
 	threadKey, lockKey, line string,
 	ag *config.AgentConfig,
 	model *config.ModelConfig,
 ) (handled bool, reply string, err error) {
-	cmd, rest, _ := strings.Cut(line, " ")
+	cmd, _, _ := strings.Cut(line, " ")
 	cmd = strings.ToLower(strings.TrimSpace(cmd))
-	rest = strings.TrimSpace(rest)
 
 	switch cmd {
 	case "/new", "/reset", "/clear":
-		if prevID, ok := rt.store.LookupThreadSessionID(uctx, cfg.Name, threadKey); ok {
-			_ = rt.mcpMgr.CloseSession(uctx.User, prevID)
+		stateKey := uctx.User + "\x00" + threadKey
+		if chState != nil {
+			if prev, ok := chState.GetThread(stateKey); ok && prev.User == uctx.User {
+				_ = rt.mcpMgr.CloseSession(uctx.User, prev.SessionID)
+			}
 		}
 		if rl, ok := drv.(SessionResetListener); ok {
 			rl.OnSessionReset(lockKey)
 		}
-		sess, err := rt.store.ResetThread(uctx, cfg.Name, threadKey, ag.Name, model.Name)
+		sess, err := rt.store.Create(uctx, session.Meta{
+			Channel:   cfg.Name,
+			ThreadKey: threadKey,
+			Agent:     ag.Name,
+			Model:     model.Name,
+			WorkDir:   uctx.WorkDir,
+		})
 		if err != nil {
 			return true, "", err
+		}
+		if chState != nil {
+			if err := chState.SetThread(stateKey, ThreadBinding{
+				User:      uctx.User,
+				SessionID: sess.Meta.ID,
+				ChatID:    chatID,
+				IsGroup:   isGroup,
+				UpdatedAt: time.Now().UTC(),
+			}); err != nil {
+				return true, "", err
+			}
 		}
 		return true, fmt.Sprintf("Started a new session (`%s`, agent=`%s`, model=`%s`).", sess.Meta.ID, ag.Name, model.Name), nil
 
 	case "/agent":
-		sess, _, err := rt.store.ResolveOrCreateThread(uctx, cfg.Name, threadKey, ag.Name, model.Name)
-		if err != nil {
-			return true, "", err
-		}
-		if rest == "" {
-			return true, fmt.Sprintf("Active agent: `%s` (model=`%s`)\nAvailable: %s", sess.Meta.Agent, sess.Meta.Model, strings.Join(rt.reg.AgentNames(), ", ")), nil
-		}
-		targetAg, err := rt.reg.ResolveAgent(rest)
-		if err != nil {
-			return true, "", err
-		}
-		targetModel, err := rt.reg.ResolveModel(targetAg)
-		if err != nil {
-			return true, "", err
-		}
-		if err := rt.store.AppendAgentSwitch(sess, targetAg.Name, targetModel.Name); err != nil {
-			return true, "", err
-		}
-		return true, fmt.Sprintf("Switched agent to `%s` (model=`%s`).", targetAg.Name, targetModel.Name), nil
+		return true, fmt.Sprintf("Channel `%s` is bound to agent `%s` (model=`%s`).", cfg.Name, ag.Name, model.Name), nil
 
 	case "/status":
-		sess, _, err := rt.store.ResolveOrCreateThread(uctx, cfg.Name, threadKey, ag.Name, model.Name)
+		sess, err := rt.resolveOrCreateChannelSession(chState, uctx, cfg, chatID, isGroup, threadKey, ag.Name, model.Name)
 		if err != nil {
 			return true, "", err
 		}
 		return true, fmt.Sprintf(
 			"Channel: `%s` (%s)\nUser: `%s`\nSession: `%s` (%d msgs)\nAgent: `%s` · Model: `%s`\nUsage: in=%d out=%d",
 			cfg.Name, cfg.Type, uctx.User, sess.Meta.ID, len(sess.Messages),
-			sess.Meta.Agent, sess.Meta.Model, sess.Usage.InputTokens, sess.Usage.OutputTokens,
+			ag.Name, model.Name, sess.Usage.InputTokens, sess.Usage.OutputTokens,
 		), nil
 
 	case "/help":
@@ -562,8 +674,7 @@ func (rt *Runtime) handleSlashCommand(
 			"Available commands:",
 			"- `/new` (or `/reset`) — Start a fresh conversation session",
 			"- `/stop` — Cancel the currently running response",
-			"- `/agent [name]` — Show or switch active agent",
-			"- `/status` — Show current session, agent, and token usage",
+			"- `/status` — Show current session, bound agent, and token usage",
 			"- `/help` — Show this help message",
 		}, "\n"), nil
 
@@ -648,26 +759,6 @@ func (rt *Runtime) cancelActiveByKey(lockKey string) bool {
 		return false
 	}
 	ar.cancel()
-	return true
-}
-
-func (rt *Runtime) markSeen(channelName, messageID string) bool {
-	key := channelName + "\x00" + messageID
-	now := time.Now()
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if ts, ok := rt.dedup[key]; ok && now.Sub(ts) < 15*time.Minute {
-		return false
-	}
-	if len(rt.dedup) > 4096 {
-		cutoff := now.Add(-15 * time.Minute)
-		for k, ts := range rt.dedup {
-			if ts.Before(cutoff) {
-				delete(rt.dedup, k)
-			}
-		}
-	}
-	rt.dedup[key] = now
 	return true
 }
 

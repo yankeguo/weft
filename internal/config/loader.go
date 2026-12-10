@@ -550,8 +550,6 @@ type rawChannelFrontMatter struct {
 	Enabled         *bool    `yaml:"enabled"`
 	Description     string   `yaml:"description"`
 	Agent           string   `yaml:"agent"`
-	DMAgent         string   `yaml:"dm_agent"`
-	GroupAgent      string   `yaml:"group_agent"`
 	Approval        string   `yaml:"approval"`
 	DMApproval      string   `yaml:"dm_approval"`
 	GroupApproval   string   `yaml:"group_approval"`
@@ -705,8 +703,6 @@ func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, boo
 			Enabled:         enabled,
 			Description:     strings.TrimSpace(fm.Description),
 			Agent:           strings.TrimSpace(fm.Agent),
-			DMAgent:         strings.TrimSpace(fm.DMAgent),
-			GroupAgent:      strings.TrimSpace(fm.GroupAgent),
 			Approval:        strings.ToLower(strings.TrimSpace(fm.Approval)),
 			DMApproval:      strings.ToLower(strings.TrimSpace(fm.DMApproval)),
 			GroupApproval:   strings.ToLower(strings.TrimSpace(fm.GroupApproval)),

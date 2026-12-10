@@ -564,6 +564,7 @@ func TestCLIChannelsAndServeHTTP(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		resp, err := http.Get("http://" + addr + "/healthz")
 		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				ready = true

@@ -26,8 +26,9 @@
 ├── agents/               # 智能体定义（<name>.md，强绑定指定或默认模型）
 ├── skills/               # Agent Skills（<name>/SKILL.md 及附带资源）
 ├── mcp_servers/          # MCP 服务器定义（<name>.md，支持 stdio / sse / streamable-http）
-├── channels/             # IM 与 HTTP 渠道定义（<name>.md，支持 feishu / wecom / http）
+├── channels/             # IM 与 HTTP 渠道定义（<name>.md，强绑定单个 Agent，支持同/多类型多实例）
 └── data/                 # 运行时持久化数据（容器部署仅需挂载此单一 Volume）
+    ├── channels/<name>/  # 各渠道独立持久化状态（threads.json、dedup.json、approvals.json）
     └── users/<user>/
         ├── workspace/    # 启动后自动切入的用户工作目录
         └── sessions/<id>/{session.jsonl, assets/}

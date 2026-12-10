@@ -209,9 +209,9 @@ tools:
 
 ## 5. 渠道定义（`./channels/<name>.md`）
 
-`./channels/` 下去掉 `.md` 后缀的相对路径即渠道名称（支持子目录分组），通过 `weft serve` 启动常驻多用户服务，通过 `weft channels [list|show <name>]` 查看配置。
+`./channels/` 下去掉 `.md` 后缀的相对路径即渠道名称（支持子目录分组）。每个渠道**强绑定单个 Agent**（通过 `agent:` 指定，省略时绑定默认 Agent），同时支持在同一个 `weft serve` 进程中并行运行任意多个同类型或跨类型渠道实例（例如 `./channels/feishu-1.md → agent1`、`./channels/feishu-2.md → agent2`、`./channels/wecom-1.md → agent3`）。
 
-每个渠道驱动按平台真实能力动态注入对应的 `channel__*` 工具，并将格式规范与可选 Markdown 正文注入系统提示词的 `<channel_context>` 段落：
+每个渠道的运行时持久化状态（`threads.json` 线程会话映射、`dedup.json` 消息去重记录、`approvals.json` 会话级工具审批记忆）统一落在 `./data/channels/<channel-name>/`（`0700 root:root`），容器重启后自动恢复。
 
 ### 示例 1：飞书 / Lark（`type: feishu`，WebSocket 长连接）
 
@@ -224,11 +224,9 @@ mode: websocket                  # websocket（默认，免公网域名）| webh
 domain: feishu                   # feishu（默认）| lark | 自定义 http(s)://...
 app_id: ${FEISHU_APP_ID}
 app_secret: ${FEISHU_APP_SECRET}
-agent: default                   # 默认 Agent；可选用 dm_agent / group_agent 区分私聊与群聊
-dm_agent: assistant
-group_agent: group-assistant
+agent: assistant                 # 强绑定的单个 Agent（来自 ./agents/，省略时使用默认 Agent）
 approval: ask                    # ask（交互审批按钮卡片）| auto | readonly
-group_approval: ask
+group_approval: ask              # 可选：群聊独立的审批策略
 group_policy: mention            # mention（默认，群聊仅响应@）| all | disabled
 session_scope: thread            # thread（默认，群聊按话题隔离）| chat
 allow_users: ["*"]

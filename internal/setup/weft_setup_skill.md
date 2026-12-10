@@ -36,8 +36,10 @@ Every `weft` root directory follows a strict, container-friendly layout:
 │   ├── feishu.md                 #   -> Feishu WebSocket long-connection bot + CardKit streaming
 │   ├── wecom.md                  #   -> WeCom self-built app Webhook bot
 │   └── api.md                    #   -> Generic HTTP/SSE channel endpoint
-└── data/                         # Runtime persistent data (single Docker VOLUME mount point).
-    └── users/
+├── data/                         # Runtime persistent data (single Docker VOLUME mount point).
+│   ├── channels/                 # Per-channel persistent state (0700 root:root):
+│   │   └── <channel-name>/       #   threads.json, dedup.json, approvals.json
+│   └── users/
         └── <user>/
             ├── workspace/        # Per-user isolated working directory (CLI defaults to user "cli").
             └── sessions/
@@ -142,11 +144,12 @@ Every `weft` root directory follows a strict, container-friendly layout:
 ## 6. `./channels/<name>.md` Schema
 
 - **Channel name**: relative file path under `channels/` without `.md`. Served by `weft serve`.
+- **1-to-1 Agent binding & multi-instance support**: each channel binds strictly to one Agent (`agent:`), while multiple channels of the same or different types can coexist (e.g., `channels/feishu-1.md` -> `agent1`, `channels/feishu-2.md` -> `agent2`, `channels/wecom-1.md` -> `agent3`). Per-channel runtime state persists in `./data/channels/<name>/` (`threads.json`, `dedup.json`, `approvals.json`).
 - **Front matter** (YAML between `---` fences):
   - `type` (required): `feishu` (alias `lark`) | `wecom` (aliases `wxwork`, `qiwei`) | `http` (aliases `sse`, `api`).
   - `enabled` (bool, default `true`): set `false` to disable without deleting the file.
   - `description` (optional string): summary shown in `weft channels`.
-  - `agent`, `dm_agent`, `group_agent` (optional strings): agent bindings from `./agents/` for DM and group chats (omitting falls back to the default agent).
+  - `agent` (optional string): single strongly bound agent from `./agents/` (omitting falls back to the default agent).
   - `approval`, `dm_approval`, `group_approval` (optional: `ask` | `auto` | `readonly`, default `ask`): tool approval policy for interactive approval cards / HTTP callbacks.
   - `approval_timeout` (optional duration, default `5m`).
   - `group_policy` (optional: `mention` | `all` | `disabled`, default `mention`), `session_scope` (`thread` | `chat`, default `thread`).

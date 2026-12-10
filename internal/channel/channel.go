@@ -52,12 +52,11 @@ type InboundMessage struct {
 	ReceivedAt  time.Time
 
 	// Optional per-request overrides (primarily used by the generic HTTP/SSE channel).
-	AgentOverride        string
-	ThinkingOverride     string
-	ApprovalOverride     string
-	UserOverride         string
-	ExplicitResponder    TurnResponder
-	DriverContext        any
+	ThinkingOverride  string
+	ApprovalOverride  string
+	UserOverride      string
+	ExplicitResponder TurnResponder
+	DriverContext     any
 }
 
 // TurnResponder owns channel-native rendering and lifecycle notifications for a single turn.
@@ -88,6 +87,12 @@ type ToolProvider interface {
 // state (such as sticky tool approvals) which should be cleared on /new or /reset.
 type SessionResetListener interface {
 	OnSessionReset(sessionKey string)
+}
+
+// StateStoreAware is optionally implemented by drivers that persist runtime state
+// (such as sticky approvals or channel-specific cursors) inside ./data/channels/<name>/.
+type StateStoreAware interface {
+	AttachStateStore(st *StateStore)
 }
 
 // Driver is the minimal contract every built-in channel implements.

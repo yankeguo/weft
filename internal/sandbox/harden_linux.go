@@ -187,6 +187,11 @@ func HardenRoot(rootDir string) error {
 	if err := tightenIfExists(filepath.Join(usersDir, uidLockFileName), 0o600, 0, 0); err != nil {
 		return err
 	}
+	// Channel runtime state directory (./data/channels/): strictly root-only (0700 root:root)
+	// so unprivileged user bash processes can never read or tamper with threads/dedup/approvals state.
+	if err := tightenIfExists(filepath.Join(dataDir, "channels"), 0o700, 0, 0); err != nil {
+		return err
+	}
 
 	return nil
 }

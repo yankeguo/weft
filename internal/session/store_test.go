@@ -169,7 +169,7 @@ func TestStoreLifecycleAssetsAndLazyHydration(t *testing.T) {
 	}
 }
 
-func TestSanitizeUserKeyAndThreadBinding(t *testing.T) {
+func TestSanitizeUserKey(t *testing.T) {
 	k1 := SanitizeUserKey("feishu", "ou_12345")
 	if k1 != "feishu_ou_12345" || ValidateUser(k1) != nil {
 		t.Fatalf("unexpected clean key: %q", k1)
@@ -185,39 +185,5 @@ func TestSanitizeUserKeyAndThreadBinding(t *testing.T) {
 	long := SanitizeUserKey("feishu", string(bytes.Repeat([]byte("a"), 200)))
 	if len(long) > 128 || ValidateUser(long) != nil {
 		t.Fatalf("long sanitized key invalid (len=%d): %q", len(long), long)
-	}
-
-	root := t.TempDir()
-	uctx, err := ResolveUserContext(root, k1)
-	if err != nil {
-		t.Fatalf("ResolveUserContext: %v", err)
-	}
-	store := NewStore(root)
-
-	s1, created, err := store.ResolveOrCreateThread(uctx, "feishu", "thread-1", "default", "claude")
-	if err != nil || !created {
-		t.Fatalf("ResolveOrCreateThread first = (%v, %v, %v)", s1, created, err)
-	}
-	if s1.Meta.Channel != "feishu" || s1.Meta.ThreadKey != "thread-1" {
-		t.Fatalf("unexpected meta: %+v", s1.Meta)
-	}
-
-	s2, created, err := store.ResolveOrCreateThread(uctx, "feishu", "thread-1", "default", "claude")
-	if err != nil || created || s2.Meta.ID != s1.Meta.ID {
-		t.Fatalf("ResolveOrCreateThread second = (%v, %v, %v), want existing %s", s2, created, err, s1.Meta.ID)
-	}
-
-	s3, err := store.ResetThread(uctx, "feishu", "thread-1", "reviewer", "claude")
-	if err != nil || s3.Meta.ID == s1.Meta.ID {
-		t.Fatalf("ResetThread = (%v, %v), want fresh session", s3, err)
-	}
-	if id, ok := store.LookupThreadSessionID(uctx, "feishu", "thread-1"); !ok || id != s3.Meta.ID {
-		t.Fatalf("LookupThreadSessionID = (%q, %v), want %q", id, ok, s3.Meta.ID)
-	}
-
-	// Old session remains preserved on disk for auditability.
-	sums, err := store.List(uctx.User)
-	if err != nil || len(sums) != 2 {
-		t.Fatalf("expected 2 persisted sessions after reset, got %d (err=%v)", len(sums), err)
 	}
 }

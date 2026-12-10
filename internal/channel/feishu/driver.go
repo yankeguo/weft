@@ -92,6 +92,10 @@ func (d *Driver) OnSessionReset(sessionKey string) {
 	d.broker.ClearSession(sessionKey)
 }
 
+func (d *Driver) AttachStateStore(st *channel.StateStore) {
+	d.broker.AttachStateStore(st)
+}
+
 func (d *Driver) NewResponder(ctx context.Context, inbound channel.InboundMessage) (channel.TurnResponder, error) {
 	r := &feishuResponder{
 		driver:  d,

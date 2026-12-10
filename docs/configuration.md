@@ -209,9 +209,9 @@ Use GitHub MCP tools for repository, issue, and pull-request lookups.
 
 ## 5. Channels (`./channels/<name>.md`)
 
-The relative file path under `./channels/` without `.md` becomes the channel name. Configured channels are served by `weft serve` and inspected with `weft channels [list|show <name>]`.
+The relative file path under `./channels/` without `.md` becomes the channel name. Each channel is **strictly bound to a single Agent** via `agent:` (falling back to the default agent when omitted), and you may run any number of channels of the same or different types side by side in a single `weft serve` process (e.g., `./channels/feishu-1.md` → `agent1`, `./channels/feishu-2.md` → `agent2`, `./channels/wecom-1.md` → `agent3`).
 
-Each channel driver exposes only the capabilities and dynamic `channel__*` tools its platform natively supports, while injecting its formatting rules and the optional Markdown body into `<channel_context>`:
+Each channel stores its runtime persistent state (thread-to-session bindings, message deduplication cache, and sticky session tool approvals) under `./data/channels/<channel-name>/` (`0700 root:root`), surviving container restarts cleanly.
 
 ### Example 1: Feishu / Lark (`type: feishu`, WebSocket Long Connection)
 
@@ -224,11 +224,9 @@ mode: websocket                  # websocket (default, no public domain needed) 
 domain: feishu                   # feishu (default) | lark | custom http(s)://...
 app_id: ${FEISHU_APP_ID}
 app_secret: ${FEISHU_APP_SECRET}
-agent: default                   # Default agent; optionally override with dm_agent / group_agent
-dm_agent: assistant
-group_agent: group-assistant
+agent: assistant                 # Strongly bound agent from ./agents/ (omit for default agent)
 approval: ask                    # ask (interactive approval card) | auto | readonly
-group_approval: ask
+group_approval: ask              # Optional separate approval policy for group chats
 group_policy: mention            # mention (default) | all | disabled
 session_scope: thread            # thread (default) | chat
 allow_users: ["*"]

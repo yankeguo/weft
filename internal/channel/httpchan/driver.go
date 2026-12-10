@@ -80,6 +80,10 @@ func (d *Driver) OnSessionReset(sessionKey string) {
 	d.broker.ClearSession(sessionKey)
 }
 
+func (d *Driver) AttachStateStore(st *channel.StateStore) {
+	d.broker.AttachStateStore(st)
+}
+
 // ToolsForTurn exposes channel__send_file and channel__send_image which emit file_delivered events.
 func (d *Driver) ToolsForTurn(_ channel.InboundMessage, resp channel.TurnResponder) []tools.Tool {
 	hr, ok := resp.(fileEventEmitter)
@@ -126,7 +130,6 @@ type turnRequestBody struct {
 	ChatID    string `json:"chat_id"`
 	IsGroup   bool   `json:"is_group"`
 	Text      string `json:"text"`
-	Agent     string `json:"agent"`
 	Thinking  string `json:"thinking"`
 	Approval  string `json:"approval"`
 	Stream    *bool  `json:"stream"`
@@ -205,7 +208,6 @@ func (d *Driver) handleTurns(w http.ResponseWriter, r *http.Request) {
 		Text:             body.Text,
 		Attachments:      attachments,
 		ReceivedAt:       time.Now().UTC(),
-		AgentOverride:    body.Agent,
 		ThinkingOverride: body.Thinking,
 		ApprovalOverride: body.Approval,
 	}
@@ -439,7 +441,6 @@ func (d *Driver) handleResetThread(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		User      string `json:"user"`
 		ThreadKey string `json:"thread_key"`
-		Agent     string `json:"agent"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
@@ -449,31 +450,11 @@ func (d *Driver) handleResetThread(w http.ResponseWriter, r *http.Request) {
 	if body.User == "" {
 		userKey = session.SanitizeUserKey("http_user")
 	}
-	threadKey := strings.TrimSpace(body.ThreadKey)
-	if threadKey == "" {
-		threadKey = "default"
-	}
-	uctx, err := session.ResolveUserContext(rt.Registry().RootDir, userKey)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	ag, err := rt.Registry().ResolveAgent(body.Agent)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	m, err := rt.Registry().ResolveModel(ag)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	sess, err := rt.Store().ResetThread(uctx, d.cfg.Name, threadKey, ag.Name, m.Name)
+	sess, ag, m, err := rt.ResetChannelThread(d.cfg.Name, userKey, body.ThreadKey)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	d.broker.ClearSession(userKey + "\x00" + d.cfg.Name + "\x00" + threadKey)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":       userKey,
 		"session_id": sess.Meta.ID,

@@ -81,6 +81,11 @@ func (d *mockDriver) OnSessionReset(sessionKey string) {
 		d.broker.ClearSession(sessionKey)
 	}
 }
+func (d *mockDriver) AttachStateStore(st *StateStore) {
+	if d.broker != nil {
+		d.broker.AttachStateStore(st)
+	}
+}
 
 func (d *mockDriver) lastResponder() *mockResponder {
 	d.mu.Lock()
@@ -141,7 +146,7 @@ func (r *stubReactor) React(_ context.Context, _ string, emoji string) error {
 	return nil
 }
 
-func TestAsymmetricCapabilitiesAndGroupIsolation(t *testing.T) {
+func TestAsymmetricCapabilitiesAndMultiChannelBindings(t *testing.T) {
 	root := t.TempDir()
 	reg := &config.Registry{
 		RootDir: root,
@@ -149,8 +154,9 @@ func TestAsymmetricCapabilitiesAndGroupIsolation(t *testing.T) {
 			"m1": {Name: "m1", Provider: config.ProviderOpenAI, Tools: true, Default: true},
 		},
 		Agents: map[string]*config.AgentConfig{
-			"dm":    {Name: "dm", Model: "m1", MaxTurns: 5},
-			"group": {Name: "group", Model: "m1", MaxTurns: 5},
+			"agent1": {Name: "agent1", Model: "m1", MaxTurns: 5},
+			"agent2": {Name: "agent2", Model: "m1", MaxTurns: 5},
+			"agent3": {Name: "agent3", Model: "m1", MaxTurns: 5},
 		},
 		Skills:     map[string]*config.SkillConfig{},
 		MCPServers: map[string]*config.MCPServerConfig{},
@@ -161,13 +167,13 @@ func TestAsymmetricCapabilitiesAndGroupIsolation(t *testing.T) {
 	thinSender := &stubFileSender{}
 	reactor := &stubReactor{}
 
-	richDrv := &mockDriver{
+	// Two Feishu bots bound to agent1 & agent2 + one WeCom bot bound to agent3 in the same Runtime!
+	feishu1 := &mockDriver{
 		cfg: &config.ChannelConfig{
-			Name:         "feishu",
+			Name:         "feishu-1",
 			Type:         config.ChannelTypeFeishu,
 			Enabled:      true,
-			DMAgent:      "dm",
-			GroupAgent:   "group",
+			Agent:        "agent1",
 			GroupPolicy:  config.GroupPolicyMention,
 			Instructions: "Use rich cards when helpful.",
 		},
@@ -182,12 +188,27 @@ func TestAsymmetricCapabilitiesAndGroupIsolation(t *testing.T) {
 		},
 	}
 
-	thinDrv := &mockDriver{
+	feishu2 := &mockDriver{
 		cfg: &config.ChannelConfig{
-			Name:         "wecom",
+			Name:         "feishu-2",
+			Type:         config.ChannelTypeFeishu,
+			Enabled:      true,
+			Agent:        "agent2",
+			GroupPolicy:  config.GroupPolicyMention,
+			Instructions: "Second Feishu bot.",
+		},
+		caps: Capabilities{Streaming: true, RichCards: true, FileUpload: true, HistoryRead: true, Reactions: true},
+		toolsFn: func(in InboundMessage, _ TurnResponder) []tools.Tool {
+			return BuildCommonTools(CommonToolHandlers{FileSender: richSender, HistoryReader: stubHistoryReader{}})
+		},
+	}
+
+	wecom1 := &mockDriver{
+		cfg: &config.ChannelConfig{
+			Name:         "wecom-1",
 			Type:         config.ChannelTypeWeCom,
 			Enabled:      true,
-			Agent:        "dm",
+			Agent:        "agent3",
 			Instructions: "Keep text brief.",
 		},
 		caps: Capabilities{FileUpload: true, MarkdownDialect: "WeCom basic markdown", MaxMessageBytes: 2000},
@@ -200,12 +221,11 @@ func TestAsymmetricCapabilitiesAndGroupIsolation(t *testing.T) {
 	captured := map[string]struct {
 		prompt string
 		tools  []string
-		user   string
 	}{}
 
 	rt, err := NewRuntime(RuntimeOptions{
 		Registry:      reg,
-		Drivers:       []Driver{richDrv, thinDrv},
+		Drivers:       []Driver{feishu1, feishu2, wecom1},
 		IsolationMode: sandbox.ModeOff,
 		ProviderFactory: func(*config.ModelConfig) (llm.Provider, error) {
 			return &fakeLLM{fn: func(_ context.Context, req *llm.GenerateRequest) (*llm.Response, error) {
@@ -218,7 +238,6 @@ func TestAsymmetricCapabilitiesAndGroupIsolation(t *testing.T) {
 				captured[key] = struct {
 					prompt string
 					tools  []string
-					user   string
 				}{prompt: req.SystemPrompt, tools: names}
 				mu.Unlock()
 				return &llm.Response{
@@ -232,9 +251,9 @@ func TestAsymmetricCapabilitiesAndGroupIsolation(t *testing.T) {
 		t.Fatalf("NewRuntime: %v", err)
 	}
 
-	// 1. Rich channel DM gets send_file + read_history + react.
+	// 1. Feishu bot 1 DM -> agent1, gets send_file + read_history + react.
 	rt.HandleMessage(context.Background(), InboundMessage{
-		ChannelName: "feishu",
+		ChannelName: "feishu-1",
 		ChannelType: config.ChannelTypeFeishu,
 		MessageID:   "m1",
 		ChatID:      "c1",
@@ -243,25 +262,16 @@ func TestAsymmetricCapabilitiesAndGroupIsolation(t *testing.T) {
 	})
 	// Duplicate MessageID must be ignored.
 	rt.HandleMessage(context.Background(), InboundMessage{
-		ChannelName: "feishu",
+		ChannelName: "feishu-1",
 		ChannelType: config.ChannelTypeFeishu,
 		MessageID:   "m1",
 		ChatID:      "c1",
 		SenderID:    "ou_alice",
 		Text:        "rich-dm-dup",
 	})
-	// 2. Thin channel DM gets ONLY send_file (no read_history, no react).
+	// 2. Feishu bot 2 group WITH mention -> agent2 & isolated feishu-2_chat_oc_team user.
 	rt.HandleMessage(context.Background(), InboundMessage{
-		ChannelName: "wecom",
-		ChannelType: config.ChannelTypeWeCom,
-		MessageID:   "w1",
-		ChatID:      "wc1",
-		SenderID:    "emp_alice",
-		Text:        "thin-dm",
-	})
-	// 3. Group message without mention ignored under group_policy: mention.
-	rt.HandleMessage(context.Background(), InboundMessage{
-		ChannelName:  "feishu",
+		ChannelName:  "feishu-2",
 		ChannelType:  config.ChannelTypeFeishu,
 		MessageID:    "g1",
 		ChatID:       "oc_team",
@@ -270,9 +280,8 @@ func TestAsymmetricCapabilitiesAndGroupIsolation(t *testing.T) {
 		MentionedBot: false,
 		Text:         "ignored-group",
 	})
-	// 4. Group message WITH mention routes to group agent & group sandbox user.
 	rt.HandleMessage(context.Background(), InboundMessage{
-		ChannelName:  "feishu",
+		ChannelName:  "feishu-2",
 		ChannelType:  config.ChannelTypeFeishu,
 		MessageID:    "g2",
 		ChatID:       "oc_team",
@@ -281,6 +290,15 @@ func TestAsymmetricCapabilitiesAndGroupIsolation(t *testing.T) {
 		IsGroup:      true,
 		MentionedBot: true,
 		Text:         "group-hello",
+	})
+	// 3. WeCom bot 1 DM -> agent3, gets ONLY send_file (no read_history, no react).
+	rt.HandleMessage(context.Background(), InboundMessage{
+		ChannelName: "wecom-1",
+		ChannelType: config.ChannelTypeWeCom,
+		MessageID:   "w1",
+		ChatID:      "wc1",
+		SenderID:    "emp_alice",
+		Text:        "thin-dm",
 	})
 
 	mu.Lock()
@@ -295,35 +313,49 @@ func TestAsymmetricCapabilitiesAndGroupIsolation(t *testing.T) {
 	richRec := captured["rich-dm"]
 	for _, want := range []string{"channel__send_file", "channel__read_history", "channel__react"} {
 		if !slices.Contains(richRec.tools, want) {
-			t.Fatalf("rich channel missing tool %q (got %v)", want, richRec.tools)
+			t.Fatalf("feishu-1 missing tool %q (got %v)", want, richRec.tools)
 		}
 	}
-	if !strings.Contains(richRec.prompt, "Use rich cards when helpful.") || !strings.Contains(richRec.prompt, "Active Agent: dm") {
-		t.Fatalf("unexpected rich prompt:\n%s", richRec.prompt)
+	if !strings.Contains(richRec.prompt, "Use rich cards when helpful.") || !strings.Contains(richRec.prompt, "Active Agent: agent1") {
+		t.Fatalf("unexpected feishu-1 prompt:\n%s", richRec.prompt)
 	}
 
-	thinRec := captured["thin-dm"]
-	if !slices.Contains(thinRec.tools, "channel__send_file") {
-		t.Fatalf("thin channel should have channel__send_file")
-	}
-	for _, forbidden := range []string{"channel__read_history", "channel__react"} {
-		if slices.Contains(thinRec.tools, forbidden) {
-			t.Fatalf("thin channel must NOT expose %q (got %v)", forbidden, thinRec.tools)
-		}
-	}
-	if !strings.Contains(thinRec.prompt, "Message Limit: ~2000 bytes") {
-		t.Fatalf("thin channel prompt missing size limit:\n%s", thinRec.prompt)
-	}
-
-	// Verify group routed to group agent and isolated workspace directory data/users/feishu_chat_oc_team.
 	var groupPrompt string
 	for k, v := range captured {
 		if strings.Contains(k, "group-hello") {
 			groupPrompt = v.prompt
 		}
 	}
-	if !strings.Contains(groupPrompt, "Active Agent: group") || !strings.Contains(groupPrompt, "User: feishu_chat_oc_team") {
-		t.Fatalf("group message did not isolate to group user/agent:\n%s", groupPrompt)
+	if !strings.Contains(groupPrompt, "Active Agent: agent2") || !strings.Contains(groupPrompt, "User: feishu-2_chat_oc_team") {
+		t.Fatalf("feishu-2 group did not bind agent2 & isolated group user:\n%s", groupPrompt)
+	}
+
+	thinRec := captured["thin-dm"]
+	if !slices.Contains(thinRec.tools, "channel__send_file") {
+		t.Fatalf("wecom-1 should have channel__send_file")
+	}
+	for _, forbidden := range []string{"channel__read_history", "channel__react"} {
+		if slices.Contains(thinRec.tools, forbidden) {
+			t.Fatalf("wecom-1 must NOT expose %q (got %v)", forbidden, thinRec.tools)
+		}
+	}
+	if !strings.Contains(thinRec.prompt, "Active Agent: agent3") || !strings.Contains(thinRec.prompt, "Message Limit: ~2000 bytes") {
+		t.Fatalf("unexpected wecom-1 prompt:\n%s", thinRec.prompt)
+	}
+
+	// Verify per-channel persistent state files live cleanly under ./data/channels/<channel>/
+	for _, chName := range []string{"feishu-1", "feishu-2", "wecom-1"} {
+		for _, fname := range []string{"threads.json", "dedup.json"} {
+			p := filepath.Join(root, "data", "channels", chName, fname)
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("expected persisted channel state file %s: %v", p, err)
+			}
+		}
+	}
+	// User sessions dir must remain clean (no .threads.json under users/).
+	legacyPath := filepath.Join(root, "data", "users", "feishu-1_ou_alice", "sessions", ".threads.json")
+	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		t.Fatalf("legacy .threads.json should not exist under data/users/: %s", legacyPath)
 	}
 }
 
@@ -373,11 +405,11 @@ func TestSlashCommandsStopAndInboundStaging(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// /agent alt switches active agent for this thread.
+	// /agent is read-only and reports the channel's strictly bound agent.
 	rt.HandleMessage(context.Background(), InboundMessage{
 		ChannelName: "feishu", ChatID: "c1", SenderID: "u1", MessageID: "cmd1", Text: "/agent alt",
 	})
-	if got := drv.lastResponder().finalText; !strings.Contains(got, "Switched agent to `alt`") {
+	if got := drv.lastResponder().finalText; !strings.Contains(got, "bound to agent `default`") {
 		t.Fatalf("/agent response = %q", got)
 	}
 
@@ -496,5 +528,106 @@ func TestApprovalBrokerAndSandboxedSendFile(t *testing.T) {
 	}
 	if string(sender.sent["out.txt"]) != "deliverable" {
 		t.Fatalf("unexpected sent file payload: %q", string(sender.sent["out.txt"]))
+	}
+}
+
+func TestChannelStatePersistsAcrossRestart(t *testing.T) {
+	root := t.TempDir()
+	reg := &config.Registry{
+		RootDir: root,
+		Models: map[string]*config.ModelConfig{
+			"m1": {Name: "m1", Provider: config.ProviderOpenAI, Tools: true, Default: true},
+		},
+		Agents: map[string]*config.AgentConfig{
+			"agent1": {Name: "agent1", Model: "m1", MaxTurns: 5},
+		},
+		Skills:     map[string]*config.SkillConfig{},
+		MCPServers: map[string]*config.MCPServerConfig{},
+		Channels:   map[string]*config.ChannelConfig{},
+	}
+
+	makeRuntime := func(llmCalls *int) (*Runtime, *mockDriver) {
+		drv := &mockDriver{
+			cfg:    &config.ChannelConfig{Name: "feishu-1", Type: config.ChannelTypeFeishu, Enabled: true, Agent: "agent1"},
+			broker: NewApprovalBroker(),
+		}
+		rt, err := NewRuntime(RuntimeOptions{
+			Registry:      reg,
+			Drivers:       []Driver{drv},
+			IsolationMode: sandbox.ModeOff,
+			ProviderFactory: func(*config.ModelConfig) (llm.Provider, error) {
+				return &fakeLLM{fn: func(_ context.Context, req *llm.GenerateRequest) (*llm.Response, error) {
+					*llmCalls++
+					return &llm.Response{
+						Message:    llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{llm.TextPart("reply")}},
+						StopReason: "stop",
+					}, nil
+				}}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRuntime: %v", err)
+		}
+		return rt, drv
+	}
+
+	// Process 1: send msg_1, record sticky session approval in approvals.json.
+	calls1 := 0
+	rt1, drv1 := makeRuntime(&calls1)
+	rt1.HandleMessage(context.Background(), InboundMessage{
+		ChannelName: "feishu-1", ChatID: "c1", SenderID: "ou_1", MessageID: "msg_1", Text: "first turn",
+	})
+	if calls1 != 1 {
+		t.Fatalf("expected 1 LLM call, got %d", calls1)
+	}
+	binding1, ok := rt1.StateStoreFor("feishu-1").GetThread("feishu-1_ou_1\x00c1")
+	if !ok || binding1.SessionID == "" {
+		t.Fatalf("missing persisted thread binding")
+	}
+	sessKey := "feishu-1_ou_1\x00feishu-1\x00c1"
+	p := drv1.broker.Register(sessKey, "ou_1", false, tools.ApprovalRequest{ToolName: "bash"})
+	if _, err := drv1.broker.Resolve(p.ID, DecisionSession, "ou_1", drv1.cfg, true); err != nil {
+		t.Fatalf("Resolve DecisionSession: %v", err)
+	}
+
+	// Simulate full container restart: brand-new Runtime & Driver loading ./data/channels/feishu-1/.
+	calls2 := 0
+	rt2, drv2 := makeRuntime(&calls2)
+
+	// 1. Re-delivering msg_1 after restart must be deduplicated via dedup.json!
+	rt2.HandleMessage(context.Background(), InboundMessage{
+		ChannelName: "feishu-1", ChatID: "c1", SenderID: "ou_1", MessageID: "msg_1", Text: "retried msg_1",
+	})
+	if calls2 != 0 {
+		t.Fatalf("retried message after restart should have been deduplicated via dedup.json, got %d calls", calls2)
+	}
+
+	// 2. Sticky session approval must still be active via approvals.json!
+	if !drv2.broker.IsSessionAllowed(sessKey, "bash") {
+		t.Fatalf("expected sticky session approval to survive restart via approvals.json")
+	}
+
+	// 3. New message in same thread must resume the EXACT same session ID via threads.json!
+	rt2.HandleMessage(context.Background(), InboundMessage{
+		ChannelName: "feishu-1", ChatID: "c1", SenderID: "ou_1", MessageID: "msg_2", Text: "second turn",
+	})
+	if calls2 != 1 {
+		t.Fatalf("expected 1 LLM call for msg_2, got %d", calls2)
+	}
+	binding2, ok := rt2.StateStoreFor("feishu-1").GetThread("feishu-1_ou_1\x00c1")
+	if !ok || binding2.SessionID != binding1.SessionID {
+		t.Fatalf("expected same session after restart (%q), got %q", binding1.SessionID, binding2.SessionID)
+	}
+
+	// 4. /new resets the session and clears persisted approvals.json for this session.
+	rt2.HandleMessage(context.Background(), InboundMessage{
+		ChannelName: "feishu-1", ChatID: "c1", SenderID: "ou_1", MessageID: "msg_3", Text: "/new",
+	})
+	if drv2.broker.IsSessionAllowed(sessKey, "bash") {
+		t.Fatalf("expected /new to clear persisted session approvals")
+	}
+	binding3, ok := rt2.StateStoreFor("feishu-1").GetThread("feishu-1_ou_1\x00c1")
+	if !ok || binding3.SessionID == binding1.SessionID {
+		t.Fatalf("expected /new to bind a fresh session ID")
 	}
 }

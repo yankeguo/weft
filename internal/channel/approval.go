@@ -57,10 +57,13 @@ type approvalOutcome struct {
 
 // ApprovalBroker coordinates asynchronous human-in-the-loop tool approvals across
 // channel callbacks (Feishu card buttons, WeCom template_card clicks, HTTP endpoints).
+// When attached to a StateStore, sticky per-session approvals are persisted to
+// ./data/channels/<name>/approvals.json so they survive container restarts.
 type ApprovalBroker struct {
 	mu             sync.Mutex
 	pending        map[string]*PendingApproval
 	sessionAllowed map[string]map[string]bool // sessionKey -> toolName -> allowed
+	state          *StateStore
 }
 
 // NewApprovalBroker creates an empty ApprovalBroker.
@@ -71,18 +74,37 @@ func NewApprovalBroker() *ApprovalBroker {
 	}
 }
 
+// AttachStateStore backs sticky per-session approvals with a persistent channel StateStore.
+func (b *ApprovalBroker) AttachStateStore(st *StateStore) {
+	b.mu.Lock()
+	b.state = st
+	b.mu.Unlock()
+}
+
 // IsSessionAllowed reports whether toolName has already been sticky-approved in sessionKey.
 func (b *ApprovalBroker) IsSessionAllowed(sessionKey, toolName string) bool {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.sessionAllowed[sessionKey][toolName]
+	if b.sessionAllowed[sessionKey][toolName] {
+		b.mu.Unlock()
+		return true
+	}
+	st := b.state
+	b.mu.Unlock()
+	if st != nil {
+		return st.IsToolApprovedInSession(sessionKey, toolName)
+	}
+	return false
 }
 
 // ClearSession removes sticky per-session tool approvals (e.g. on /new or /reset).
 func (b *ApprovalBroker) ClearSession(sessionKey string) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	delete(b.sessionAllowed, sessionKey)
+	st := b.state
+	b.mu.Unlock()
+	if st != nil {
+		_ = st.ClearSessionApprovals(sessionKey)
+	}
 }
 
 // Register creates a pending approval entry with a unique random ID.
@@ -128,13 +150,19 @@ func (b *ApprovalBroker) Resolve(id string, decision ApprovalDecision, operatorI
 	}
 	p.done = true
 	delete(b.pending, id)
+	var persistState *StateStore
 	if decision == DecisionSession {
 		if b.sessionAllowed[p.SessionKey] == nil {
 			b.sessionAllowed[p.SessionKey] = make(map[string]bool)
 		}
 		b.sessionAllowed[p.SessionKey][p.Request.ToolName] = true
+		persistState = b.state
 	}
 	b.mu.Unlock()
+
+	if persistState != nil {
+		_ = persistState.RecordSessionApproval(p.SessionKey, p.Request.ToolName)
+	}
 
 	p.ch <- approvalOutcome{decision: decision, operatorID: operatorID}
 	return p, nil

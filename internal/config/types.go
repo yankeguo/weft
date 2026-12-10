@@ -735,15 +735,16 @@ func RelDisplayPath(rootDir, target string) string {
 }
 
 // ChannelConfig represents a resolved ./channels/<name>.md file.
+// Each channel is strictly bound to a single Agent (Agent field, falling back to
+// the default agent when omitted), while multiple channels of the same or different
+// types may coexist (e.g. feishu-1 -> agent1, feishu-2 -> agent2, wecom-1 -> agent3).
 type ChannelConfig struct {
 	Name            string
 	SourcePath      string
 	Type            string // feishu | wecom | http
 	Enabled         bool   // default true
 	Description     string
-	Agent           string // default agent (optional; inherits default agent if empty)
-	DMAgent         string // optional DM agent override
-	GroupAgent      string // optional group chat agent override
+	Agent           string // strongly bound agent (optional; inherits default agent if empty)
 	Approval        string // ask (default) | auto | readonly
 	DMApproval      string // optional DM approval override
 	GroupApproval   string // optional group approval override
@@ -790,16 +791,10 @@ type ChannelConfig struct {
 	Instructions   string // optional Markdown body appended to <channel_context>
 }
 
-// EffectiveAgent returns the agent configured for DM or group chats (empty means default agent).
-func (c *ChannelConfig) EffectiveAgent(isGroup bool) string {
+// EffectiveAgent returns the single agent bound to this channel (empty means default agent).
+func (c *ChannelConfig) EffectiveAgent() string {
 	if c == nil {
 		return ""
-	}
-	if isGroup && strings.TrimSpace(c.GroupAgent) != "" {
-		return strings.TrimSpace(c.GroupAgent)
-	}
-	if !isGroup && strings.TrimSpace(c.DMAgent) != "" {
-		return strings.TrimSpace(c.DMAgent)
 	}
 	return strings.TrimSpace(c.Agent)
 }
@@ -1502,8 +1497,10 @@ func (r *Registry) Validate() []Diagnostic {
 		}
 	}
 
-	// Validate channels and detect conflicting HTTP routes among enabled channels.
-	httpRoutes := make(map[string]string) // route -> channel name
+	// Validate channels and detect conflicting HTTP routes or duplicate bot credentials among enabled channels.
+	httpRoutes := make(map[string]string)   // route -> channel name
+	feishuApps := make(map[string]string)   // app_id -> channel name
+	wecomApps := make(map[string]string)    // corp_id:agent_id -> channel name
 	for _, name := range r.ChannelNames() {
 		ch := r.Channels[name]
 		if !IsValidChannelType(ch.Type) {
@@ -1543,22 +1540,13 @@ func (r *Registry) Validate() []Diagnostic {
 				Message:  fmt.Sprintf("channel %q has invalid session_scope %q (expected thread|chat)", name, ch.SessionScope),
 			})
 		}
-		for _, ref := range []struct {
-			field string
-			val   string
-		}{
-			{"agent", ch.Agent},
-			{"dm_agent", ch.DMAgent},
-			{"group_agent", ch.GroupAgent},
-		} {
-			if ref.val != "" {
-				if _, ok := r.Agents[ref.val]; !ok {
-					diags = append(diags, Diagnostic{
-						Severity: "error",
-						File:     ch.SourcePath,
-						Message:  fmt.Sprintf("channel %q %s references unknown agent %q", name, ref.field, ref.val),
-					})
-				}
+		if ch.Agent != "" {
+			if _, ok := r.Agents[ch.Agent]; !ok {
+				diags = append(diags, Diagnostic{
+					Severity: "error",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("channel %q agent references unknown agent %q", name, ch.Agent),
+				})
 			}
 		}
 
@@ -1605,6 +1593,17 @@ func (r *Registry) Validate() []Diagnostic {
 						File:     ch.SourcePath,
 						Message:  fmt.Sprintf("channel %q %s appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name, sec.field),
 					})
+				}
+			}
+			if ch.Enabled && ch.AppID != "" {
+				if prev, exists := feishuApps[ch.AppID]; exists {
+					diags = append(diags, Diagnostic{
+						Severity: "warning",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("feishu channel %q shares the same app_id as channel %q", name, prev),
+					})
+				} else {
+					feishuApps[ch.AppID] = name
 				}
 			}
 			if ch.Enabled && ch.EffectiveMode() == ChannelModeWebhook {
@@ -1691,6 +1690,18 @@ func (r *Registry) Validate() []Diagnostic {
 					})
 				}
 			}
+			if ch.Enabled && ch.CorpID != "" && ch.AgentID > 0 {
+				wcKey := fmt.Sprintf("%s:%d", ch.CorpID, ch.AgentID)
+				if prev, exists := wecomApps[wcKey]; exists {
+					diags = append(diags, Diagnostic{
+						Severity: "warning",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("wecom channel %q shares the same corp_id and agent_id as channel %q", name, prev),
+					})
+				} else {
+					wecomApps[wcKey] = name
+				}
+			}
 			if ch.Enabled {
 				route := ch.EffectiveWebhookPath()
 				if prev, exists := httpRoutes[route]; exists {
@@ -1711,6 +1722,18 @@ func (r *Registry) Validate() []Diagnostic {
 					File:     ch.SourcePath,
 					Message:  fmt.Sprintf("channel %q auth_token appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name),
 				})
+			}
+			if ch.Enabled && ch.CorpID != "" && ch.AgentID > 0 {
+				wcKey := fmt.Sprintf("%s:%d", ch.CorpID, ch.AgentID)
+				if prev, exists := wecomApps[wcKey]; exists {
+					diags = append(diags, Diagnostic{
+						Severity: "warning",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("wecom channel %q shares the same corp_id and agent_id as channel %q", name, prev),
+					})
+				} else {
+					wecomApps[wcKey] = name
+				}
 			}
 			if ch.Enabled {
 				prefix := ch.EffectivePathPrefix()

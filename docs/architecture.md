@@ -24,10 +24,16 @@ English | [简体中文](./architecture.zh.md) · [Back to README](../README.md)
 │       └── SKILL.md
 ├── mcp_servers/                  # MCP server definitions (stdio, sse, streamable-http)
 │   └── github.md
-├── channels/                     # IM & HTTP channel definitions (feishu, wecom, http)
-│   ├── feishu.md
-│   └── api.md
+├── channels/                     # IM & HTTP channel definitions (1 channel = 1 bound agent)
+│   ├── feishu-1.md
+│   ├── feishu-2.md
+│   └── wecom-1.md
 └── data/                         # All runtime persistent state (single Docker VOLUME)
+    ├── channels/                 # Per-channel persistent state (0700 root:root)
+    │   └── <channel-name>/
+    │       ├── threads.json      # Thread-to-session bindings
+    │       ├── dedup.json        # Recent processed message IDs
+    │       └── approvals.json    # Sticky session tool approvals
     └── users/
         ├── cli/
         │   ├── workspace/        # Process cwd automatically switches here at startup
@@ -45,7 +51,7 @@ English | [简体中文](./architecture.zh.md) · [Back to README](../README.md)
 - During normal CLI/TUI execution (`weft`, `weft chat`, `weft run`), `weft` loads configuration from the startup root, resolves `./data/users/<user>/workspace/`, and calls `os.Chdir` into that workspace directory so file tools and shell commands operate inside the user's sandboxed workspace by default.
 - The original startup root directory is retained in memory, so `/reload` always re-reads `./models/`, `./agents/`, `./skills/`, `./mcp_servers/`, and `./.env` from the weft root even after changing into the workspace (and cleanly resets cached MCP connections).
 - In `weft setup` mode, `weft` operates directly on the weft root directory so the setup assistant can inspect and edit configuration files in place without creating `./data/users/` sessions.
-- In `weft serve` daemon mode, `weft` serves multiple users concurrently without changing the process working directory; every turn runs with its own per-user/per-group `sandbox.FS` (`os.OpenRoot`), `UserIsolation`, hot MCP pool, and thread-to-session binding (`data/users/<user>/sessions/.threads.json`).
+- In `weft serve` daemon mode, `weft` serves multiple users and multiple channels (including multiple instances of the same channel type, e.g. `feishu-1` → `agent1`, `feishu-2` → `agent2`, `wecom-1` → `agent3`) concurrently without changing the process working directory; every turn runs with its own per-user/per-group `sandbox.FS` (`os.OpenRoot`), `UserIsolation`, hot MCP pool, and per-channel persistent state under `data/channels/<channel-name>/` (`threads.json`, `dedup.json`, `approvals.json`).
 
 ### Container Packaging
 
@@ -135,7 +141,7 @@ Every user principal (defaulting to `cli`, switchable via `--user <id>` or `WEFT
 2. **Linux Multi-UID OS Isolation (`--isolation auto | strict | off`, env `WEFT_ISOLATION`)**:
    - Automatically activates in `auto` mode when running on Linux as UID 0 (default in Docker containers); set `WEFT_ISOLATION=strict` to fail fast if UID isolation cannot be enforced.
    - Assigns each user a persistent, collision-free Linux UID/GID (`20000..60000`, stored in `data/users/.uidmap.json` with `flock` synchronization).
-   - Hardens directory permissions: `.env` (`0600`), `models/` & `agents/` & `mcp_servers/` & `channels/` & `sessions/` (`0700 root:root`), `data/` & `data/users/` & `skills/` (`0711 root:root` — traverse-only, no directory listing), `data/users/<user>/` (`0710 root:<user-gid>` — blocks cross-user traversal even if a user runs `chmod 777` inside their workspace), and `workspace/`/`home/`/`tmp/` (`0700 <uid>:<gid>`).
+   - Hardens directory permissions: `.env` (`0600`), `models/` & `agents/` & `mcp_servers/` & `channels/` & `data/channels/` & `sessions/` (`0700 root:root`), `data/` & `data/users/` & `skills/` (`0711 root:root` — traverse-only, no directory listing), `data/users/<user>/` (`0710 root:<user-gid>` — blocks cross-user traversal even if a user runs `chmod 777` inside their workspace), and `workspace/`/`home/`/`tmp/` (`0700 <uid>:<gid>`).
    - Spawns `bash` and `stdio` MCP servers via `syscall.Credential` under the user's non-root UID/GID with cleared supplementary groups (zero Linux capabilities), `umask 0077`, and a scrubbed allowlist environment (with `stdio` MCP servers receiving only their configured `env:` overrides on top). Files created via `write_file`/`edit_file` are `f.Chown`ed on the open descriptor to `<uid>:<gid>` so user `bash` processes own them cleanly.
 
 ### Key Storage Guarantees
