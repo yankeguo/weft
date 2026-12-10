@@ -26,12 +26,12 @@ func TestValidateUserAndWorkDir(t *testing.T) {
 
 	rootDir := t.TempDir()
 
-	// cli gets users/cli/workspace/ automatically created
+	// cli gets data/users/cli/workspace/ automatically created
 	cliCtx, err := ResolveUserContext(rootDir, "")
 	if err != nil {
 		t.Fatalf("ResolveUserContext cli failed: %v", err)
 	}
-	wantCLIWS := filepath.Join(rootDir, "users", "cli", "workspace")
+	wantCLIWS := filepath.Join(rootDir, "data", "users", "cli", "workspace")
 	if cliCtx.User != DefaultUser || cliCtx.WorkDir != wantCLIWS || cliCtx.WorkspaceDir != wantCLIWS {
 		t.Fatalf("unexpected cliCtx: %+v", cliCtx)
 	}
@@ -39,12 +39,12 @@ func TestValidateUserAndWorkDir(t *testing.T) {
 		t.Fatalf("expected cli workspace dir to be created: %v", err)
 	}
 
-	// non-cli user gets identical per-user layout users/<user>/workspace/
+	// non-cli user gets identical per-user layout data/users/<user>/workspace/
 	botCtx, err := ResolveUserContext(rootDir, "feishu_ou_1")
 	if err != nil {
 		t.Fatalf("ResolveUserContext bot failed: %v", err)
 	}
-	wantWS := filepath.Join(rootDir, "users", "feishu_ou_1", "workspace")
+	wantWS := filepath.Join(rootDir, "data", "users", "feishu_ou_1", "workspace")
 	if botCtx.WorkDir != wantWS {
 		t.Fatalf("bot WorkDir = %q, want %q", botCtx.WorkDir, wantWS)
 	}

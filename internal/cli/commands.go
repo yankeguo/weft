@@ -55,7 +55,7 @@ func (a *App) cmdInit(args []string) error {
 	fmt.Fprintln(a.Stdout, "\nNext steps:")
 	fmt.Fprintln(a.Stdout, "  1. Copy .env.example to .env and add your API key(s) (or export env vars)")
 	fmt.Fprintln(a.Stdout, "  2. Run `weft check` from this root directory")
-	fmt.Fprintln(a.Stdout, "  3. Run `weft` to start an interactive session (cwd switches to ./users/cli/workspace)")
+	fmt.Fprintln(a.Stdout, "  3. Run `weft` to start an interactive session (cwd switches to ./data/users/cli/workspace)")
 	return nil
 }
 
@@ -78,7 +78,7 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 	}
 
 	fmt.Fprintf(a.Stdout, "Root dir:    %s\n", reg.RootDir)
-	fmt.Fprintf(a.Stdout, "User:        %s (workspace: %s)\n", base.User, filepath.Join(reg.RootDir, "users", base.User, "workspace"))
+	fmt.Fprintf(a.Stdout, "User:        %s (workspace: %s)\n", base.User, filepath.Join(session.UsersRoot(reg.RootDir), base.User, "workspace"))
 	fmt.Fprintf(a.Stdout, "AGENTS.md:   %v\n", reg.AgentsMD != "")
 	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s)\n", len(reg.Models), len(reg.Agents), len(reg.Skills))
 
@@ -321,7 +321,7 @@ func (a *App) cmdSessions(base commonFlags, args []string) error {
 			}
 		}
 		if total == 0 {
-			fmt.Fprintf(a.Stdout, "No sessions found under %s/users.\n", reg.RootDir)
+			fmt.Fprintf(a.Stdout, "No sessions found under %s.\n", session.UsersRoot(reg.RootDir))
 			return nil
 		}
 		return tw.Flush()

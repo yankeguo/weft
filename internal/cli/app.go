@@ -114,7 +114,7 @@ func (a *App) loadRootConfig() (*config.Registry, error) {
 }
 
 func (a *App) enterUserWorkspace(uctx *session.UserContext) error {
-	// In real CLI execution (RootDir not injected by tests), chdir into ./users/<user>/workspace.
+	// In real CLI execution (RootDir not injected by tests), chdir into ./data/users/<user>/workspace.
 	if strings.TrimSpace(a.RootDir) == "" {
 		if err := os.Chdir(uctx.WorkspaceDir); err != nil {
 			return fmt.Errorf("chdir to workspace %s: %w", uctx.WorkspaceDir, err)
@@ -217,7 +217,7 @@ func (a *App) printUsage() {
 	fmt.Fprintf(a.Stdout, `weft %s — filesystem-configured AI agent in Go
 
 Must be invoked from a weft root directory containing ./models, ./agents, ./skills, or ./AGENTS.md.
-At startup, working directory automatically switches to ./users/<user>/workspace/.
+At startup, working directory automatically switches to ./data/users/<user>/workspace/.
 
 Usage:
   weft [chat] [flags]               Start an interactive terminal session
@@ -227,7 +227,7 @@ Usage:
   weft models [show <name>]         List or inspect models in ./models/
   weft agents [show <name>]         List or inspect agents in ./agents/
   weft skills [show <name>]         List or inspect skills in ./skills/
-  weft sessions [list|show|delete]  Manage persisted sessions under ./users/<user>/sessions/
+  weft sessions [list|show|delete]  Manage persisted sessions under ./data/users/<user>/sessions/
 
 Common Flags:
   -u, --user <name>        User identity for session/workspace isolation (default: cli, env: WEFT_USER)

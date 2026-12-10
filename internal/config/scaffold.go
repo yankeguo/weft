@@ -34,7 +34,7 @@ GEMINI_API_KEY=
 	{
 		relPath: ".gitignore",
 		content: `.env
-users/
+data/
 bin/
 `,
 	},

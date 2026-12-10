@@ -2,7 +2,7 @@
 
 `weft` 是一个基于**文件系统即配置（Filesystem-as-Configuration）**理念、面向容器化部署设计的轻量化 Go AI 智能体。
 
-所有系统指令、模型接入参数、思考强度、图片能力、多智能体角色与 Skill 扩展均以 Markdown 文件存放在根目录中；运行时所有用户的工作目录、会话日志与图片附件统一收敛在 `./users/` 下，便于直接以镜像打包配置并挂载单一数据卷运行。
+所有系统指令、模型接入参数、思考强度、图片能力、多智能体角色与 Skill 扩展均以 Markdown 文件存放在根目录中；运行时持久化数据（用户工作目录、会话日志、图片附件及扩展状态）统一收敛在 `./data/` 下，便于直接以镜像打包配置并挂载单一数据卷运行。
 
 ## 核心特性
 
@@ -19,8 +19,8 @@
   - `anthropic`（Anthropic Messages API `/v1/messages`，跨轮保留 `thinking.signature` / `redacted_thinking`）
   - `gemini`（Google Gemini `:streamGenerateContent?alt=sse`，跨轮保留 `thinkingConfig` 与 `thoughtSignature`）
 - **统一的多用户目录与会话资产隔离**
-  - 默认 CLI 交互用户为 `cli`（支持 `--user <id>` / `WEFT_USER` 切换），启动后自动将进程 `cwd` 切至 `./users/<user>/workspace/`（热重载 `/reload` 仍从启动根目录重新读取配置）。
-  - 每个会话独立目录 `./users/<user>/sessions/<session-id>/{session.jsonl, assets/}`：图片按 SHA-256 会话内去重存盘、按需懒加载、JSONL 不存 Base64、删除会话即原子清理。
+  - 默认 CLI 交互用户为 `cli`（支持 `--user <id>` / `WEFT_USER` 切换），启动后自动将进程 `cwd` 切至 `./data/users/<user>/workspace/`（热重载 `/reload` 仍从启动根目录重新读取配置）。
+  - 每个会话独立目录 `./data/users/<user>/sessions/<session-id>/{session.jsonl, assets/}`：图片按 SHA-256 会话内去重存盘、按需懒加载、JSONL 不存 Base64、删除会话即原子清理。
 - **内置工具与多模态保护**
   - `read_file`（文本切片 + 图片识别，自动校验模型 `vision` 能力）、`write_file`、`edit_file`、`glob`（支持 `**`）、`grep`、`bash`（独立进程组超时清理）、`load_skill`、`delegate_agent`。
   - 交互模式默认对有副作用工具（`write_file`、`edit_file`、`bash`）弹出确认，支持 `--yes` / `--approval` / `WEFT_APPROVAL`（`ask | auto | readonly`）。
@@ -42,16 +42,17 @@
 ├── skills/                       # 标准 Agent Skills 目录
 │   └── code-review/
 │       └── SKILL.md
-└── users/                        # 运行时用户态目录（容器部署挂载单一 Volume 到此）
-    ├── cli/
-    │   ├── workspace/            # CLI 启动后自动 chdir 到此目录
-    │   └── sessions/
-    │       └── <session-id>/
-    │           ├── session.jsonl
-    │           └── assets/
-    └── <user>/                   # 其他用户（如按渠道标识符区分，完全一致的布局）
-        ├── workspace/
-        └── sessions/...
+└── data/                         # 运行时持久化数据目录（容器部署挂载单一 Volume 到此）
+    └── users/
+        ├── cli/
+        │   ├── workspace/        # CLI 启动后自动 chdir 到此目录
+        │   └── sessions/
+        │       └── <session-id>/
+        │           ├── session.jsonl
+        │           └── assets/
+        └── <user>/               # 其他用户（如按渠道标识符区分，完全一致的布局）
+            ├── workspace/
+            └── sessions/...
 ```
 
 ## 快速开始
@@ -73,18 +74,18 @@ cp .env.example .env
 weft check                 # 校验 models/ agents/ skills/ 与环境变量
 weft models                # 查看所有模型（* 标记默认模型）
 weft agents                # 查看所有 Agent（* 标记默认 Agent）
-weft                       # 启动交互式终端（自动切入 ./users/cli/workspace/）
+weft                       # 启动交互式终端（自动切入 ./data/users/cli/workspace/）
 ```
 
 ### 3. 容器化打包思路
 
-配置目录本身即可作为镜像构建上下文，运行时仅需挂载 `./users/` 数据卷并注入 API Key 环境变量：
+配置目录本身即可作为镜像构建上下文，运行时仅需挂载 `./data/` 数据卷并注入 API Key 环境变量：
 
 ```dockerfile
 FROM your-registry/weft:latest
 WORKDIR /weft
 ADD . .
-VOLUME ["/weft/users"]
+VOLUME ["/weft/data"]
 ```
 
 ## Front Matter 配置示例

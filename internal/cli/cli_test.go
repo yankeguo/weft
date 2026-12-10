@@ -96,13 +96,13 @@ You are a mock test agent.
 		t.Fatalf("expected masked key & model body in show output:\n%s", stdout)
 	}
 
-	// 4. weft run (default cli user, via bound agent) creates users/cli/workspace
+	// 4. weft run (default cli user, via bound agent) creates data/users/cli/workspace
 	stdout, _, err = runCLI(root, "", "run", "--agent", "mock-agent", "--output", "json", "hi cli")
 	if err != nil {
 		t.Fatalf("weft run cli failed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "users", "cli", "workspace")); err != nil {
-		t.Fatalf("expected users/cli/workspace dir: %v", err)
+	if _, err := os.Stat(filepath.Join(root, "data", "users", "cli", "workspace")); err != nil {
+		t.Fatalf("expected data/users/cli/workspace dir: %v", err)
 	}
 
 	// 5. weft run --user feishu_ou_123 --agent mock-agent --output json "hi"
@@ -124,7 +124,7 @@ You are a mock test agent.
 		t.Fatalf("gotText = %q, want Hello from mock!", gotText)
 	}
 
-	if _, err := os.Stat(filepath.Join(root, "users", "feishu_ou_123", "workspace")); err != nil {
+	if _, err := os.Stat(filepath.Join(root, "data", "users", "feishu_ou_123", "workspace")); err != nil {
 		t.Fatalf("expected per-user workspace dir: %v", err)
 	}
 
@@ -176,7 +176,7 @@ func TestCLIAutoChdirToCLIWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getwd after chat: %v", err)
 	}
-	wantWS := filepath.Join(rootResolved, "users", "cli", "workspace")
+	wantWS := filepath.Join(rootResolved, "data", "users", "cli", "workspace")
 	if afterWD != wantWS {
 		t.Fatalf("cwd after startup = %q, want %q", afterWD, wantWS)
 	}

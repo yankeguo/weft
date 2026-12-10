@@ -13,7 +13,7 @@ import (
 // DefaultUser is the username assigned to local CLI/TUI sessions by default.
 const DefaultUser = "cli"
 
-// UserMeta represents optional per-user metadata stored in users/<user>/user.yaml.
+// UserMeta represents optional per-user metadata stored in data/users/<user>/user.yaml.
 type UserMeta struct {
 	User         string `yaml:"user,omitempty"`
 	Channel      string `yaml:"channel,omitempty"`
@@ -66,8 +66,13 @@ func validateDirKey(label, key string) error {
 	return nil
 }
 
-// ResolveUserContext resolves per-user directories under <rootDir>/users/<user>/
-// and ensures <rootDir>/users/<user>/workspace/ exists for every user (including cli).
+// UsersRoot returns the users directory under a weft root (<rootDir>/data/users).
+func UsersRoot(rootDir string) string {
+	return filepath.Join(rootDir, "data", "users")
+}
+
+// ResolveUserContext resolves per-user directories under <rootDir>/data/users/<user>/
+// and ensures <rootDir>/data/users/<user>/workspace/ exists for every user (including cli).
 func ResolveUserContext(rootDir, user string) (*UserContext, error) {
 	if strings.TrimSpace(user) == "" {
 		user = DefaultUser
@@ -80,7 +85,7 @@ func ResolveUserContext(rootDir, user string) (*UserContext, error) {
 		return nil, fmt.Errorf("resolve root dir: %w", err)
 	}
 
-	userDir := filepath.Join(absRoot, "users", user)
+	userDir := filepath.Join(UsersRoot(absRoot), user)
 	workspaceDir := filepath.Join(userDir, "workspace")
 	sessionsDir := filepath.Join(userDir, "sessions")
 
@@ -106,7 +111,7 @@ func ResolveUserContext(rootDir, user string) (*UserContext, error) {
 	}, nil
 }
 
-// LoadUserMeta reads optional users/<user>/user.yaml if present.
+// LoadUserMeta reads optional data/users/<user>/user.yaml if present.
 func LoadUserMeta(userDir string) (UserMeta, error) {
 	var meta UserMeta
 	path := filepath.Join(userDir, "user.yaml")
@@ -120,7 +125,7 @@ func LoadUserMeta(userDir string) (UserMeta, error) {
 	return meta, nil
 }
 
-// SaveUserMeta persists users/<user>/user.yaml.
+// SaveUserMeta persists data/users/<user>/user.yaml.
 func SaveUserMeta(userDir string, meta UserMeta) error {
 	if err := os.MkdirAll(userDir, 0o755); err != nil {
 		return err

@@ -64,7 +64,7 @@ type Event struct {
 	Title     string       `json:"title,omitempty"`
 }
 
-// Session represents an in-memory conversation backed by users/<user>/sessions/<id>/.
+// Session represents an in-memory conversation backed by data/users/<user>/sessions/<id>/.
 type Session struct {
 	Meta     Meta
 	Dir      string
@@ -227,18 +227,18 @@ type Summary struct {
 	Usage        llm.Usage
 }
 
-// Store manages per-user sessions under <DataDir>/users/<user>/sessions/.
+// Store manages per-user sessions under <RootDir>/data/users/<user>/sessions/.
 type Store struct {
-	DataDir string
+	RootDir string
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
 }
 
-// NewStore creates a session Store rooted at dataDir.
-func NewStore(dataDir string) *Store {
+// NewStore creates a session Store rooted at rootDir.
+func NewStore(rootDir string) *Store {
 	return &Store{
-		DataDir: dataDir,
+		RootDir: rootDir,
 		locks:   make(map[string]*sync.Mutex),
 	}
 }
@@ -381,7 +381,7 @@ func (st *Store) Load(user, id string) (*Session, error) {
 		return nil, err
 	}
 
-	sessDir := filepath.Join(st.DataDir, "users", user, "sessions", id)
+	sessDir := filepath.Join(UsersRoot(st.RootDir), user, "sessions", id)
 	logPath := filepath.Join(sessDir, sessionLogFile)
 	f, err := os.Open(logPath)
 	if err != nil {
@@ -475,7 +475,7 @@ func (st *Store) List(user string) ([]Summary, error) {
 	if err := ValidateUser(user); err != nil {
 		return nil, err
 	}
-	sessionsDir := filepath.Join(st.DataDir, "users", user, "sessions")
+	sessionsDir := filepath.Join(UsersRoot(st.RootDir), user, "sessions")
 	entries, err := os.ReadDir(sessionsDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -521,9 +521,9 @@ func (st *Store) List(user string) ([]Summary, error) {
 	return out, nil
 }
 
-// ListUsers returns all discovered user directories under <DataDir>/users/.
+// ListUsers returns all discovered user directories under <RootDir>/data/users/.
 func (st *Store) ListUsers() ([]string, error) {
-	usersDir := filepath.Join(st.DataDir, "users")
+	usersDir := UsersRoot(st.RootDir)
 	entries, err := os.ReadDir(usersDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -552,7 +552,7 @@ func (st *Store) Delete(user, id string) error {
 	if err := ValidateSessionID(id); err != nil {
 		return err
 	}
-	sessDir := filepath.Join(st.DataDir, "users", user, "sessions", id)
+	sessDir := filepath.Join(UsersRoot(st.RootDir), user, "sessions", id)
 	if _, err := os.Stat(sessDir); errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("session %s/%s not found", user, id)
 	}
