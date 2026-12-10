@@ -886,7 +886,7 @@ func (a *App) cmdEnv(base commonFlags, args []string) error {
 				return errors.New("cannot specify both a value argument and --stdin (usage: weft env set <KEY> --stdin)")
 			}
 			key = strings.TrimSpace(posArgs[0])
-			if err := dotenv.ValidateUserEnvKey(key); err != nil {
+			if err := validateCLIUserEnvKey(key); err != nil {
 				return err
 			}
 			val, err = readSecretFromStdin(a.Stdin)
@@ -895,7 +895,7 @@ func (a *App) cmdEnv(base commonFlags, args []string) error {
 			}
 		case len(posArgs) == 1 && !strings.ContainsRune(posArgs[0], '='):
 			key = strings.TrimSpace(posArgs[0])
-			if err := dotenv.ValidateUserEnvKey(key); err != nil {
+			if err := validateCLIUserEnvKey(key); err != nil {
 				return err
 			}
 			if a.isStdinTTY() {
@@ -916,16 +916,13 @@ func (a *App) cmdEnv(base commonFlags, args []string) error {
 			rawKey, rawVal, _ := strings.Cut(posArgs[0], "=")
 			key = strings.TrimSpace(rawKey)
 			val = strings.TrimSpace(rawVal)
-			if err := dotenv.ValidateUserEnvKey(key); err != nil {
-				if strings.ContainsAny(key, ":/\\-") {
-					return errors.New("invalid environment variable name (expected [A-Za-z_][A-Za-z0-9_]*; usage: weft env set <KEY> [VALUE])")
-				}
+			if err := validateCLIUserEnvKey(key); err != nil {
 				return err
 			}
 		default:
 			key = strings.TrimSpace(posArgs[0])
 			val = strings.Join(posArgs[1:], " ")
-			if err := dotenv.ValidateUserEnvKey(key); err != nil {
+			if err := validateCLIUserEnvKey(key); err != nil {
 				return err
 			}
 		}
@@ -966,6 +963,18 @@ func (a *App) cmdEnv(base commonFlags, args []string) error {
 	default:
 		return fmt.Errorf("unknown env action %q (expected list|status|set|unset)", action)
 	}
+}
+
+func validateCLIUserEnvKey(key string) error {
+	if err := dotenv.ValidateUserEnvKey(key); err != nil {
+		// Never echo raw key input because a user may have mistyped a secret
+		// in the key position (e.g. `sk.secret123` or `sk-secret123=val`).
+		if dotenv.IsReservedOrBlockedEnvKey(key) {
+			return errors.New("environment variable name is reserved or blocked by weft sandbox policy")
+		}
+		return errors.New("invalid environment variable name: must match [A-Za-z_][A-Za-z0-9_]* (<= 128 chars); usage: weft env set <KEY> [VALUE]")
+	}
+	return nil
 }
 
 func (a *App) cmdChannels(_ commonFlags, args []string) error {
@@ -1086,12 +1095,18 @@ func (a *App) printChannelDetail(reg *config.Registry, ch *config.ChannelConfig)
 	fmt.Fprintf(a.Stdout, "Streaming:     %v\n", ch.Streaming)
 	if len(ch.AllowUsers) > 0 {
 		fmt.Fprintf(a.Stdout, "Allow Users:   %v\n", ch.AllowUsers)
+	} else if len(ch.RawAllowUsers) > 0 {
+		fmt.Fprintln(a.Stdout, "Allow Users:   (unresolved — failing closed)")
 	}
 	if len(ch.AllowChats) > 0 {
 		fmt.Fprintf(a.Stdout, "Allow Chats:   %v\n", ch.AllowChats)
+	} else if len(ch.RawAllowChats) > 0 {
+		fmt.Fprintln(a.Stdout, "Allow Chats:   (unresolved — failing closed)")
 	}
 	if len(ch.ApprovalUsers) > 0 {
 		fmt.Fprintf(a.Stdout, "Approvers:     %v\n", ch.ApprovalUsers)
+	} else if len(ch.RawApprovalUsers) > 0 {
+		fmt.Fprintln(a.Stdout, "Approvers:     (unresolved — failing closed)")
 	}
 	switch ch.Type {
 	case config.ChannelTypeFeishu:

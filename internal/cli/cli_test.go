@@ -791,6 +791,19 @@ func TestCLIEnvSecurityStdinAndFlagAfterAction(t *testing.T) {
 	if _, _, err := runCLI("", "env", "set", "sk-mistyped-secret=val"); err == nil || strings.Contains(err.Error(), "sk-mistyped-secret") {
 		t.Fatalf("expected error without reflecting mistyped secret, got %v", err)
 	}
+	for _, args := range [][]string{
+		{"env", "set", "sk.secret123", "val"},
+		{"env", "set", "sk.secret123", "--stdin"},
+		{"env", "set", "sk.secret123"},
+		{"env", "set", "sk.secret123=val"},
+	} {
+		if _, _, err := runCLI("x\n", args...); err == nil || strings.Contains(err.Error(), "sk.secret123") {
+			t.Fatalf("args %v must reject invalid key without echoing raw token, got %v", args, err)
+		}
+	}
+	if _, _, err := runCLI("", "env", "set", "LD_PRELOAD", "/tmp/evil.so"); err == nil || !strings.Contains(err.Error(), "reserved or blocked") || strings.Contains(err.Error(), "LD_PRELOAD") {
+		t.Fatalf("expected non-echoing sandbox policy error for reserved key, got %v", err)
+	}
 
 	// 7. `weft env unset KEY -u alice` removes only alice's var, not bob's.
 	if _, _, err := runCLI("", "env", "unset", "UPLOAD_TOKEN", "-u", "alice"); err != nil {
@@ -954,6 +967,22 @@ func TestCLIMaskSensitiveKVAndDetailRedaction(t *testing.T) {
 	httpOut, err := runCLI("channels", "show", "openhttp")
 	if err != nil || !strings.Contains(httpOut, "unauthenticated") {
 		t.Fatalf("channels show openhttp unexpected:\n%s (err=%v)", httpOut, err)
+	}
+
+	// Unresolved allow_users / allow_chats / approval_users must surface fail-closed status in channels show.
+	writeFile("channels/locked.md", "---\ntype: http\npath_prefix: /channels/locked\nallow_users:\n  - ${UNSET_ALLOW_USER}\nallow_chats:\n  - ${UNSET_ALLOW_CHAT}\napproval_users:\n  - ${UNSET_APPROVER}\n---\n")
+	lockedOut, err := runCLI("channels", "show", "locked")
+	if err != nil {
+		t.Fatalf("channels show locked failed: %v", err)
+	}
+	for _, want := range []string{
+		"Allow Users:   (unresolved — failing closed)",
+		"Allow Chats:   (unresolved — failing closed)",
+		"Approvers:     (unresolved — failing closed)",
+	} {
+		if !strings.Contains(lockedOut, want) {
+			t.Fatalf("channels show locked missing %q:\n%s", want, lockedOut)
+		}
 	}
 }
 
