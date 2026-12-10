@@ -4,16 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image/color"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/dotenv"
@@ -24,92 +26,66 @@ import (
 // ErrSetupCancelled is returned when the user cancels the setup wizard with Ctrl+C / Esc.
 var ErrSetupCancelled = errors.New("setup cancelled")
 
-var (
-	wizAccent  = lipgloss.AdaptiveColor{Light: "#EA580C", Dark: "#F97316"}
-	wizAccent2 = lipgloss.AdaptiveColor{Light: "#D97706", Dark: "#FB923C"}
-	wizAmber   = lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"}
-	wizGreen   = lipgloss.AdaptiveColor{Light: "#15803D", Dark: "#4ADE80"}
-	wizRed     = lipgloss.AdaptiveColor{Light: "#DC2626", Dark: "#F87171"}
-	wizCyan    = lipgloss.AdaptiveColor{Light: "#0369A1", Dark: "#38BDF8"}
-	wizMuted   = lipgloss.AdaptiveColor{Light: "#6B7280", Dark: "#9CA3AF"}
-	wizBorder  = lipgloss.AdaptiveColor{Light: "#D1D5DB", Dark: "#374151"}
-	wizBadgeBg = lipgloss.AdaptiveColor{Light: "#E5E7EB", Dark: "#1F2937"}
-	wizFg      = lipgloss.AdaptiveColor{Light: "#111827", Dark: "#F3F4F6"}
+type wizardStyles struct {
+	title        lipgloss.Style
+	subtitle     lipgloss.Style
+	stepActive   lipgloss.Style
+	stepDone     lipgloss.Style
+	stepDim      lipgloss.Style
+	selected     lipgloss.Style
+	badgeDefault lipgloss.Style
+	badgeAction  lipgloss.Style
+	badgeVision  lipgloss.Style
+	badgeReason  lipgloss.Style
+	badgeWarn    lipgloss.Style
+	frame        lipgloss.Style
+	box          lipgloss.Style
+	activeBox    lipgloss.Style
+	help         lipgloss.Style
+	err          lipgloss.Style
+	ok           lipgloss.Style
+	fieldLabel   lipgloss.Style
+}
 
-	styleTitle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(wizAccent)
+func newWizardStyles(isDark bool) wizardStyles {
+	ld := lipgloss.LightDark(isDark)
+	pick := func(light, dark string) color.Color {
+		return ld(lipgloss.Color(light), lipgloss.Color(dark))
+	}
 
-	styleSubtitle = lipgloss.NewStyle().
-			Foreground(wizMuted)
+	accent := pick("#EA580C", "#F97316")
+	accent2 := pick("#D97706", "#FB923C")
+	amber := pick("#B45309", "#FBBF24")
+	green := pick("#15803D", "#4ADE80")
+	red := pick("#DC2626", "#F87171")
+	cyan := pick("#0369A1", "#38BDF8")
+	muted := pick("#6B7280", "#9CA3AF")
+	border := pick("#D1D5DB", "#374151")
+	badgeBg := pick("#E5E7EB", "#1F2937")
+	fg := pick("#111827", "#F3F4F6")
+	onAccent := pick("#FFFFFF", "#0B1020")
 
-	styleStepActive = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#0B1020"}).
-			Background(wizAccent).
-			Padding(0, 1)
-
-	styleStepDone = lipgloss.NewStyle().
-			Foreground(wizGreen)
-
-	styleStepDim = lipgloss.NewStyle().
-			Foreground(wizMuted)
-
-	styleSelected = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(wizAccent)
-
-	styleBadgeDefault = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(wizGreen).
-				Background(wizBadgeBg).
-				Padding(0, 1)
-
-	styleBadgeAction = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(wizAccent2)
-
-	styleBadgeVision = lipgloss.NewStyle().
-				Foreground(wizCyan).
-				Background(wizBadgeBg).
-				Padding(0, 1)
-
-	styleBadgeReason = lipgloss.NewStyle().
-				Foreground(wizAmber).
-				Background(wizBadgeBg).
-				Padding(0, 1)
-
-	styleBadgeWarn = lipgloss.NewStyle().
-			Foreground(wizRed)
-
-	styleFrame = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(wizAccent).
-			Padding(1, 2)
-
-	styleBox = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(wizBorder).
-			Padding(0, 1)
-
-	styleActiveBox = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(wizAccent).
-			Padding(0, 1)
-
-	styleHelp = lipgloss.NewStyle().
-			Foreground(wizMuted)
-
-	styleError = lipgloss.NewStyle().
-			Foreground(wizRed).
-			Bold(true)
-
-	styleOK = lipgloss.NewStyle().
-		Foreground(wizGreen)
-
-	styleFieldLabel = lipgloss.NewStyle().
-			Foreground(wizFg)
-)
+	return wizardStyles{
+		title:        lipgloss.NewStyle().Bold(true).Foreground(accent),
+		subtitle:     lipgloss.NewStyle().Foreground(muted),
+		stepActive:   lipgloss.NewStyle().Bold(true).Foreground(onAccent).Background(accent).Padding(0, 1),
+		stepDone:     lipgloss.NewStyle().Foreground(green),
+		stepDim:      lipgloss.NewStyle().Foreground(muted),
+		selected:     lipgloss.NewStyle().Bold(true).Foreground(accent),
+		badgeDefault: lipgloss.NewStyle().Bold(true).Foreground(green).Background(badgeBg).Padding(0, 1),
+		badgeAction:  lipgloss.NewStyle().Bold(true).Foreground(accent2),
+		badgeVision:  lipgloss.NewStyle().Foreground(cyan).Background(badgeBg).Padding(0, 1),
+		badgeReason:  lipgloss.NewStyle().Foreground(amber).Background(badgeBg).Padding(0, 1),
+		badgeWarn:    lipgloss.NewStyle().Foreground(red),
+		frame:        lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(accent).Padding(1, 2),
+		box:          lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(border).Padding(0, 1),
+		activeBox:    lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(accent).Padding(0, 1),
+		help:         lipgloss.NewStyle().Foreground(muted),
+		err:          lipgloss.NewStyle().Foreground(red).Bold(true),
+		ok:           lipgloss.NewStyle().Foreground(green),
+		fieldLabel:   lipgloss.NewStyle().Foreground(fg),
+	}
+}
 
 var (
 	wizardProtocols = []string{
@@ -184,6 +160,7 @@ type modelWizard struct {
 	step           wizardStep
 	width          int
 	height         int
+	styles         wizardStyles
 	spin           spinner.Model
 	loadErr        string
 	errMsg         string
@@ -234,7 +211,7 @@ func makeWizardInput(placeholder string, width int, password bool) textinput.Mod
 	ti := textinput.New()
 	ti.Placeholder = placeholder
 	ti.Prompt = ""
-	ti.Width = width
+	ti.SetWidth(width)
 	if password {
 		ti.EchoMode = textinput.EchoPassword
 		ti.EchoCharacter = '•'
@@ -243,6 +220,10 @@ func makeWizardInput(placeholder string, width int, password bool) textinput.Mod
 }
 
 func newModelWizard(ctx context.Context, rootDir string, existing []*config.ModelConfig, client *http.Client, apiURL string) *modelWizard {
+	return newModelWizardWithTheme(ctx, rootDir, existing, client, apiURL, true)
+}
+
+func newModelWizardWithTheme(ctx context.Context, rootDir string, existing []*config.ModelConfig, client *http.Client, apiURL string, isDark bool) *modelWizard {
 	envMap, _ := dotenv.LoadFile(filepath.Join(rootDir, ".env"))
 	hasDef := false
 	for _, m := range existing {
@@ -265,6 +246,7 @@ func newModelWizard(ctx context.Context, rootDir string, existing []*config.Mode
 		step:               stepSelectModel,
 		width:              100,
 		height:             32,
+		styles:             newWizardStyles(isDark),
 		spin:               sp,
 		toolsOK:            true,
 		provSearch:         makeWizardInput("Type to filter providers (e.g. anthropic, openai, deepseek)...", 54, false),
@@ -278,7 +260,7 @@ func newModelWizard(ctx context.Context, rootDir string, existing []*config.Mode
 }
 
 func (m *modelWizard) Init() tea.Cmd {
-	return m.spin.Tick
+	return tea.Batch(m.spin.Tick, tea.RequestBackgroundColor)
 }
 
 func (m *modelWizard) startCatalogFetchCmd() tea.Cmd {
@@ -454,6 +436,10 @@ func (m *modelWizard) draft() ModelDraft {
 
 func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.BackgroundColorMsg:
+		m.styles = newWizardStyles(msg.IsDark())
+		return m, nil
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -463,8 +449,8 @@ func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.listHeight())
 		return m, nil
 
-	case tea.MouseMsg:
-		return m.handleMouse(msg)
+	case tea.MouseWheelMsg:
+		return m.handleMouseWheel(msg)
 
 	case spinner.TickMsg:
 		var cmd tea.Cmd
@@ -483,7 +469,7 @@ func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshProviders()
 		return m, textinput.Blink
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
 			m.cancelled = true
 			return m, tea.Quit
@@ -535,24 +521,23 @@ func (m *modelWizard) forwardToActiveInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *modelWizard) syncInputWidths() {
-	fw := m.frameWidth()
-	searchW := max(24, fw-24)
-	m.provSearch.Width = searchW
-	m.modSearch.Width = max(20, fw-36)
-	fieldW := max(24, fw-32)
-	m.localNameInput.Width = min(44, fieldW)
-	m.modelIDInput.Width = min(44, fieldW)
-	m.baseURLInput.Width = min(56, fieldW)
-	m.envVarInput.Width = min(36, fieldW)
-	m.apiKeyInput.Width = min(52, fieldW)
+	innerW := max(40, m.frameWidth()-6)
+	m.provSearch.SetWidth(max(20, innerW-20))
+	m.modSearch.SetWidth(max(16, innerW-40))
+	fieldW := max(20, innerW-24)
+	m.localNameInput.SetWidth(min(44, fieldW))
+	m.modelIDInput.SetWidth(min(44, fieldW))
+	m.baseURLInput.SetWidth(min(56, fieldW))
+	m.envVarInput.SetWidth(min(36, fieldW))
+	m.apiKeyInput.SetWidth(min(52, fieldW))
 }
 
-func (m *modelWizard) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if msg.Button != tea.MouseButtonWheelUp && msg.Button != tea.MouseButtonWheelDown {
+func (m *modelWizard) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
+	if msg.Button != tea.MouseWheelUp && msg.Button != tea.MouseWheelDown {
 		return m, nil
 	}
 	delta := 1
-	if msg.Button == tea.MouseButtonWheelUp {
+	if msg.Button == tea.MouseWheelUp {
 		delta = -1
 	}
 	switch m.step {
@@ -570,9 +555,9 @@ func (m *modelWizard) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *modelWizard) updateSelectModel(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *modelWizard) updateSelectModel(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	totalItems := len(m.existingModels) + 1
-	switch msg.Type {
+	switch msg.Code {
 	case tea.KeyEsc:
 		m.cancelled = true
 		return m, tea.Quit
@@ -603,8 +588,8 @@ func (m *modelWizard) updateSelectModel(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *modelWizard) updateProvider(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.Type {
+func (m *modelWizard) updateProvider(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.Code {
 	case tea.KeyEsc:
 		if m.provSearch.Value() != "" {
 			m.provSearch.SetValue("")
@@ -669,8 +654,8 @@ func (m *modelWizard) updateProvider(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m *modelWizard) updateModel(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.Type {
+func (m *modelWizard) updateModel(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.Code {
 	case tea.KeyEsc:
 		if m.modSearch.Value() != "" {
 			m.modSearch.SetValue("")
@@ -724,10 +709,10 @@ func (m *modelWizard) updateModel(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m *modelWizard) updateConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *modelWizard) updateConfig(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	const totalFields = 8 // 0..6 fields, 7 = Continue button
-	switch msg.Type {
-	case tea.KeyEsc:
+	switch msg.String() {
+	case "esc":
 		m.localNameInput.Blur()
 		m.modelIDInput.Blur()
 		m.baseURLInput.Blur()
@@ -739,21 +724,21 @@ func (m *modelWizard) updateConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.step = stepModel
 		}
 		return m, textinput.Blink
-	case tea.KeyUp, tea.KeyShiftTab:
+	case "up", "shift+tab":
 		m.cfgFocus = (m.cfgFocus + totalFields - 1) % totalFields
 		return m, m.focusConfigField()
-	case tea.KeyDown, tea.KeyTab:
+	case "down", "tab":
 		m.cfgFocus = (m.cfgFocus + 1) % totalFields
 		return m, m.focusConfigField()
-	case tea.KeyLeft:
+	case "left":
 		if m.cycleConfigOption(-1) {
 			return m, nil
 		}
-	case tea.KeyRight, tea.KeySpace:
+	case "right", "space":
 		if m.cycleConfigOption(1) {
 			return m, nil
 		}
-	case tea.KeyEnter:
+	case "enter":
 		if m.cfgFocus < totalFields-1 {
 			m.cfgFocus++
 			return m, m.focusConfigField()
@@ -809,21 +794,22 @@ func (m *modelWizard) cycleConfigOption(delta int) bool {
 		return false
 	}
 }
-func (m *modelWizard) updateCredentials(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+
+func (m *modelWizard) updateCredentials(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	const totalFields = 3 // 0:EnvVar, 1:APIKeyValue, 2:Save
-	switch msg.Type {
-	case tea.KeyEsc:
+	switch msg.String() {
+	case "esc":
 		m.envVarInput.Blur()
 		m.apiKeyInput.Blur()
 		m.step = stepConfig
 		return m, m.focusConfigField()
-	case tea.KeyUp, tea.KeyShiftTab:
+	case "up", "shift+tab":
 		m.credFocus = (m.credFocus + totalFields - 1) % totalFields
 		return m, m.focusCredField()
-	case tea.KeyDown, tea.KeyTab:
+	case "down", "tab":
 		m.credFocus = (m.credFocus + 1) % totalFields
 		return m, m.focusCredField()
-	case tea.KeyEnter:
+	case "enter":
 		if m.credFocus < totalFields-1 {
 			m.credFocus++
 			return m, m.focusCredField()
@@ -840,36 +826,36 @@ func (m *modelWizard) updateCredentials(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m.forwardToActiveInput(msg)
 }
 
-func (m *modelWizard) View() string {
+func (m *modelWizard) View() tea.View {
 	var body strings.Builder
 
 	if m.step == stepSelectModel {
-		body.WriteString(styleStepActive.Render("⚠ SETUP MODE"))
-		body.WriteString("  " + styleTitle.Render("weft setup"))
-		body.WriteString("  " + styleSubtitle.Render("Choose a model or configure a new one"))
+		body.WriteString(m.styles.stepActive.Render("⚠ SETUP MODE"))
+		body.WriteString("  " + m.styles.title.Render("weft setup"))
+		body.WriteString("  " + m.styles.subtitle.Render("Choose a model or configure a new one"))
 		body.WriteString("\n\n")
 		body.WriteString(m.viewSelectModel())
-		return m.placeFrame(body.String())
+		return m.makeView(m.placeFrame(body.String()))
 	}
 
-	body.WriteString(styleStepActive.Render("⚠ SETUP MODE"))
-	body.WriteString("  " + styleTitle.Render("weft setup — Configure Model"))
+	body.WriteString(m.styles.stepActive.Render("⚠ SETUP MODE"))
+	body.WriteString("  " + m.styles.title.Render("weft setup — Configure Model"))
 	body.WriteString("  ")
-	body.WriteString(styleSubtitle.Render("(source: models.dev)"))
+	body.WriteString(m.styles.subtitle.Render("(source: models.dev)"))
 	body.WriteString("\n")
 	body.WriteString(m.renderStepsHeader())
 	body.WriteString("\n\n")
 
 	if m.loadErr != "" {
-		body.WriteString(styleBadgeWarn.Render("⚠ " + m.loadErr))
+		body.WriteString(m.styles.badgeWarn.Render("⚠ " + m.loadErr))
 		body.WriteString("\n\n")
 	}
 
 	switch m.step {
 	case stepLoading:
 		fmt.Fprintf(&body, "%s Fetching model catalog from %s...\n",
-			styleSelected.Render(m.spin.View()), m.apiURLOrDefault())
-		body.WriteString("\n" + styleHelp.Render("Ctrl+C to cancel"))
+			m.styles.selected.Render(m.spin.View()), m.apiURLOrDefault())
+		body.WriteString("\n" + m.styles.help.Render("Ctrl+C to cancel"))
 	case stepProvider:
 		body.WriteString(m.viewProvider())
 	case stepModel:
@@ -881,13 +867,20 @@ func (m *modelWizard) View() string {
 	}
 
 	if m.errMsg != "" {
-		body.WriteString("\n" + styleError.Render("✗ "+m.errMsg))
+		body.WriteString("\n" + m.styles.err.Render("✗ "+m.errMsg))
 	}
-	return m.placeFrame(body.String())
+	return m.makeView(m.placeFrame(body.String()))
+}
+
+func (m *modelWizard) makeView(content string) tea.View {
+	v := tea.NewView(content)
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	return v
 }
 
 func (m *modelWizard) placeFrame(content string) string {
-	card := styleFrame.Width(m.frameWidth()).Render(content)
+	card := m.styles.frame.Width(m.frameWidth()).Render(content)
 	if m.width > 0 && m.height > 0 {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, card)
 	}
@@ -900,10 +893,10 @@ func (m *modelWizard) viewSelectModel() string {
 	totalItems := len(m.existingModels) + 1
 
 	if len(m.existingModels) == 0 {
-		sb.WriteString(styleSubtitle.Render("No models configured in ./models/ yet. Start the guided wizard to add your first default model:"))
+		sb.WriteString(m.styles.subtitle.Render("No models configured in ./models/ yet. Start the guided wizard to add your first default model:"))
 		sb.WriteString("\n\n")
 	} else {
-		sb.WriteString(styleSubtitle.Render("Default models appear first. Pick one for this setup session, or add a new model via models.dev:"))
+		sb.WriteString(m.styles.subtitle.Render("Default models appear first. Pick one for this setup session, or add a new model via models.dev:"))
 		sb.WriteString("\n\n")
 	}
 
@@ -920,10 +913,10 @@ func (m *modelWizard) viewSelectModel() string {
 			cursor := "  "
 			label := "+ Configure a new model (models.dev wizard)"
 			if m.selectCursor == i {
-				cursor = styleSelected.Render("▸ ")
-				label = styleBadgeAction.Render(label)
+				cursor = m.styles.selected.Render("▸ ")
+				label = m.styles.badgeAction.Render(label)
 			} else {
-				label = styleSubtitle.Render(label)
+				label = m.styles.subtitle.Render(label)
 			}
 			sb.WriteString(cursor + label + "\n")
 			continue
@@ -934,24 +927,24 @@ func (m *modelWizard) viewSelectModel() string {
 		namePlain := padRightDisplay(truncateDisplay(mod.Name, nameCol), nameCol)
 		nameStyled := namePlain
 		if i == m.selectCursor {
-			cursor = styleSelected.Render("▸ ")
-			nameStyled = styleSelected.Render(namePlain)
+			cursor = m.styles.selected.Render("▸ ")
+			nameStyled = m.styles.selected.Render(namePlain)
 		}
 		metaPlain := padRightDisplay(truncateDisplay(fmt.Sprintf("%s / %s", mod.Provider, mod.EffectiveModelID()), metaCol), metaCol)
-		metaStyled := styleSubtitle.Render(metaPlain)
+		metaStyled := m.styles.subtitle.Render(metaPlain)
 
 		var badges []string
 		if mod.Default {
-			badges = append(badges, styleBadgeDefault.Render("★ default"))
+			badges = append(badges, m.styles.badgeDefault.Render("★ default"))
 		}
 		if mod.Vision {
-			badges = append(badges, styleBadgeVision.Render("vision"))
+			badges = append(badges, m.styles.badgeVision.Render("vision"))
 		}
 		if mod.Thinking.Enabled {
-			badges = append(badges, styleBadgeReason.Render("thinking"))
+			badges = append(badges, m.styles.badgeReason.Render("thinking"))
 		}
 		if len(mod.MissingEnvVars) > 0 {
-			badges = append(badges, styleBadgeWarn.Render("⚠ unset key"))
+			badges = append(badges, m.styles.badgeWarn.Render("⚠ unset key"))
 		}
 		sb.WriteString(cursor + nameStyled + " " + metaStyled)
 		if len(badges) > 0 {
@@ -961,10 +954,10 @@ func (m *modelWizard) viewSelectModel() string {
 	}
 
 	if totalItems > h {
-		sb.WriteString(renderScrollStatus(m.selectCursor, m.selectOffset, end, totalItems) + "\n")
+		sb.WriteString(m.renderScrollStatus(m.selectCursor, m.selectOffset, end, totalItems) + "\n")
 	}
 
-	sb.WriteString("\n" + styleHelp.Render("↑/↓ navigate · Enter select · Esc/Ctrl+C cancel"))
+	sb.WriteString("\n" + m.styles.help.Render("↑/↓ navigate · Enter select · Esc/Ctrl+C cancel"))
 	return sb.String()
 }
 
@@ -989,11 +982,11 @@ func (m *modelWizard) renderStepsHeader() string {
 	for _, item := range labels {
 		switch {
 		case m.step == item.step:
-			parts = append(parts, styleStepActive.Render(item.name))
+			parts = append(parts, m.styles.stepActive.Render(item.name))
 		case m.step > item.step:
-			parts = append(parts, styleStepDone.Render("✓ "+item.name))
+			parts = append(parts, m.styles.stepDone.Render("✓ "+item.name))
 		default:
-			parts = append(parts, styleStepDim.Render(item.name))
+			parts = append(parts, m.styles.stepDim.Render(item.name))
 		}
 	}
 	return strings.Join(parts, "  →  ")
@@ -1002,9 +995,9 @@ func (m *modelWizard) renderStepsHeader() string {
 func (m *modelWizard) viewProvider() string {
 	var sb strings.Builder
 	innerW := max(40, m.frameWidth()-6)
-	searchBox := styleActiveBox.Width(innerW).Render(
-		styleSubtitle.Render("Filter: ") + m.provSearch.View() +
-			"  " + styleSubtitle.Render(fmt.Sprintf("(%d)", len(m.provFiltered))),
+	searchBox := m.styles.activeBox.Width(innerW).Render(
+		m.styles.subtitle.Render("Filter: ") + m.provSearch.View() +
+			"  " + m.styles.subtitle.Render(fmt.Sprintf("(%d)", len(m.provFiltered))),
 	)
 	sb.WriteString(searchBox + "\n\n")
 
@@ -1019,8 +1012,8 @@ func (m *modelWizard) viewProvider() string {
 		if p.ID == customProviderID {
 			name := truncateDisplay(p.Name, innerW-4)
 			if i == m.provCursor {
-				cursor = styleSelected.Render("▸ ")
-				name = styleSelected.Render(name)
+				cursor = m.styles.selected.Render("▸ ")
+				name = m.styles.selected.Render(name)
 			}
 			sb.WriteString(cursor + name + "\n")
 			continue
@@ -1028,28 +1021,28 @@ func (m *modelWizard) viewProvider() string {
 		namePlain := padRightDisplay(truncateDisplay(p.Name, nameCol), nameCol)
 		nameStyled := namePlain
 		if i == m.provCursor {
-			cursor = styleSelected.Render("▸ ")
-			nameStyled = styleSelected.Render(namePlain)
+			cursor = m.styles.selected.Render("▸ ")
+			nameStyled = m.styles.selected.Render(namePlain)
 		}
-		meta := styleSubtitle.Render(truncateDisplay(fmt.Sprintf("[%s] %d models · %s", p.ID, len(p.Models), p.WeftProtocol()), metaMax))
+		meta := m.styles.subtitle.Render(truncateDisplay(fmt.Sprintf("[%s] %d models · %s", p.ID, len(p.Models), p.WeftProtocol()), metaMax))
 		sb.WriteString(cursor + nameStyled + " " + meta + "\n")
 	}
 	if len(m.provFiltered) == 0 {
-		sb.WriteString(styleSubtitle.Render("  (no providers match your filter)\n"))
+		sb.WriteString(m.styles.subtitle.Render("  (no providers match your filter)\n"))
 	} else if len(m.provFiltered) > h {
-		sb.WriteString(renderScrollStatus(m.provCursor, m.provOffset, end, len(m.provFiltered)) + "\n")
+		sb.WriteString(m.renderScrollStatus(m.provCursor, m.provOffset, end, len(m.provFiltered)) + "\n")
 	}
 
-	sb.WriteString("\n" + styleHelp.Render("Type to filter · ↑/↓ navigate · PgUp/PgDn page · Enter select · Esc back"))
+	sb.WriteString("\n" + m.styles.help.Render("Type to filter · ↑/↓ navigate · PgUp/PgDn page · Enter select · Esc back"))
 	return sb.String()
 }
 
 func (m *modelWizard) viewModel() string {
 	var sb strings.Builder
 	innerW := max(40, m.frameWidth()-6)
-	searchBox := styleActiveBox.Width(innerW).Render(
-		styleSelected.Render(m.selectedProv.Name) + styleSubtitle.Render("  /  Filter: ") + m.modSearch.View() +
-			"  " + styleSubtitle.Render(fmt.Sprintf("(%d)", len(m.modFiltered))),
+	searchBox := m.styles.activeBox.Width(innerW).Render(
+		m.styles.selected.Render(m.selectedProv.Name) + m.styles.subtitle.Render("  /  Filter: ") + m.modSearch.View() +
+			"  " + m.styles.subtitle.Render(fmt.Sprintf("(%d)", len(m.modFiltered))),
 	)
 	sb.WriteString(searchBox + "\n\n")
 
@@ -1064,24 +1057,24 @@ func (m *modelWizard) viewModel() string {
 		idPlain := padRightDisplay(truncateDisplay(mod.ID, idCol), idCol)
 		idStyled := idPlain
 		if i == m.modCursor {
-			cursor = styleSelected.Render("▸ ")
-			idStyled = styleSelected.Render(idPlain)
+			cursor = m.styles.selected.Render("▸ ")
+			idStyled = m.styles.selected.Render(idPlain)
 		}
 		limPlain := ""
 		if mod.Limit.Context > 0 {
 			limPlain = fmt.Sprintf("ctx:%dk", mod.Limit.Context/1000)
 		}
-		limStyled := styleSubtitle.Render(padRightDisplay(limPlain, limCol))
+		limStyled := m.styles.subtitle.Render(padRightDisplay(limPlain, limCol))
 
 		var badges []string
 		if mod.SupportsVision() {
-			badges = append(badges, styleBadgeVision.Render("vision"))
+			badges = append(badges, m.styles.badgeVision.Render("vision"))
 		}
 		if mod.Reasoning {
-			badges = append(badges, styleBadgeReason.Render("thinking"))
+			badges = append(badges, m.styles.badgeReason.Render("thinking"))
 		}
 		if strings.EqualFold(mod.Status, "deprecated") {
-			badges = append(badges, styleBadgeWarn.Render("deprecated"))
+			badges = append(badges, m.styles.badgeWarn.Render("deprecated"))
 		}
 		sb.WriteString(cursor + idStyled + " " + limStyled)
 		if len(badges) > 0 {
@@ -1090,15 +1083,15 @@ func (m *modelWizard) viewModel() string {
 		sb.WriteString("\n")
 	}
 	if len(m.modFiltered) == 0 {
-		sb.WriteString(styleSubtitle.Render("  (no models match your filter)\n"))
+		sb.WriteString(m.styles.subtitle.Render("  (no models match your filter)\n"))
 	} else if len(m.modFiltered) > h {
-		sb.WriteString(renderScrollStatus(m.modCursor, m.modOffset, end, len(m.modFiltered)) + "\n")
+		sb.WriteString(m.renderScrollStatus(m.modCursor, m.modOffset, end, len(m.modFiltered)) + "\n")
 	}
 
 	if len(m.modFiltered) > 0 && m.modCursor < len(m.modFiltered) {
 		cur := m.modFiltered[m.modCursor]
 		var info strings.Builder
-		fmt.Fprintf(&info, "%s  %s", styleSelected.Render(cur.Name), styleSubtitle.Render("("+cur.ID+")"))
+		fmt.Fprintf(&info, "%s  %s", m.styles.selected.Render(cur.Name), m.styles.subtitle.Render("("+cur.ID+")"))
 		var stats []string
 		if cur.Limit.Context > 0 {
 			stats = append(stats, fmt.Sprintf("Context: %dk", cur.Limit.Context/1000))
@@ -1114,15 +1107,15 @@ func (m *modelWizard) viewModel() string {
 			info.WriteString("\n" + strings.Join(stats, "  ·  "))
 		}
 		if opts := cur.EffortOptions(); len(opts) > 0 {
-			info.WriteString("\n" + styleSubtitle.Render("Thinking efforts: "+strings.Join(opts, ", ")))
+			info.WriteString("\n" + m.styles.subtitle.Render("Thinking efforts: "+strings.Join(opts, ", ")))
 		}
 		if cur.Description != "" {
-			info.WriteString("\n" + styleSubtitle.Render(truncateDisplay(cur.Description, max(50, innerW-4))))
+			info.WriteString("\n" + m.styles.subtitle.Render(truncateDisplay(cur.Description, max(50, innerW-4))))
 		}
-		sb.WriteString("\n" + styleBox.Width(innerW).Render(info.String()) + "\n")
+		sb.WriteString("\n" + m.styles.box.Width(innerW).Render(info.String()) + "\n")
 	}
 
-	sb.WriteString("\n" + styleHelp.Render("Type to filter · ↑/↓ navigate · PgUp/PgDn page · Enter select · Esc back"))
+	sb.WriteString("\n" + m.styles.help.Render("Type to filter · ↑/↓ navigate · PgUp/PgDn page · Enter select · Esc back"))
 	return sb.String()
 }
 
@@ -1158,25 +1151,25 @@ func (m *modelWizard) viewConfig() string {
 		cursor := "  "
 		val := r.val
 		if m.cfgFocus == r.idx {
-			cursor = styleSelected.Render("▸ ")
+			cursor = m.styles.selected.Render("▸ ")
 			if r.idx == 2 || r.idx == 4 || r.idx == 5 || r.idx == 6 {
-				val = styleSelected.Render(val)
+				val = m.styles.selected.Render(val)
 			}
 		}
-		labelStyled := styleFieldLabel.Render(padRightDisplay(r.label, labelCol))
+		labelStyled := m.styles.fieldLabel.Render(padRightDisplay(r.label, labelCol))
 		sb.WriteString(cursor + labelStyled + " : " + val + "\n")
 		if m.cfgFocus == r.idx && r.hint != "" {
-			sb.WriteString(strings.Repeat(" ", labelCol+5) + styleSubtitle.Render(r.hint) + "\n")
+			sb.WriteString(strings.Repeat(" ", labelCol+5) + m.styles.subtitle.Render(r.hint) + "\n")
 		}
 	}
 
 	sb.WriteString("\n")
 	btn := "  [ Continue to API Key → ]"
 	if m.cfgFocus == 7 {
-		btn = styleStepActive.Render("▸ Continue to API Key →")
+		btn = m.styles.stepActive.Render("▸ Continue to API Key →")
 	}
 	sb.WriteString(btn + "\n\n")
-	sb.WriteString(styleHelp.Render("↑/↓/Tab switch field · ←/→ cycle options · Enter next · Esc back"))
+	sb.WriteString(m.styles.help.Render("↑/↓/Tab switch field · ←/→ cycle options · Enter next · Esc back"))
 	return sb.String()
 }
 
@@ -1186,36 +1179,36 @@ func (m *modelWizard) viewCredentials() string {
 
 	envCursor := "  "
 	if m.credFocus == 0 {
-		envCursor = styleSelected.Render("▸ ")
+		envCursor = m.styles.selected.Render("▸ ")
 	}
-	envStatus := styleSubtitle.Render("leave empty for unauthenticated local model")
+	envStatus := m.styles.subtitle.Render("leave empty for unauthenticated local model")
 	if ev := strings.TrimSpace(m.envVarInput.Value()); ev != "" {
 		if existing, ok := m.envCheck(ev); ok && existing != "" {
-			envStatus = styleOK.Render("✓ already set in environment / .env")
+			envStatus = m.styles.ok.Render("✓ already set in environment / .env")
 		} else {
-			envStatus = styleBadgeWarn.Render("○ not yet set — paste key below to save to ./.env")
+			envStatus = m.styles.badgeWarn.Render("○ not yet set — paste key below to save to ./.env")
 		}
 	}
-	sb.WriteString(envCursor + styleFieldLabel.Render(padRightDisplay("Env variable name", labelCol)) + " : " + m.envVarInput.View() + "\n")
+	sb.WriteString(envCursor + m.styles.fieldLabel.Render(padRightDisplay("Env variable name", labelCol)) + " : " + m.envVarInput.View() + "\n")
 	sb.WriteString(strings.Repeat(" ", labelCol+5) + envStatus + "\n")
 
 	keyCursor := "  "
 	if m.credFocus == 1 {
-		keyCursor = styleSelected.Render("▸ ")
+		keyCursor = m.styles.selected.Render("▸ ")
 	}
-	sb.WriteString(keyCursor + styleFieldLabel.Render(padRightDisplay("API key (to .env)", labelCol)) + " : " + m.apiKeyInput.View() + "\n")
+	sb.WriteString(keyCursor + m.styles.fieldLabel.Render(padRightDisplay("API key (to .env)", labelCol)) + " : " + m.apiKeyInput.View() + "\n")
 
 	sb.WriteString("\n")
 	preview, _ := RenderModelMarkdown(m.draft())
-	sb.WriteString(styleSubtitle.Render(fmt.Sprintf("Preview — ./models/%s.md:", strings.TrimSpace(m.localNameInput.Value()))) + "\n")
-	sb.WriteString(styleActiveBox.Width(max(40, m.frameWidth()-6)).Render(strings.TrimRight(preview, "\n")) + "\n\n")
+	sb.WriteString(m.styles.subtitle.Render(fmt.Sprintf("Preview — ./models/%s.md:", strings.TrimSpace(m.localNameInput.Value()))) + "\n")
+	sb.WriteString(m.styles.activeBox.Width(max(40, m.frameWidth()-6)).Render(strings.TrimRight(preview, "\n")) + "\n\n")
 
 	btn := "  [ Save model & enter Setup TUI ]"
 	if m.credFocus == 2 {
-		btn = styleStepActive.Render("▸ Save model & enter Setup TUI")
+		btn = m.styles.stepActive.Render("▸ Save model & enter Setup TUI")
 	}
 	sb.WriteString(btn + "\n\n")
-	sb.WriteString(styleHelp.Render("↑/↓/Tab switch field · Enter confirm & save · Esc back · Ctrl+C cancel"))
+	sb.WriteString(m.styles.help.Render("↑/↓/Tab switch field · Enter confirm & save · Esc back · Ctrl+C cancel"))
 	return sb.String()
 }
 
@@ -1234,11 +1227,10 @@ func RunSetupModelSelector(
 	if !isTTY {
 		return runLineSetupModelSelector(existing, in, out)
 	}
-	wiz := newModelWizard(ctx, rootDir, existing, client, apiURL)
+	isDark := lipgloss.HasDarkBackground(os.Stdin, os.Stdout)
+	wiz := newModelWizardWithTheme(ctx, rootDir, existing, client, apiURL, isDark)
 	prog := tea.NewProgram(
 		wiz,
-		tea.WithAltScreen(),
-		tea.WithMouseCellMotion(),
 		tea.WithContext(ctx),
 	)
 	finalModel, err := prog.Run()
@@ -1301,7 +1293,7 @@ func runLineSetupModelSelector(models []*config.ModelConfig, in io.Reader, out i
 	return nil, fmt.Errorf("invalid model selection %q", choice)
 }
 
-func renderScrollStatus(cursor, offset, end, total int) string {
+func (m *modelWizard) renderScrollStatus(cursor, offset, end, total int) string {
 	status := fmt.Sprintf("  %d / %d", cursor+1, total)
 	if offset > 0 {
 		status += " · ↑ more"
@@ -1309,7 +1301,7 @@ func renderScrollStatus(cursor, offset, end, total int) string {
 	if end < total {
 		status += " · ↓ more"
 	}
-	return styleSubtitle.Render(status)
+	return m.styles.subtitle.Render(status)
 }
 
 func adjustScroll(cursor, offset, height int) int {

@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/llm"
@@ -94,7 +94,7 @@ func TestChatModelLayoutPopupThinkingAndApproval(t *testing.T) {
 	m := newChatModel(context.Background(), ctrl, true)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 
-	view := m.View()
+	view := m.View().Content
 	if gotW, gotH := lipgloss.Width(view), lipgloss.Height(view); gotW != 100 || gotH != 30 {
 		t.Fatalf("setup outer-framed view dimensions = %dx%d, want exact 100x30", gotW, gotH)
 	}
@@ -105,12 +105,13 @@ func TestChatModelLayoutPopupThinkingAndApproval(t *testing.T) {
 	}
 
 	// Typing "/f" triggers slash popup matching "/fix"
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/f")})
+	m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	m.Update(tea.KeyPressMsg{Code: 'f', Text: "f"})
 	if len(m.popupMatches) != 1 || m.popupMatches[0].Name != "/fix" {
 		t.Fatalf("expected /fix popup match, got %+v", m.popupMatches)
 	}
 	// Tab completes "/fix "
-	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
 	if m.input.Value() != "/fix " {
 		t.Fatalf("expected '/fix ' after Tab, got %q", m.input.Value())
 	}
@@ -125,11 +126,11 @@ func TestChatModelLayoutPopupThinkingAndApproval(t *testing.T) {
 		req:   tools.ApprovalRequest{ToolName: "write_file", Summary: "write_file ./agents/default.md"},
 		reply: replyCh,
 	})
-	if !strings.Contains(m.View(), "Approval Required") {
+	if !strings.Contains(m.View().Content, "Approval Required") {
 		t.Fatalf("expected inline approval card in view")
 	}
 	// Press 'a' for always allow
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	m.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
 	if dec := <-replyCh; dec != decisionAllowAlways {
 		t.Fatalf("expected decisionAllowAlways, got %v", dec)
 	}
@@ -139,13 +140,13 @@ func TestChatModelLayoutPopupThinkingAndApproval(t *testing.T) {
 	m.Update(turnFinishedMsg{})
 
 	// By default thinking is collapsed
-	collapsedView := m.View()
+	collapsedView := m.View().Content
 	if !strings.Contains(collapsedView, "Ctrl+T to expand") || strings.Contains(collapsedView, "Deep internal reasoning step.") {
 		t.Fatalf("expected collapsed thinking block by default:\n%s", collapsedView)
 	}
 	// Press Ctrl+T to expand thinking block
-	m.Update(tea.KeyMsg{Type: tea.KeyCtrlT})
-	expandedView := m.View()
+	m.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+	expandedView := m.View().Content
 	if !strings.Contains(expandedView, "Deep internal reasoning step.") {
 		t.Fatalf("expected expanded thinking block after Ctrl+T:\n%s", expandedView)
 	}
@@ -179,23 +180,23 @@ func TestChatPopupScrollingArgumentCompletionAndNarrowLayout(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 64, Height: 24})
 
 	// Narrow terminal must still match exact outer-framed dimensions without header/footer wrapping.
-	view := m.View()
+	view := m.View().Content
 	if gotW, gotH := lipgloss.Width(view), lipgloss.Height(view); gotW != 64 || gotH != 24 {
 		t.Fatalf("narrow setup view dimensions = %dx%d, want exact 64x24", gotW, gotH)
 	}
 
 	// Open slash popup with 12 commands and navigate past the 8-row window to item 10.
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
 	if len(m.popupMatches) != 12 {
 		t.Fatalf("expected 12 popup matches, got %d", len(m.popupMatches))
 	}
 	for range 9 {
-		m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	}
 	if m.popupIndex != 9 || m.popupOffset == 0 {
 		t.Fatalf("expected popup scrolled to index 9, got idx=%d offset=%d", m.popupIndex, m.popupOffset)
 	}
-	popView := m.View()
+	popView := m.View().Content
 	if !strings.Contains(popView, "/jcmd") || !strings.Contains(popView, "10/12") {
 		t.Fatalf("expected scrolled item /jcmd and counter 10/12 in popup:\n%s", popView)
 	}
@@ -206,7 +207,7 @@ func TestChatPopupScrollingArgumentCompletionAndNarrowLayout(t *testing.T) {
 	if len(m.popupArgs) != 1 || m.popupArgs[0] != "reviewer" {
 		t.Fatalf("expected argument popup [reviewer], got %+v", m.popupArgs)
 	}
-	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
 	if m.input.Value() != "/agent reviewer" {
 		t.Fatalf("expected '/agent reviewer' after Tab, got %q", m.input.Value())
 	}
@@ -215,7 +216,7 @@ func TestChatPopupScrollingArgumentCompletionAndNarrowLayout(t *testing.T) {
 	m.busy = true
 	m.Update(usageUpdateMsg{usage: llm.Usage{InputTokens: 1500, OutputTokens: 400}})
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
-	liveView := m.View()
+	liveView := m.View().Content
 	if !strings.Contains(liveView, "↑2.0k ↓500") {
 		t.Fatalf("expected live accumulated token counter ↑2.0k ↓500 in header:\n%s", liveView)
 	}

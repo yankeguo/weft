@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/modelsdev"
@@ -173,9 +173,9 @@ func TestOrderedModelsAndUnifiedWizardFlow(t *testing.T) {
 	}
 	// Move cursor past the 3 existing models to index 3 ("+ Configure a new model")
 	for range 3 {
-		wiz.Update(tea.KeyMsg{Type: tea.KeyDown})
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	}
-	wiz.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if wiz.step != stepLoading {
 		t.Fatalf("expected stepLoading after choosing new model wizard, got %v", wiz.step)
 	}
@@ -185,11 +185,11 @@ func TestOrderedModelsAndUnifiedWizardFlow(t *testing.T) {
 	}
 
 	// Select DeepSeek -> deepseek-r1
-	wiz.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if wiz.step != stepModel {
 		t.Fatalf("expected stepModel, got %v", wiz.step)
 	}
-	wiz.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if wiz.step != stepConfig {
 		t.Fatalf("expected stepConfig, got %v", wiz.step)
 	}
@@ -201,15 +201,17 @@ func TestOrderedModelsAndUnifiedWizardFlow(t *testing.T) {
 
 	// Advance through all 8 config slots to stepCredentials
 	for range 8 {
-		wiz.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	}
 	if wiz.step != stepCredentials {
 		t.Fatalf("expected stepCredentials, got %v", wiz.step)
 	}
 
-	wiz.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("sk-ds-123")})
-	wiz.Update(tea.KeyMsg{Type: tea.KeyEnter}) // move to Save
-	wiz.Update(tea.KeyMsg{Type: tea.KeyEnter}) // confirm
+	for _, r := range "sk-ds-123" {
+		wiz.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // move to Save
+	wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // confirm
 	if !wiz.completed {
 		t.Fatalf("expected wizard completed")
 	}
@@ -232,11 +234,11 @@ func TestOrderedModelsAndUnifiedWizardFlow(t *testing.T) {
 	}
 	wizMany := newModelWizard(context.Background(), root, many, nil, "")
 	wizMany.Update(tea.WindowSizeMsg{Width: 96, Height: 26})
-	v0 := wizMany.View()
+	v0 := wizMany.View().Content
 	if !strings.Contains(v0, "unset key") || !strings.Contains(v0, "↓ more") {
 		t.Fatalf("expected unset key badge and scroll indicator in viewSelectModel:\n%s", v0)
 	}
-	wizMany.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	wizMany.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
 	if wizMany.selectOffset == 0 {
 		t.Fatalf("expected PgDown to scroll selectOffset")
 	}

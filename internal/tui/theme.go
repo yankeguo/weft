@@ -1,6 +1,10 @@
 package tui
 
-import "github.com/charmbracelet/lipgloss"
+import (
+	"image/color"
+
+	"charm.land/lipgloss/v2"
+)
 
 // Theme holds adaptive dark/light styles shared across the weft TUI.
 type Theme struct {
@@ -65,22 +69,35 @@ type Theme struct {
 	ScrollNotice    lipgloss.Style
 }
 
-// DefaultTheme creates a polished adaptive theme for dark and light terminals.
+// DefaultTheme creates a polished theme for dark terminals.
 func DefaultTheme() Theme {
-	accent := lipgloss.AdaptiveColor{Light: "#0D7C66", Dark: "#5EEAD4"}
-	accent2 := lipgloss.AdaptiveColor{Light: "#4F46E5", Dark: "#818CF8"}
-	orange := lipgloss.AdaptiveColor{Light: "#EA580C", Dark: "#F97316"}
-	orangeBg := lipgloss.AdaptiveColor{Light: "#FFF7ED", Dark: "#2A1608"}
-	amber := lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"}
-	green := lipgloss.AdaptiveColor{Light: "#15803D", Dark: "#4ADE80"}
-	red := lipgloss.AdaptiveColor{Light: "#DC2626", Dark: "#F87171"}
-	cyan := lipgloss.AdaptiveColor{Light: "#0369A1", Dark: "#38BDF8"}
-	border := lipgloss.AdaptiveColor{Light: "#D1D5DB", Dark: "#374151"}
-	muted := lipgloss.AdaptiveColor{Light: "#6B7280", Dark: "#9CA3AF"}
-	dimText := lipgloss.AdaptiveColor{Light: "#9CA3AF", Dark: "#6B7280"}
-	fg := lipgloss.AdaptiveColor{Light: "#111827", Dark: "#F3F4F6"}
-	headerBg := lipgloss.AdaptiveColor{Light: "#F3F4F6", Dark: "#161B26"}
-	badgeBg := lipgloss.AdaptiveColor{Light: "#E5E7EB", Dark: "#1F2937"}
+	return NewTheme(true)
+}
+
+// NewTheme creates a polished adaptive theme for dark or light terminals.
+func NewTheme(isDark bool) Theme {
+	ld := lipgloss.LightDark(isDark)
+	pick := func(light, dark string) color.Color {
+		return ld(lipgloss.Color(light), lipgloss.Color(dark))
+	}
+
+	accent := pick("#0D7C66", "#5EEAD4")
+	accent2 := pick("#4F46E5", "#818CF8")
+	orange := pick("#EA580C", "#F97316")
+	orangeBg := pick("#FFF7ED", "#2A1608")
+	amber := pick("#B45309", "#FBBF24")
+	green := pick("#15803D", "#4ADE80")
+	red := pick("#DC2626", "#F87171")
+	cyan := pick("#0369A1", "#38BDF8")
+	border := pick("#D1D5DB", "#374151")
+	muted := pick("#6B7280", "#9CA3AF")
+	dimText := pick("#9CA3AF", "#6B7280")
+	fg := pick("#111827", "#F3F4F6")
+	headerBg := pick("#F3F4F6", "#161B26")
+	badgeBg := pick("#E5E7EB", "#1F2937")
+	onAccent := pick("#FFFFFF", "#0B1020")
+	onOrange := pick("#FFFFFF", "#1A0A00")
+	onRed := pick("#FFFFFF", "#FFFFFF")
 
 	return Theme{
 		Brand: lipgloss.NewStyle().
@@ -88,12 +105,12 @@ func DefaultTheme() Theme {
 			Foreground(accent),
 		ModeBadge: lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#0B1020"}).
+			Foreground(onAccent).
 			Background(accent).
 			Padding(0, 1),
 		SetupBadge: lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#1A0A00"}).
+			Foreground(onOrange).
 			Background(orange).
 			Padding(0, 1),
 		SetupOuterFrame: lipgloss.NewStyle().
@@ -212,12 +229,12 @@ func DefaultTheme() Theme {
 			Foreground(amber),
 		ApprovalKey: lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#0B1020"}).
+			Foreground(onAccent).
 			Background(green).
 			Padding(0, 1),
 		ApprovalKeyDeny: lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#FFFFFF"}).
+			Foreground(onRed).
 			Background(red).
 			Padding(0, 1),
 		DiffAdd: lipgloss.NewStyle().

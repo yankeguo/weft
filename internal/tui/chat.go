@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	"github.com/charmbracelet/bubbles/textarea"
-	"github.com/charmbracelet/bubbles/viewport"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textarea"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/llm"
@@ -117,15 +117,13 @@ type DiagItem struct {
 
 // Run launches the full-screen Bubble Tea TUI for the provided Controller.
 func Run(ctx context.Context, ctrl Controller) error {
-	// Detect dark/light terminal background ONCE before entering Bubble Tea alt-screen
-	// so Glamour never issues competing OSC 11 terminal queries mid-session.
-	isDark := lipgloss.HasDarkBackground()
+	// Detect initial dark/light background once before entering Bubble Tea alt-screen;
+	// Bubble Tea v2 also delivers tea.BackgroundColorMsg dynamically via Init.
+	isDark := lipgloss.HasDarkBackground(os.Stdin, os.Stdout)
 
 	m := newChatModel(ctx, ctrl, isDark)
 	prog := tea.NewProgram(
 		m,
-		tea.WithAltScreen(),
-		tea.WithMouseCellMotion(),
 		tea.WithContext(ctx),
 	)
 	m.program = prog
@@ -269,7 +267,7 @@ func newChatModel(ctx context.Context, ctrl Controller, isDark bool) *chatModel 
 	m := &chatModel{
 		rootCtx:           ctx,
 		ctrl:              ctrl,
-		theme:             DefaultTheme(),
+		theme:             NewTheme(isDark),
 		md:                NewMarkdownRenderer(isDark),
 		input:             ta,
 		spin:              sp,
@@ -284,17 +282,31 @@ func newChatModel(ctx context.Context, ctrl Controller, isDark bool) *chatModel 
 }
 
 func (m *chatModel) Init() tea.Cmd {
-	// Only blink cursor while idle; spinner starts when a turn begins to keep idle CPU at 0%.
-	return textarea.Blink
+	// Only blink cursor & query terminal theme while idle; spinner starts when a turn begins.
+	return tea.Batch(textarea.Blink, tea.RequestBackgroundColor)
 }
 
 func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.BackgroundColorMsg:
+		isDark := msg.IsDark()
+		m.theme = NewTheme(isDark)
+		m.md = NewMarkdownRenderer(isDark)
+		for i := range m.blocks {
+			m.blocks[i].cachedWidth = 0
+			m.blocks[i].cachedRender = ""
+		}
+		m.relayout(false)
+		return m, nil
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
 		if !m.ready {
-			m.viewport = viewport.New(m.width, max(4, m.height-8))
+			m.viewport = viewport.New(
+				viewport.WithWidth(m.width),
+				viewport.WithHeight(max(4, m.height-8)),
+			)
 			m.viewport.MouseWheelEnabled = true
 			m.viewport.MouseWheelDelta = 3
 			m.ready = true
@@ -455,7 +467,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, cmd
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}
 
@@ -466,7 +478,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// 1. Inline tool approval card has top key priority (still allowing viewport scroll to inspect context).
 	if m.pendingApproval != nil {
 		switch strings.ToLower(msg.String()) {
@@ -571,7 +583,7 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	if m.busy {
 		// While busy, allow arrow-key scrolling of the conversation!
-		switch msg.Type {
+		switch msg.Code {
 		case tea.KeyUp:
 			m.viewport.ScrollUp(2)
 		case tea.KeyDown:
@@ -586,7 +598,7 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// 3. Floating autocomplete popup navigation & completion (commands OR command arguments).
 	if m.hasPopup() {
 		total := m.popupLen()
-		switch msg.Type {
+		switch msg.Code {
 		case tea.KeyUp:
 			if m.popupIndex > 0 {
 				m.popupIndex--
@@ -606,7 +618,7 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// 4. Fallback Tab argument completion when popup was dismissed with Esc.
-	if msg.Type == tea.KeyTab {
+	if msg.Code == tea.KeyTab {
 		raw := m.input.Value()
 		if strings.HasPrefix(raw, "/") && strings.ContainsRune(raw, ' ') && !strings.ContainsRune(raw, '\n') {
 			cmd, arg, _ := strings.Cut(raw, " ")
@@ -623,7 +635,7 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// 5. Prompt history browsing when input is a single line and no popup is open.
 	if !strings.ContainsRune(m.input.Value(), '\n') && !m.hasPopup() {
-		if msg.Type == tea.KeyUp && len(m.history) > 0 {
+		if msg.Code == tea.KeyUp && len(m.history) > 0 {
 			if m.historyIdx == -1 {
 				m.historyDraft = m.input.Value()
 				m.historyIdx = len(m.history) - 1
@@ -635,7 +647,7 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.syncInputHeightAndPopup()
 			return m, nil
 		}
-		if msg.Type == tea.KeyDown && m.historyIdx != -1 {
+		if msg.Code == tea.KeyDown && m.historyIdx != -1 {
 			if m.historyIdx+1 < len(m.history) {
 				m.historyIdx++
 				m.input.SetValue(m.history[m.historyIdx])
@@ -650,7 +662,7 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// 6. Submit on bare Enter (Ctrl+J / Alt+Enter handled by textarea InsertNewline).
-	if msg.Type == tea.KeyEnter && !msg.Alt {
+	if msg.Code == tea.KeyEnter && !msg.Mod.Contains(tea.ModAlt) {
 		val := strings.TrimSpace(m.input.Value())
 		if len(m.popupMatches) > 0 && strings.HasPrefix(val, "/") && !strings.ContainsRune(val, ' ') {
 			chosen := m.popupMatches[m.popupIndex]
@@ -973,7 +985,7 @@ func (m *chatModel) relayout(forceBottom bool) {
 	isSetup := st.Mode == "setup"
 	iw := m.innerWidth(isSetup)
 	ih := m.innerHeight(isSetup)
-	m.input.SetWidth(max(20, iw-6))
+	m.input.SetWidth(max(20, iw-4))
 
 	headerH := lipgloss.Height(m.renderHeader(st, iw))
 	approvalH := 0
@@ -991,8 +1003,8 @@ func (m *chatModel) relayout(forceBottom bool) {
 	if vpHeight < 3 {
 		vpHeight = 3
 	}
-	m.viewport.Width = iw
-	m.viewport.Height = vpHeight
+	m.viewport.SetWidth(iw)
+	m.viewport.SetHeight(vpHeight)
 	m.refreshViewport(forceBottom, false)
 }
 
@@ -1012,33 +1024,39 @@ func (m *chatModel) refreshViewport(forceBottom, newContent bool) {
 	}
 }
 
-func (m *chatModel) View() string {
+func (m *chatModel) View() tea.View {
+	var out string
 	if !m.ready {
-		return "Initializing weft..."
-	}
-	st := m.ctrl.Status()
-	isSetup := st.Mode == "setup"
-	iw := m.innerWidth(isSetup)
-	ih := m.innerHeight(isSetup)
+		out = "Initializing weft..."
+	} else {
+		st := m.ctrl.Status()
+		isSetup := st.Mode == "setup"
+		iw := m.innerWidth(isSetup)
 
-	var sections []string
-	sections = append(sections, m.renderHeader(st, iw))
-	sections = append(sections, m.viewport.View())
-	if m.pendingApproval != nil {
-		sections = append(sections, m.renderApprovalCard(iw))
-	} else if m.hasPopup() {
-		sections = append(sections, m.renderSlashPopup(iw))
+		var sections []string
+		sections = append(sections, m.renderHeader(st, iw))
+		sections = append(sections, m.viewport.View())
+		if m.pendingApproval != nil {
+			sections = append(sections, m.renderApprovalCard(iw))
+		} else if m.hasPopup() {
+			sections = append(sections, m.renderSlashPopup(iw))
+		}
+		sections = append(sections, m.renderInputArea(st, iw))
+		sections = append(sections, m.renderFooter(st, iw))
+		content := lipgloss.JoinVertical(lipgloss.Left, sections...)
+		if isSetup {
+			out = m.theme.SetupOuterFrame.
+				Width(m.width).
+				Height(m.height).
+				Render(content)
+		} else {
+			out = content
+		}
 	}
-	sections = append(sections, m.renderInputArea(st, iw))
-	sections = append(sections, m.renderFooter(st, iw))
-	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
-	if isSetup {
-		return m.theme.SetupOuterFrame.
-			Width(iw).
-			Height(ih).
-			Render(content)
-	}
-	return content
+	v := tea.NewView(out)
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	return v
 }
 
 func (m *chatModel) renderHeader(st StatusSnapshot, iw int) string {
@@ -1365,13 +1383,13 @@ func (m *chatModel) renderBlock(b *Block, width, iw int) string {
 
 func (m *chatModel) renderApprovalCard(iw int) string {
 	req := m.pendingApproval.req
-	boxW := max(30, iw-2)
+	boxW := max(30, iw)
 	var sb strings.Builder
 	sb.WriteString(m.theme.ApprovalTitle.Render(fmt.Sprintf("Approval Required · %s", req.ToolName)))
 	sb.WriteString("\n")
-	sb.WriteString(m.theme.HeaderVal.Render(truncateSingleLine(req.Summary, max(24, boxW-6))))
+	sb.WriteString(m.theme.HeaderVal.Render(truncateSingleLine(req.Summary, max(24, boxW-4))))
 	if strings.TrimSpace(req.Detail) != "" && req.Detail != req.Summary {
-		sb.WriteString("\n" + m.styleApprovalDetail(req.Detail, boxW-6))
+		sb.WriteString("\n" + m.styleApprovalDetail(req.Detail, boxW-4))
 	}
 	sb.WriteString("\n\n")
 	sb.WriteString(m.theme.ApprovalKey.Render("y / Enter") + " Allow once   ")
@@ -1404,7 +1422,7 @@ func (m *chatModel) styleApprovalDetail(detail string, maxCols int) string {
 }
 
 func (m *chatModel) renderSlashPopup(iw int) string {
-	boxW := max(30, iw-2)
+	boxW := max(30, iw)
 	innerW := max(24, boxW-4)
 	total := m.popupLen()
 	visible := min(total, maxPopupRows)
@@ -1462,7 +1480,7 @@ func (m *chatModel) renderSlashPopup(iw int) string {
 }
 
 func (m *chatModel) renderInputArea(st StatusSnapshot, iw int) string {
-	boxW := max(24, iw-2)
+	boxW := max(24, iw)
 	content := m.input.View()
 	if len(st.PendingImages) > 0 {
 		var badges []string
@@ -1531,7 +1549,7 @@ func (m *chatModel) renderFooter(st StatusSnapshot, iw int) string {
 	right := ""
 	if m.hasUnseenOutput && !m.viewport.AtBottom() {
 		right = m.theme.ScrollNotice.Render("↓ New output (End)") + " "
-	} else if m.viewport.TotalLineCount() > m.viewport.Height {
+	} else if m.viewport.TotalLineCount() > m.viewport.Height() {
 		pct := int(m.viewport.ScrollPercent() * 100)
 		right = m.theme.Muted.Render(fmt.Sprintf("%d%% ", pct))
 	}

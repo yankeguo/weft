@@ -12,7 +12,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"golang.org/x/term"
 
 	"github.com/yankeguo/weft/internal/agent"
@@ -75,6 +75,10 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 	}
 
 	color := a.useStdoutColor()
+	var styles cliPalette
+	if color {
+		styles = newCLIPalette(a.hasDarkBackground())
+	}
 	fmt.Fprintf(a.Stdout, "Root dir:    %s\n", reg.RootDir)
 	fmt.Fprintf(a.Stdout, "User:        %s (workspace: %s)\n", base.User, filepath.Join(session.UsersRoot(reg.RootDir), base.User, "workspace"))
 	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s)\n", len(reg.Models), len(reg.Agents), len(reg.Skills))
@@ -83,7 +87,7 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 	if len(diags) == 0 {
 		status := "Status: OK (no errors or warnings)"
 		if color {
-			status = cliStyleGreen.Render("✓ ") + status
+			status = styles.green.Render("✓ ") + status
 		}
 		fmt.Fprintln(a.Stdout, status)
 		return nil
@@ -96,12 +100,12 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 			warnCount++
 		}
 		if color {
-			sev := cliStyleAmber.Render("[warning]")
+			sev := styles.amber.Render("[warning]")
 			if d.Severity == "error" {
-				sev = cliStyleRed.Render("[error]  ")
+				sev = styles.red.Render("[error]  ")
 			}
 			if d.File != "" {
-				fmt.Fprintf(a.Stdout, "  %s %s: %s\n", sev, cliStyleBold.Render(config.RelDisplayPath(reg.RootDir, d.File)), d.Message)
+				fmt.Fprintf(a.Stdout, "  %s %s: %s\n", sev, styles.bold.Render(config.RelDisplayPath(reg.RootDir, d.File)), d.Message)
 			} else {
 				fmt.Fprintf(a.Stdout, "  %s %s\n", sev, d.Message)
 			}
@@ -167,7 +171,7 @@ func (a *App) cmdModels(base commonFlags, args []string) error {
 			config.RelDisplayPath(reg.RootDir, m.SourcePath),
 		})
 	}
-	renderCLITable(a.Stdout, a.useStdoutColor(), []string{"NAME", "PROVIDER", "MODEL ID", "VISION", "THINKING", "SOURCE"}, rows)
+	a.renderCLITable([]string{"NAME", "PROVIDER", "MODEL ID", "VISION", "THINKING", "SOURCE"}, rows)
 	return nil
 }
 
@@ -259,7 +263,7 @@ func (a *App) cmdAgents(base commonFlags, args []string) error {
 			config.RelDisplayPath(reg.RootDir, ag.SourcePath),
 		})
 	}
-	renderCLITable(a.Stdout, a.useStdoutColor(), []string{"NAME", "MODEL", "SUBAGENTS", "DESCRIPTION", "SOURCE"}, rows)
+	a.renderCLITable([]string{"NAME", "MODEL", "SUBAGENTS", "DESCRIPTION", "SOURCE"}, rows)
 	return nil
 }
 
@@ -311,7 +315,7 @@ func (a *App) cmdSkills(base commonFlags, args []string) error {
 			config.RelDisplayPath(reg.RootDir, sk.BaseDir),
 		})
 	}
-	renderCLITable(a.Stdout, a.useStdoutColor(), []string{"NAME", "FILES", "DESCRIPTION", "DIR"}, rows)
+	a.renderCLITable([]string{"NAME", "FILES", "DESCRIPTION", "DIR"}, rows)
 	return nil
 }
 
@@ -373,7 +377,7 @@ func (a *App) cmdSessions(base commonFlags, args []string) error {
 			fmt.Fprintf(a.Stdout, "No sessions found under %s.\n", session.UsersRoot(reg.RootDir))
 			return nil
 		}
-		renderCLITable(a.Stdout, a.useStdoutColor(), []string{"USER", "SESSION ID", "MODEL", "AGENT", "MSGS", "ASSETS", "TITLE"}, rows)
+		a.renderCLITable([]string{"USER", "SESSION ID", "MODEL", "AGENT", "MSGS", "ASSETS", "TITLE"}, rows)
 		return nil
 	case "show":
 		if fs.NArg() < 2 {
@@ -552,14 +556,26 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 	return err
 }
 
-var (
-	cliStyleHeader = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#374151", Dark: "#9CA3AF"})
-	cliStyleBold   = lipgloss.NewStyle().Bold(true)
-	cliStyleAccent = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#0D7C66", Dark: "#5EEAD4"})
-	cliStyleGreen  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#15803D", Dark: "#4ADE80"})
-	cliStyleAmber  = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"})
-	cliStyleRed    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#DC2626", Dark: "#F87171"})
-)
+type cliPalette struct {
+	header lipgloss.Style
+	bold   lipgloss.Style
+	accent lipgloss.Style
+	green  lipgloss.Style
+	amber  lipgloss.Style
+	red    lipgloss.Style
+}
+
+func newCLIPalette(isDark bool) cliPalette {
+	ld := lipgloss.LightDark(isDark)
+	return cliPalette{
+		header: lipgloss.NewStyle().Bold(true).Foreground(ld(lipgloss.Color("#374151"), lipgloss.Color("#9CA3AF"))),
+		bold:   lipgloss.NewStyle().Bold(true),
+		accent: lipgloss.NewStyle().Bold(true).Foreground(ld(lipgloss.Color("#0D7C66"), lipgloss.Color("#5EEAD4"))),
+		green:  lipgloss.NewStyle().Bold(true).Foreground(ld(lipgloss.Color("#15803D"), lipgloss.Color("#4ADE80"))),
+		amber:  lipgloss.NewStyle().Foreground(ld(lipgloss.Color("#B45309"), lipgloss.Color("#FBBF24"))),
+		red:    lipgloss.NewStyle().Bold(true).Foreground(ld(lipgloss.Color("#DC2626"), lipgloss.Color("#F87171"))),
+	}
+}
 
 func (a *App) useStdoutColor() bool {
 	if os.Getenv("NO_COLOR") != "" {
@@ -572,8 +588,22 @@ func (a *App) useStdoutColor() bool {
 	return term.IsTerminal(int(f.Fd()))
 }
 
+func (a *App) hasDarkBackground() bool {
+	inF, okIn := a.Stdin.(*os.File)
+	outF, okOut := a.Stdout.(*os.File)
+	if !okIn || !okOut || !term.IsTerminal(int(inF.Fd())) || !term.IsTerminal(int(outF.Fd())) {
+		return true
+	}
+	return lipgloss.HasDarkBackground(inF, outF)
+}
+
 // renderCLITable renders a Unicode/CJK-safe aligned table with optional TTY styling.
-func renderCLITable(w io.Writer, useColor bool, headers []string, rows [][]string) {
+func (a *App) renderCLITable(headers []string, rows [][]string) {
+	useColor := a.useStdoutColor()
+	var styles cliPalette
+	if useColor {
+		styles = newCLIPalette(a.hasDarkBackground())
+	}
 	widths := make([]int, len(headers))
 	for i, h := range headers {
 		widths[i] = lipgloss.Width(h)
@@ -602,9 +632,9 @@ func renderCLITable(w io.Writer, useColor bool, headers []string, rows [][]strin
 			if useColor {
 				switch {
 				case isHeader:
-					sb.WriteString(cliStyleHeader.Render(padded))
+					sb.WriteString(styles.header.Render(padded))
 				case i == 0 && strings.HasSuffix(val, "*"):
-					sb.WriteString(cliStyleAccent.Render(padded))
+					sb.WriteString(styles.accent.Render(padded))
 				default:
 					sb.WriteString(padded)
 				}
@@ -615,7 +645,7 @@ func renderCLITable(w io.Writer, useColor bool, headers []string, rows [][]strin
 				sb.WriteString("  ")
 			}
 		}
-		fmt.Fprintln(w, sb.String())
+		fmt.Fprintln(a.Stdout, sb.String())
 	}
 
 	writeRow(headers, true)
