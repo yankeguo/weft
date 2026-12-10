@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -22,22 +24,37 @@ import (
 	"github.com/yankeguo/weft/internal/tools"
 )
 
+const (
+	defaultHTTPUser = "http_user"
+
+	// Base64 expands binary payloads by 4/3, so allow ~28.7 MiB JSON for a 20 MiB image plus text/metadata.
+	maxTurnJSONBytes    = (session.MaxAssetBytes*4)/3 + 2*1024*1024
+	maxSmallJSONBytes   = 16 * 1024
+	maxUploadBodyBytes  = session.MaxAssetBytes + 1024*1024
+	maxMultipartMem     = 4 * 1024 * 1024
+	maxImagesPerTurn    = 10
+	defaultSSEKeepalive = 15 * time.Second
+)
+
 // Driver implements the generic HTTP + SSE channel (`type: http`).
 // It exposes a channel-agnostic REST/SSE API for web UIs, custom gateways, and automation.
 type Driver struct {
-	cfg     *config.ChannelConfig
-	runtime *channel.Runtime
-	broker  *channel.ApprovalBroker
+	cfg          *config.ChannelConfig
+	broker       *channel.ApprovalBroker
+	sseKeepalive time.Duration
+
 	mu      sync.Mutex
-	onMsg   func(context.Context, channel.InboundMessage)
+	runtime *channel.Runtime
+	logf    func(format string, args ...any)
 }
 
 // New creates a new generic HTTP/SSE channel Driver.
 // AttachRuntime must be called before serving HTTP requests (handled automatically by serve setup).
 func New(cfg *config.ChannelConfig) *Driver {
 	return &Driver{
-		cfg:    cfg,
-		broker: channel.NewApprovalBroker(),
+		cfg:          cfg,
+		broker:       channel.NewApprovalBroker(),
+		sseKeepalive: defaultSSEKeepalive,
 	}
 }
 
@@ -47,6 +64,22 @@ func (d *Driver) AttachRuntime(rt *channel.Runtime) {
 	d.mu.Lock()
 	d.runtime = rt
 	d.mu.Unlock()
+}
+
+// SetLogger implements channel.LoggerAware.
+func (d *Driver) SetLogger(logf func(format string, args ...any)) {
+	d.mu.Lock()
+	d.logf = logf
+	d.mu.Unlock()
+}
+
+func (d *Driver) log(format string, args ...any) {
+	d.mu.Lock()
+	fn := d.logf
+	d.mu.Unlock()
+	if fn != nil {
+		fn(format, args...)
+	}
 }
 
 func (d *Driver) Name() string                  { return d.cfg.Name }
@@ -64,16 +97,20 @@ func (d *Driver) Capabilities() channel.Capabilities {
 	}
 }
 
-func (d *Driver) Start(ctx context.Context, onMessage func(context.Context, channel.InboundMessage)) error {
-	d.mu.Lock()
-	d.onMsg = onMessage
-	d.mu.Unlock()
+func (d *Driver) Start(ctx context.Context, _ func(context.Context, channel.InboundMessage)) error {
+	tok := strings.TrimSpace(d.cfg.AuthToken)
+	rawTok := strings.TrimSpace(d.cfg.RawAuthToken)
+	if tok == "" && rawTok != "" {
+		d.log("[channel:%s] ERROR: auth_token %q resolved to empty; failing closed with HTTP 503 until configured", d.cfg.Name, rawTok)
+	} else if tok == "" {
+		d.log("[channel:%s] WARNING: HTTP channel has no auth_token configured; endpoints are accessible without authentication", d.cfg.Name)
+	}
 	<-ctx.Done()
 	return nil
 }
 
 func (d *Driver) NewResponder(_ context.Context, _ channel.InboundMessage) (channel.TurnResponder, error) {
-	return &bufferedResponder{driver: d}, nil
+	return newBufferedResponder(d), nil
 }
 
 func (d *Driver) OnSessionReset(sessionKey string) {
@@ -107,21 +144,40 @@ func (d *Driver) RegisterHTTP(mux *http.ServeMux) {
 
 func (d *Driver) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if tok := strings.TrimSpace(d.cfg.AuthToken); tok != "" {
-			auth := strings.TrimSpace(r.Header.Get("Authorization"))
-			const bearer = "Bearer "
-			if !strings.HasPrefix(auth, bearer) {
+		tok := strings.TrimSpace(d.cfg.AuthToken)
+		rawTok := strings.TrimSpace(d.cfg.RawAuthToken)
+		// Fail closed if auth_token was configured (e.g. via ${ENV_VAR}) but resolved to empty.
+		if tok == "" && rawTok != "" {
+			writeJSONError(w, http.StatusServiceUnavailable, "channel auth_token is unresolved; refusing request")
+			return
+		}
+		if tok != "" {
+			got, ok := parseBearerToken(r.Header.Get("Authorization"))
+			if !ok {
+				w.Header().Set("WWW-Authenticate", "Bearer")
 				writeJSONError(w, http.StatusUnauthorized, "missing bearer token")
 				return
 			}
-			got := strings.TrimSpace(auth[len(bearer):])
 			if subtle.ConstantTimeCompare([]byte(got), []byte(tok)) != 1 {
+				w.Header().Set("WWW-Authenticate", "Bearer")
 				writeJSONError(w, http.StatusUnauthorized, "invalid bearer token")
 				return
 			}
 		}
 		next(w, r)
 	}
+}
+
+func parseBearerToken(header string) (string, bool) {
+	auth := strings.TrimSpace(header)
+	if len(auth) < 7 || !strings.EqualFold(auth[:6], "bearer") || (auth[6] != ' ' && auth[6] != '\t') {
+		return "", false
+	}
+	tok := strings.TrimSpace(auth[7:])
+	if tok == "" {
+		return "", false
+	}
+	return tok, true
 }
 
 type turnRequestBody struct {
@@ -142,7 +198,7 @@ type turnRequestBody struct {
 
 func (d *Driver) handleTurns(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "POST required")
+		writeMethodNotAllowed(w, http.MethodPost, "POST required")
 		return
 	}
 	rt := d.getRuntime()
@@ -152,27 +208,94 @@ func (d *Driver) handleTurns(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body turnRequestBody
-	if err := json.NewDecoder(io.LimitReader(r.Body, session.MaxAssetBytes+1024*1024)).Decode(&body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+	if err := decodeJSONBody(w, r, maxTurnJSONBytes, &body); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
-	if strings.TrimSpace(body.User) == "" {
-		body.User = "http_user"
+
+	user := strings.TrimSpace(body.User)
+	if user == "" {
+		user = defaultHTTPUser
 	}
+	chatID := strings.TrimSpace(body.ChatID)
+	threadKey := strings.TrimSpace(body.ThreadKey)
+	thinking := strings.TrimSpace(body.Thinking)
+	approval := strings.TrimSpace(body.Approval)
+
+	// Enforce channel ACLs upfront so unauthorized callers receive 403 rather than 200 empty.
+	if !d.cfg.AllowsUser(user) {
+		writeJSONError(w, http.StatusForbidden, "user is not permitted by channel policy")
+		return
+	}
+	if body.IsGroup {
+		if !d.cfg.AllowsChat(chatID) {
+			writeJSONError(w, http.StatusForbidden, "chat is not permitted by channel policy")
+			return
+		}
+		if d.cfg.EffectiveGroupPolicy() == config.GroupPolicyDisabled {
+			writeJSONError(w, http.StatusForbidden, "group chats are disabled for this channel")
+			return
+		}
+	}
+
+	// Validate per-request overrides upfront (approval can only tighten, never escalate).
+	if approval != "" {
+		want := strings.ToLower(approval)
+		wantRank, ok := approvalRank(want)
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid approval override %q (expected readonly|ask|auto)", body.Approval))
+			return
+		}
+		base := d.cfg.EffectiveApproval(body.IsGroup)
+		baseRank, _ := approvalRank(base)
+		if wantRank > baseRank {
+			writeJSONError(w, http.StatusForbidden, fmt.Sprintf("cannot escalate approval mode from %q to %q", base, want))
+			return
+		}
+		approval = want
+	}
+	if thinking != "" {
+		if _, err := config.ParseThinkingEffort(thinking); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
 	if strings.TrimSpace(body.Text) == "" && len(body.Images) == 0 {
 		writeJSONError(w, http.StatusBadRequest, "text or images is required")
 		return
 	}
+	if len(body.Images) > maxImagesPerTurn {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("too many images (max %d)", maxImagesPerTurn))
+		return
+	}
 
-	var attachments []channel.InboundAttachment
+	var (
+		attachments     []channel.InboundAttachment
+		totalImageBytes int
+	)
 	for i, img := range body.Images {
-		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(img.Base64))
+		b64 := strings.TrimSpace(img.Base64)
+		if b64 == "" {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("images[%d]: base64 is required", i))
+			return
+		}
+		raw, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("images[%d]: invalid base64: %v", i, err))
 			return
 		}
+		if len(raw) == 0 {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("images[%d]: empty image payload", i))
+			return
+		}
 		if len(raw) > session.MaxAssetBytes {
 			writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("images[%d] exceeds max size", i))
+			return
+		}
+		totalImageBytes += len(raw)
+		if totalImageBytes > session.MaxAssetBytes {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "total images payload exceeds max allowed size")
 			return
 		}
 		fname := strings.TrimSpace(img.Filename)
@@ -187,29 +310,26 @@ func (d *Driver) handleTurns(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	wantStream := d.cfg.Streaming
-	if body.Stream != nil {
-		wantStream = *body.Stream
-	} else if r.URL.Query().Get("stream") == "false" {
-		wantStream = false
-	} else if accept := r.Header.Get("Accept"); strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/event-stream") {
-		wantStream = false
+	wantStream, err := d.negotiateStream(r, body.Stream)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	msg := channel.InboundMessage{
 		ChannelName:      d.cfg.Name,
 		ChannelType:      config.ChannelTypeHTTP,
-		ChatID:           body.ChatID,
-		ThreadKey:        body.ThreadKey,
+		ChatID:           chatID,
+		ThreadKey:        threadKey,
 		IsGroup:          body.IsGroup,
 		MentionedBot:     true,
-		SenderID:         body.User,
-		UserOverride:     body.User,
+		SenderID:         user,
+		UserOverride:     user,
 		Text:             body.Text,
 		Attachments:      attachments,
 		ReceivedAt:       time.Now().UTC(),
-		ThinkingOverride: body.Thinking,
-		ApprovalOverride: body.Approval,
+		ThinkingOverride: thinking,
+		ApprovalOverride: approval,
 	}
 
 	if wantStream {
@@ -221,44 +341,58 @@ func (d *Driver) handleTurns(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 		flusher.Flush()
 
+		turnCtx, turnCancel := context.WithCancel(r.Context())
+		defer turnCancel()
+
 		resp := &sseResponder{
-			driver:  d,
-			w:       w,
-			flusher: flusher,
-			starts:  make(map[string]time.Time),
+			driver:     d,
+			w:          w,
+			flusher:    flusher,
+			cancelTurn: turnCancel,
+			starts:     make(map[string]time.Time),
 		}
+		stopHB := resp.startKeepalive(d.sseKeepalive)
 		msg.ExplicitResponder = resp
-		rt.HandleMessage(r.Context(), msg)
+		rt.HandleMessage(turnCtx, msg)
+		stopHB()
 		return
 	}
 
-	resp := &bufferedResponder{driver: d}
+	resp := newBufferedResponder(d)
 	msg.ExplicitResponder = resp
 	rt.HandleMessage(r.Context(), msg)
 
-	w.Header().Set("Content-Type", "application/json")
-	if resp.err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"run_id":     resp.runID,
-			"session_id": resp.sessionID,
-			"error":      resp.err.Error(),
-		})
-		return
+	resp.writeHTTPResponse(w)
+}
+
+func (d *Driver) negotiateStream(r *http.Request, bodyStream *bool) (bool, error) {
+	if bodyStream != nil {
+		return *bodyStream, nil
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"run_id":     resp.runID,
-		"user":       resp.user,
-		"session_id": resp.sessionID,
-		"agent":      resp.agentName,
-		"model":      resp.modelName,
-		"text":       resp.finalText,
-		"files":      resp.files,
-		"usage":      resp.usage,
-	})
+	if qs := strings.TrimSpace(r.URL.Query().Get("stream")); qs != "" {
+		switch strings.ToLower(qs) {
+		case "true", "1":
+			return true, nil
+		case "false", "0":
+			return false, nil
+		default:
+			return false, fmt.Errorf("invalid stream query parameter %q (expected true|false)", qs)
+		}
+	}
+	accept := r.Header.Get("Accept")
+	hasJSON := strings.Contains(accept, "application/json")
+	hasSSE := strings.Contains(accept, "text/event-stream")
+	if hasJSON && !hasSSE {
+		return false, nil
+	}
+	if hasSSE && !hasJSON {
+		return true, nil
+	}
+	return d.cfg.Streaming, nil
 }
 
 func (d *Driver) handleRuns(w http.ResponseWriter, r *http.Request) {
@@ -272,7 +406,11 @@ func (d *Driver) handleRuns(w http.ResponseWriter, r *http.Request) {
 	runID := parts[0]
 
 	// DELETE /runs/{run_id} -> cancel active run
-	if len(parts) == 1 && r.Method == http.MethodDelete {
+	if len(parts) == 1 {
+		if r.Method != http.MethodDelete {
+			writeMethodNotAllowed(w, http.MethodDelete, "DELETE required")
+			return
+		}
 		rt := d.getRuntime()
 		if rt == nil {
 			writeJSONError(w, http.StatusServiceUnavailable, "runtime not attached")
@@ -287,14 +425,18 @@ func (d *Driver) handleRuns(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// POST /runs/{run_id}/approvals/{approval_id}
-	if len(parts) == 3 && parts[1] == "approvals" && r.Method == http.MethodPost {
+	if len(parts) == 3 && parts[1] == "approvals" && parts[2] != "" {
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost, "POST required")
+			return
+		}
 		approvalID := parts[2]
 		var body struct {
 			Decision string `json:"decision"`
 			Operator string `json:"operator"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
+		if err := decodeJSONBody(w, r, maxSmallJSONBytes, &body); err != nil {
+			writeDecodeError(w, err)
 			return
 		}
 		dec, err := channel.ParseApprovalDecision(body.Decision)
@@ -302,10 +444,18 @@ func (d *Driver) handleRuns(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		// HTTP requests are already authenticated via Bearer token; skip operator mismatch check unless operator provided.
-		checkOp := strings.TrimSpace(body.Operator) != ""
-		if _, err := d.broker.Resolve(approvalID, dec, strings.TrimSpace(body.Operator), d.cfg, checkOp); err != nil {
-			writeJSONError(w, http.StatusNotFound, err.Error())
+		operator := strings.TrimSpace(body.Operator)
+		// HTTP requests are already authenticated via Bearer token; enforce operator check when operator is provided.
+		checkOp := operator != ""
+		if _, err := d.broker.ResolveForRun(runID, approvalID, dec, operator, d.cfg, checkOp); err != nil {
+			switch {
+			case errors.Is(err, channel.ErrUnauthorizedApprover):
+				writeJSONError(w, http.StatusForbidden, err.Error())
+			case errors.Is(err, channel.ErrApprovalNotFound):
+				writeJSONError(w, http.StatusNotFound, err.Error())
+			default:
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+			}
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -329,16 +479,33 @@ func (d *Driver) handleFiles(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodPost:
-		if err := r.ParseMultipartForm(session.MaxAssetBytes + 1024*1024); err != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxUploadBodyBytes)
+		if err := r.ParseMultipartForm(maxMultipartMem); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size")
+				return
+			}
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("parse multipart form: %v", err))
 			return
 		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
+
 		user := strings.TrimSpace(r.FormValue("user"))
 		if user == "" {
 			writeJSONError(w, http.StatusBadRequest, "form field 'user' is required")
 			return
 		}
+		if !d.cfg.AllowsUser(user) {
+			writeJSONError(w, http.StatusForbidden, "user is not permitted by channel policy")
+			return
+		}
 		userKey := session.SanitizeUserKey(user)
+
 		file, hdr, err := r.FormFile("file")
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("form field 'file' is required: %v", err))
@@ -348,6 +515,11 @@ func (d *Driver) handleFiles(w http.ResponseWriter, r *http.Request) {
 
 		data, err := io.ReadAll(io.LimitReader(file, session.MaxAssetBytes+1))
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "file exceeds maximum allowed size")
+				return
+			}
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("read upload: %v", err))
 			return
 		}
@@ -363,19 +535,19 @@ func (d *Driver) handleFiles(w http.ResponseWriter, r *http.Request) {
 		}
 		iso, err := sandbox.PrepareUser(rt.Registry().RootDir, uctx, rt.IsolationMode())
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeJSONError(w, http.StatusInternalServerError, "failed to prepare user workspace")
 			return
 		}
 		sbFS, err := sandbox.OpenFS(uctx.WorkspaceDir, nil, iso.Cred)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeJSONError(w, http.StatusInternalServerError, "failed to open user workspace")
 			return
 		}
 		defer sbFS.Close()
 
 		rel, err := sbFS.WriteInboundFile("inbox", hdr.Filename, data)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			writeJSONError(w, http.StatusInternalServerError, "failed to save uploaded file")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -391,46 +563,83 @@ func (d *Driver) handleFiles(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "query parameters 'user' and 'path' are required")
 			return
 		}
-		userKey := session.SanitizeUserKey(user)
-		uctx, err := session.ResolveUserContext(rt.Registry().RootDir, userKey)
-		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+		if !d.cfg.AllowsUser(user) {
+			writeJSONError(w, http.StatusForbidden, "user is not permitted by channel policy")
 			return
 		}
-		sbFS, err := sandbox.OpenFS(uctx.WorkspaceDir, nil, sandbox.Credential{})
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		defer sbFS.Close()
-
 		clean := filepath.Clean(relPath)
 		if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 			writeJSONError(w, http.StatusForbidden, "path must stay inside user workspace")
 			return
 		}
-		data, err := sbFS.ReadFile(clean, session.MaxAssetBytes)
+
+		userKey := session.SanitizeUserKey(user)
+		uctx, exists, err := session.LookupUserContext(rt.Registry().RootDir, userKey)
 		if err != nil {
-			if errors.Is(err, http.ErrAbortHandler) {
+			writeJSONError(w, http.StatusBadRequest, "invalid user")
+			return
+		}
+		if !exists {
+			writeJSONError(w, http.StatusNotFound, "file not found")
+			return
+		}
+
+		sbFS, err := sandbox.OpenFS(uctx.WorkspaceDir, nil, sandbox.Credential{})
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writeJSONError(w, http.StatusNotFound, "file not found")
 				return
 			}
-			writeJSONError(w, http.StatusNotFound, err.Error())
+			writeJSONError(w, http.StatusInternalServerError, "failed to open user workspace")
+			return
+		}
+		defer sbFS.Close()
+
+		data, err := sbFS.ReadFile(clean, session.MaxAssetBytes)
+		if err != nil {
+			status, msg := classifyFileReadError(err)
+			writeJSONError(w, status, msg)
 			return
 		}
 		mimeType := http.DetectContentType(data[:min(len(data), 512)])
 		w.Header().Set("Content-Type", mimeType)
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(clean)))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		cd := mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(clean)})
+		if cd == "" {
+			cd = "attachment"
+		}
+		w.Header().Set("Content-Disposition", cd)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)
 
 	default:
-		writeJSONError(w, http.StatusMethodNotAllowed, "GET or POST required")
+		writeMethodNotAllowed(w, "GET, POST", "GET or POST required")
+	}
+}
+
+func classifyFileReadError(err error) (int, string) {
+	if errors.Is(err, os.ErrNotExist) {
+		return http.StatusNotFound, "file not found"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "exceeds max size"):
+		return http.StatusRequestEntityTooLarge, "file exceeds maximum allowed size"
+	case errors.Is(err, os.ErrPermission) ||
+		strings.Contains(msg, "access denied") ||
+		strings.Contains(msg, "escapes") ||
+		strings.Contains(msg, "outside"):
+		return http.StatusForbidden, "path must stay inside user workspace"
+	case strings.Contains(msg, "is a directory") || strings.Contains(msg, "not a regular file"):
+		return http.StatusBadRequest, "path must refer to a regular file"
+	default:
+		return http.StatusNotFound, "file not found"
 	}
 }
 
 func (d *Driver) handleResetThread(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "POST required")
+		writeMethodNotAllowed(w, http.MethodPost, "POST required")
 		return
 	}
 	rt := d.getRuntime()
@@ -442,21 +651,27 @@ func (d *Driver) handleResetThread(w http.ResponseWriter, r *http.Request) {
 		User      string `json:"user"`
 		ThreadKey string `json:"thread_key"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
+	if err := decodeJSONBody(w, r, maxSmallJSONBytes, &body); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
-	userKey := session.SanitizeUserKey(body.User)
-	if body.User == "" {
-		userKey = session.SanitizeUserKey("http_user")
+	user := strings.TrimSpace(body.User)
+	if user == "" {
+		user = defaultHTTPUser
 	}
-	sess, ag, m, err := rt.ResetChannelThread(d.cfg.Name, userKey, body.ThreadKey)
+	if !d.cfg.AllowsUser(user) {
+		writeJSONError(w, http.StatusForbidden, "user is not permitted by channel policy")
+		return
+	}
+	userKey := session.SanitizeUserKey(user)
+	sess, ag, m, err := rt.ResetChannelThread(d.cfg.Name, userKey, strings.TrimSpace(body.ThreadKey))
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":       userKey,
+		"thread_key": sess.Meta.ThreadKey,
 		"session_id": sess.Meta.ID,
 		"agent":      ag.Name,
 		"model":      m.Name,
@@ -469,8 +684,40 @@ func (d *Driver) getRuntime() *channel.Runtime {
 	return d.runtime
 }
 
+func approvalRank(mode string) (int, bool) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case config.ChannelApprovalReadOnly:
+		return 0, true
+	case config.ChannelApprovalAsk:
+		return 1, true
+	case config.ChannelApprovalAuto:
+		return 2, true
+	default:
+		return 0, false
+	}
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+		return
+	}
+	writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+}
+
 type deliveredFile struct {
 	Kind     string `json:"kind"`
+	Path     string `json:"path,omitempty"`
 	Filename string `json:"filename"`
 	MIMEType string `json:"mime_type"`
 	Size     int    `json:"size"`
@@ -486,7 +733,17 @@ type httpFileSender struct {
 }
 
 func (s *httpFileSender) SendFile(_ context.Context, filename string, data []byte, mimeType string) (string, error) {
-	s.emit.emitFileDelivered(deliveredFile{Kind: s.kind, Filename: filename, MIMEType: mimeType, Size: len(data)})
+	return s.SendFileWithPath(context.Background(), "", filename, data, mimeType)
+}
+
+func (s *httpFileSender) SendFileWithPath(_ context.Context, workspacePath, filename string, data []byte, mimeType string) (string, error) {
+	s.emit.emitFileDelivered(deliveredFile{
+		Kind:     s.kind,
+		Path:     workspacePath,
+		Filename: filename,
+		MIMEType: mimeType,
+		Size:     len(data),
+	})
 	return fmt.Sprintf("Delivered %s (%s, %d bytes) to HTTP client.", filename, mimeType, len(data)), nil
 }
 
@@ -494,26 +751,95 @@ func (s *httpFileSender) SendImage(ctx context.Context, filename string, data []
 	return s.SendFile(ctx, filename, data, mimeType)
 }
 
+func (s *httpFileSender) SendImageWithPath(ctx context.Context, workspacePath, filename string, data []byte, mimeType string) (string, error) {
+	return s.SendFileWithPath(ctx, workspacePath, filename, data, mimeType)
+}
+
 // sseResponder streams NDJSON SSE events to an HTTP response writer.
 type sseResponder struct {
-	driver  *Driver
-	w       http.ResponseWriter
-	flusher http.Flusher
-	mu      sync.Mutex
-	runID   string
-	starts  map[string]time.Time
+	driver       *Driver
+	w            http.ResponseWriter
+	flusher      http.Flusher
+	cancelTurn   context.CancelFunc
+	mu           sync.Mutex
+	runID        string
+	starts       map[string]time.Time
+	sawTextDelta bool
+	sawTurnEnd   bool
+	closed       bool
+}
+
+func (r *sseResponder) startKeepalive(interval time.Duration) func() {
+	if interval <= 0 {
+		return func() {}
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				if !r.sendKeepalive() {
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		close(stopCh)
+		<-doneCh
+	}
+}
+
+func (r *sseResponder) sendKeepalive() bool {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return false
+	}
+	_, err := io.WriteString(r.w, ": keepalive\n\n")
+	if err != nil {
+		r.closed = true
+		cancel := r.cancelTurn
+		r.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return false
+	}
+	r.flusher.Flush()
+	r.mu.Unlock()
+	return true
 }
 
 func (r *sseResponder) send(event string, payload map[string]any) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
 	payload["type"] = event
 	b, err := json.Marshal(payload)
 	if err != nil {
+		r.mu.Unlock()
 		return
 	}
-	fmt.Fprintf(r.w, "event: %s\ndata: %s\n\n", event, b)
+	if _, err := fmt.Fprintf(r.w, "event: %s\ndata: %s\n\n", event, b); err != nil {
+		r.closed = true
+		cancel := r.cancelTurn
+		r.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
 	r.flusher.Flush()
+	r.mu.Unlock()
 }
 
 func (r *sseResponder) OnRunStart(runID, user, sessionID, agentName, modelName string) {
@@ -537,6 +863,9 @@ func (r *sseResponder) OnThinkingDelta(text string) {
 
 func (r *sseResponder) OnTextDelta(text string) {
 	if text != "" {
+		r.mu.Lock()
+		r.sawTextDelta = true
+		r.mu.Unlock()
 		r.send("text_delta", map[string]any{"text": text})
 	}
 }
@@ -549,11 +878,15 @@ func (r *sseResponder) OnToolCallStart(id, name, summary string) {
 }
 
 func (r *sseResponder) OnToolCallResult(id, name string, res tools.Result) {
-	var durMs int64
+	var (
+		durMs int64
+		hadSt bool
+	)
 	r.mu.Lock()
 	if st, ok := r.starts[id]; ok {
 		durMs = time.Since(st).Milliseconds()
 		delete(r.starts, id)
+		hadSt = true
 	}
 	r.mu.Unlock()
 	ev := map[string]any{
@@ -562,7 +895,7 @@ func (r *sseResponder) OnToolCallResult(id, name string, res tools.Result) {
 		"is_error": res.IsError,
 		"summary":  tools.SummarizeParts(res.Parts, 140),
 	}
-	if durMs > 0 {
+	if hadSt {
 		ev["duration_ms"] = durMs
 	}
 	r.send("tool_result", ev)
@@ -585,31 +918,42 @@ func (r *sseResponder) OnUsage(u llm.Usage) {
 }
 
 func (r *sseResponder) OnTurnEnd(stopReason string) {
+	r.mu.Lock()
+	r.sawTurnEnd = true
+	r.mu.Unlock()
 	r.send("turn_end", map[string]any{"stop_reason": stopReason})
 }
 
 func (r *sseResponder) emitFileDelivered(f deliveredFile) {
-	r.send("file_delivered", map[string]any{
+	ev := map[string]any{
 		"kind":      f.Kind,
 		"filename":  f.Filename,
 		"mime_type": f.MIMEType,
 		"size":      f.Size,
-	})
+	}
+	if f.Path != "" {
+		ev["path"] = f.Path
+	}
+	r.send("file_delivered", ev)
+}
+
+func (r *sseResponder) currentRunID() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.runID
 }
 
 func (r *sseResponder) Approver(sessionKey, requesterID string, isGroup bool) tools.Approver {
 	return &channel.BrokerApprover{
 		Broker:      r.driver.broker,
+		RunIDFunc:   r.currentRunID,
 		SessionKey:  sessionKey,
 		RequesterID: requesterID,
 		IsGroup:     isGroup,
 		Timeout:     r.driver.cfg.EffectiveApprovalTimeout(),
 		SendPrompt: func(_ context.Context, p *channel.PendingApproval) error {
-			r.mu.Lock()
-			runID := r.runID
-			r.mu.Unlock()
 			r.send("approval_required", map[string]any{
-				"run_id":      runID,
+				"run_id":      p.RunID,
 				"approval_id": p.ID,
 				"tool":        p.Request.ToolName,
 				"summary":     p.Request.Summary,
@@ -617,23 +961,47 @@ func (r *sseResponder) Approver(sessionKey, requesterID string, isGroup bool) to
 			})
 			return nil
 		},
+		OnTimeout: func(_ context.Context, p *channel.PendingApproval) {
+			r.send("approval_timeout", map[string]any{
+				"run_id":      p.RunID,
+				"approval_id": p.ID,
+				"tool":        p.Request.ToolName,
+			})
+		},
+		OnCancel: func(_ context.Context, p *channel.PendingApproval) {
+			r.send("approval_canceled", map[string]any{
+				"run_id":      p.RunID,
+				"approval_id": p.ID,
+				"tool":        p.Request.ToolName,
+			})
+		},
 	}
 }
 
 func (r *sseResponder) Finish(_ context.Context, finalText string, turnErr error) error {
 	if turnErr != nil {
-		r.send("error", map[string]any{"error": turnErr.Error()})
+		ev := map[string]any{"error": turnErr.Error()}
+		if runID := r.currentRunID(); runID != "" {
+			ev["run_id"] = runID
+		}
+		r.send("error", ev)
 		return nil
 	}
-	if finalText != "" {
-		// Emit final text for slash commands that bypass LLM streaming.
-		r.mu.Lock()
-		hasRun := r.runID != ""
-		r.mu.Unlock()
+	r.mu.Lock()
+	sawText := r.sawTextDelta
+	sawEnd := r.sawTurnEnd
+	hasRun := r.runID != ""
+	r.mu.Unlock()
+
+	if finalText != "" && !sawText {
+		r.send("text_delta", map[string]any{"text": finalText})
+	}
+	if !sawEnd && (finalText != "" || !hasRun) {
+		reason := "stop"
 		if !hasRun {
-			r.send("text_delta", map[string]any{"text": finalText})
-			r.send("turn_end", map[string]any{"stop_reason": "command"})
+			reason = "command"
 		}
+		r.send("turn_end", map[string]any{"stop_reason": reason})
 	}
 	return nil
 }
@@ -648,9 +1016,18 @@ type bufferedResponder struct {
 	agentName string
 	modelName string
 	finalText string
+	buf       strings.Builder
 	usage     llm.Usage
 	files     []deliveredFile
+	warnings  []string
 	err       error
+}
+
+func newBufferedResponder(d *Driver) *bufferedResponder {
+	return &bufferedResponder{
+		driver: d,
+		files:  []deliveredFile{},
+	}
 }
 
 func (b *bufferedResponder) OnRunStart(runID, user, sessionID, agentName, modelName string) {
@@ -662,8 +1039,15 @@ func (b *bufferedResponder) OnRunStart(runID, user, sessionID, agentName, modelN
 	b.modelName = modelName
 	b.mu.Unlock()
 }
-func (b *bufferedResponder) OnThinkingDelta(string)                        {}
-func (b *bufferedResponder) OnTextDelta(string)                            {}
+
+func (b *bufferedResponder) OnThinkingDelta(string) {}
+func (b *bufferedResponder) OnTextDelta(text string) {
+	if text != "" {
+		b.mu.Lock()
+		b.buf.WriteString(text)
+		b.mu.Unlock()
+	}
+}
 func (b *bufferedResponder) OnToolCallStart(string, string, string)        {}
 func (b *bufferedResponder) OnToolCallResult(string, string, tools.Result) {}
 func (b *bufferedResponder) OnSubagentStart(string, string, int)           {}
@@ -679,12 +1063,85 @@ func (b *bufferedResponder) emitFileDelivered(f deliveredFile) {
 	b.files = append(b.files, f)
 	b.mu.Unlock()
 }
+func (b *bufferedResponder) addWarning(w string) {
+	b.mu.Lock()
+	b.warnings = append(b.warnings, w)
+	b.mu.Unlock()
+}
+
+// Approver allows previously sticky-approved session tools in non-streaming mode,
+// while denying interactive approvals with an actionable warning returned to the caller.
+func (b *bufferedResponder) Approver(sessionKey, _ string, _ bool) tools.Approver {
+	return &nonStreamingApprover{
+		broker:     b.driver.broker,
+		sessionKey: sessionKey,
+		resp:       b,
+	}
+}
+
+type nonStreamingApprover struct {
+	broker     *channel.ApprovalBroker
+	sessionKey string
+	resp       *bufferedResponder
+}
+
+func (a *nonStreamingApprover) Approve(_ context.Context, req tools.ApprovalRequest) (bool, error) {
+	if a.broker != nil && a.broker.IsSessionAllowed(a.sessionKey, req.ToolName) {
+		return true, nil
+	}
+	a.resp.addWarning(fmt.Sprintf("tool %q was denied: interactive approval (approval: ask) is unavailable in non-streaming JSON mode; use SSE streaming or configure approval: auto/readonly", req.ToolName))
+	return false, nil
+}
+
 func (b *bufferedResponder) Finish(_ context.Context, finalText string, turnErr error) error {
 	b.mu.Lock()
+	if finalText == "" {
+		finalText = b.buf.String()
+	}
 	b.finalText = finalText
 	b.err = turnErr
 	b.mu.Unlock()
 	return nil
+}
+
+func (b *bufferedResponder) writeHTTPResponse(w http.ResponseWriter) {
+	b.mu.Lock()
+	files := b.files
+	if files == nil {
+		files = []deliveredFile{}
+	}
+	payload := map[string]any{
+		"run_id":     b.runID,
+		"user":       b.user,
+		"session_id": b.sessionID,
+		"agent":      b.agentName,
+		"model":      b.modelName,
+		"text":       b.finalText,
+		"files":      files,
+		"usage":      b.usage,
+	}
+	if len(b.warnings) > 0 {
+		payload["warnings"] = b.warnings
+	}
+	err := b.err
+	b.mu.Unlock()
+
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, channel.ErrAccessDenied):
+			status = http.StatusForbidden
+		case errors.Is(err, context.Canceled):
+			status = http.StatusConflict
+			payload["canceled"] = true
+		case errors.Is(err, context.DeadlineExceeded):
+			status = http.StatusRequestTimeout
+		}
+		payload["error"] = err.Error()
+		writeJSON(w, status, payload)
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -695,4 +1152,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func writeMethodNotAllowed(w http.ResponseWriter, allow, msg string) {
+	w.Header().Set("Allow", allow)
+	writeJSONError(w, http.StatusMethodNotAllowed, msg)
 }

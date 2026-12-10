@@ -3,6 +3,7 @@ package wecom
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 )
 
 const pkcs7BlockSize = 32
+
+var errInvalidMediaPadding = errors.New("wecom invalid media padding")
 
 // DecryptMedia decrypts an encrypted image/file downloaded from a WeCom AI Bot
 // media URL using the per-item AES-256-CBC aeskey (IV = key[:16], PKCS#7 padding).
@@ -66,10 +69,10 @@ func decodeMediaAESKey(raw string) ([]byte, error) {
 }
 
 func pkcs7Pad(data []byte, blockSize int) []byte {
-	pad := blockSize - (len(data) % blockSize)
-	if pad == 0 {
-		pad = blockSize
+	if blockSize <= 0 {
+		blockSize = pkcs7BlockSize
 	}
+	pad := blockSize - (len(data) % blockSize)
 	out := make([]byte, len(data)+pad)
 	copy(out, data)
 	for i := len(data); i < len(out); i++ {
@@ -78,18 +81,23 @@ func pkcs7Pad(data []byte, blockSize int) []byte {
 	return out
 }
 
+// pkcs7Unpad validates and strips PKCS#7 padding (1..32 bytes) in constant time
+// without leaking pad byte values in error messages.
 func pkcs7Unpad(data []byte) ([]byte, error) {
 	if len(data) == 0 {
-		return nil, errors.New("wecom empty decrypted media")
+		return nil, errInvalidMediaPadding
 	}
 	pad := int(data[len(data)-1])
-	if pad < 1 || pad > pkcs7BlockSize || pad > len(data) {
-		return nil, fmt.Errorf("wecom invalid PKCS#7 padding %d", pad)
+	maxPad := min(pkcs7BlockSize, len(data))
+
+	valid := subtle.ConstantTimeLessOrEq(1, pad) & subtle.ConstantTimeLessOrEq(pad, maxPad)
+	for i := 0; i < maxPad; i++ {
+		inPad := subtle.ConstantTimeLessOrEq(i+1, pad)
+		eq := subtle.ConstantTimeByteEq(data[len(data)-1-i], byte(pad))
+		valid &= (1 ^ inPad) | eq
 	}
-	for i := len(data) - pad; i < len(data); i++ {
-		if int(data[i]) != pad {
-			return nil, errors.New("wecom corrupted PKCS#7 padding")
-		}
+	if valid != 1 {
+		return nil, errInvalidMediaPadding
 	}
 	return data[:len(data)-pad], nil
 }

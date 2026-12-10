@@ -3,10 +3,12 @@ package wecom
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -20,12 +22,29 @@ import (
 	"github.com/yankeguo/weft/internal/tools"
 )
 
-// WeCom group @mentions commonly terminate with U+2005 (four-per-em space) as well as ASCII spaces.
-var leadingAtMentionRe = regexp.MustCompile("^@[^ \t\r\n\f\u00a0\u2005\u3000]+(?:[ \t\r\n\f\u00a0\u2005\u3000]+|$)")
+// WeCom group @mentions commonly terminate with U+2005 (four-per-em space), which allows
+// bot display names containing ASCII spaces, or fall back to standard whitespace.
+var (
+	leadingFourPerEmMentionRe = regexp.MustCompile("^@[^\r\n@]+\u2005+")
+	leadingAtMentionRe        = regexp.MustCompile("^@[^ \t\r\n\f\u00a0\u2005\u3000]+(?:[ \t\r\n\f\u00a0\u2005\u3000]+|$)")
+)
 
 const (
-	maxStreamContentBytes    = 20000 // WeCom AI Bot stream.content limit is 20480 UTF-8 bytes
-	maxProactiveChunkBytes   = 4000  // Safe UTF-8 chunk size for aibot_send_msg markdown overflow
+	maxStreamContentBytes  = 20000 // WeCom AI Bot stream.content limit is 20480 UTF-8 bytes
+	maxProactiveChunkBytes = 4000  // Safe UTF-8 chunk size for aibot_send_msg markdown overflow
+
+	maxInboundImages     = 10
+	maxInboundTotalBytes = 40 * 1024 * 1024 // 40 MiB aggregate cap per inbound mixed message
+	inMemDedupTTL        = 15 * time.Minute
+	inMemDedupCap        = 4096
+
+	// WeCom template_card text limits (conservative rune caps to prevent API rejections).
+	cardMaxTitleRunes    = 26
+	cardMaxDescRunes     = 30
+	cardMaxSubTitleRunes = 112
+	cardMaxQuoteRunes    = 160
+	cardMaxFieldKeyRunes = 16
+	cardMaxFieldValRunes = 40
 )
 
 // Driver implements the WeCom AI Bot WebSocket long-connection channel (`type: wecom`).
@@ -38,8 +57,12 @@ type Driver struct {
 	broker     *channel.ApprovalBroker
 	httpClient *http.Client
 
-	mu    sync.Mutex
-	onMsg func(context.Context, channel.InboundMessage)
+	mu       sync.Mutex
+	onMsg    func(context.Context, channel.InboundMessage)
+	logf     func(format string, args ...any)
+	state    *channel.StateStore
+	runCtx   context.Context
+	seenMsgs map[string]time.Time
 }
 
 // New creates a new WeCom AI Bot WebSocket Driver.
@@ -51,14 +74,44 @@ func New(cfg *config.ChannelConfig, httpClient *http.Client) *Driver {
 		cfg:        cfg,
 		broker:     channel.NewApprovalBroker(),
 		httpClient: httpClient,
+		seenMsgs:   make(map[string]time.Time),
 	}
-	d.ws = newWSClient(cfg.EffectiveWeComWSURL(), cfg.BotID, cfg.Secret, httpClient, d.handleCallback)
+	d.ws = newWSClient(cfg.Name, cfg.EffectiveWeComWSURL(), cfg.BotID, cfg.Secret, httpClient, d.handleCallback)
 	return d
 }
 
 func (d *Driver) Name() string                  { return d.cfg.Name }
 func (d *Driver) Config() *config.ChannelConfig { return d.cfg }
 func (d *Driver) RegisterHTTP(*http.ServeMux)   {} // Pure outbound WebSocket; no HTTP endpoint required
+
+// SetLogger implements channel.LoggerAware.
+func (d *Driver) SetLogger(logf func(format string, args ...any)) {
+	d.mu.Lock()
+	d.logf = logf
+	d.mu.Unlock()
+	if d.ws != nil {
+		d.ws.SetLogger(logf)
+	}
+}
+
+func (d *Driver) log(format string, args ...any) {
+	d.mu.Lock()
+	fn := d.logf
+	d.mu.Unlock()
+	if fn != nil {
+		fn(format, args...)
+	}
+}
+
+func (d *Driver) baseContext() context.Context {
+	d.mu.Lock()
+	ctx := d.runCtx
+	d.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
 
 func (d *Driver) Capabilities() channel.Capabilities {
 	return channel.Capabilities{
@@ -71,12 +124,14 @@ func (d *Driver) Capabilities() channel.Capabilities {
 		GroupChats:      true,
 		InteractiveCard: true,
 		MarkdownDialect: "WeCom AI Bot Markdown (headings, bold, italic, lists, links, inline/fenced code blocks, blockquotes)",
+		MaxMessageBytes: maxStreamContentBytes,
 	}
 }
 
 func (d *Driver) Start(ctx context.Context, onMessage func(context.Context, channel.InboundMessage)) error {
 	d.mu.Lock()
 	d.onMsg = onMessage
+	d.runCtx = ctx
 	d.mu.Unlock()
 	return d.ws.Run(ctx)
 }
@@ -93,6 +148,9 @@ func (d *Driver) OnSessionReset(sessionKey string) {
 }
 
 func (d *Driver) AttachStateStore(st *channel.StateStore) {
+	d.mu.Lock()
+	d.state = st
+	d.mu.Unlock()
 	d.broker.AttachStateStore(st)
 }
 
@@ -103,6 +161,7 @@ func (d *Driver) NewResponder(_ context.Context, inbound channel.InboundMessage)
 		inbound:  inbound,
 		reqID:    reqID,
 		streamID: generateReqID("stream"),
+		buf:      channel.NewStreamBuffer(),
 	}, nil
 }
 
@@ -128,6 +187,57 @@ func proactiveTarget(in channel.InboundMessage) string {
 		return in.SenderID
 	}
 	return in.ChatID
+}
+
+// markSeenInMem deduplicates callbacks before heavy media downloads without colliding
+// with Runtime's persistent StateStore.MarkSeen(msg.MessageID).
+func (d *Driver) markSeenInMem(key string) bool {
+	if key == "" {
+		return true
+	}
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ts, ok := d.seenMsgs[key]; ok && now.Sub(ts) < inMemDedupTTL {
+		return false
+	}
+	cutoff := now.Add(-inMemDedupTTL)
+	if len(d.seenMsgs) >= inMemDedupCap {
+		for k, ts := range d.seenMsgs {
+			if ts.Before(cutoff) {
+				delete(d.seenMsgs, k)
+			}
+		}
+		if len(d.seenMsgs) >= inMemDedupCap {
+			// Evict oldest entry to keep cache bounded.
+			var oldestKey string
+			var oldestTS time.Time
+			for k, ts := range d.seenMsgs {
+				if oldestKey == "" || ts.Before(oldestTS) {
+					oldestKey = k
+					oldestTS = ts
+				}
+			}
+			if oldestKey != "" {
+				delete(d.seenMsgs, oldestKey)
+			}
+		}
+	}
+	d.seenMsgs[key] = now
+	return true
+}
+
+func (d *Driver) markEventSeen(key string) bool {
+	if key == "" {
+		return true
+	}
+	d.mu.Lock()
+	st := d.state
+	d.mu.Unlock()
+	if st != nil {
+		return st.MarkSeen(key, inMemDedupTTL)
+	}
+	return d.markSeenInMem(key)
 }
 
 // --- Inbound WebSocket Callbacks ---
@@ -192,6 +302,7 @@ type callbackEventBody struct {
 		EventKeyAlt       string `json:"eventkey"`
 		TaskID            string `json:"task_id"`
 		UserID            string `json:"user_id"`
+		Reason            string `json:"reason"`
 		TemplateCardEvent *struct {
 			EventKey    string `json:"event_key"`
 			EventKeyAlt string `json:"eventkey"`
@@ -212,66 +323,70 @@ func (d *Driver) handleCallback(ctx context.Context, frame wsFrame) {
 func (d *Driver) processEventCallback(ctx context.Context, reqID string, rawBody json.RawMessage) {
 	var ev callbackEventBody
 	if err := json.Unmarshal(rawBody, &ev); err != nil {
+		d.log("[channel:%s] wecom event unmarshal error: %v", d.cfg.Name, err)
 		return
 	}
 	switch ev.Event.EventType {
 	case "enter_chat":
+		if ev.MsgID != "" && !d.markEventSeen("wecom_enter_chat:"+ev.MsgID) {
+			return
+		}
+		if !d.cfg.AllowsUser(strings.TrimSpace(ev.From.UserID)) {
+			return
+		}
 		if wm := strings.TrimSpace(d.cfg.WelcomeMessage); wm != "" && reqID != "" {
-			_ = d.ws.RespondWelcome(ctx, reqID, wm)
+			if err := d.ws.RespondWelcome(ctx, reqID, wm); err != nil {
+				d.log("[channel:%s] wecom send welcome error: %v", d.cfg.Name, err)
+			}
 		}
 
+	case "disconnected_event":
+		reason := strings.TrimSpace(ev.Event.Reason)
+		if reason == "" {
+			reason = "another connection may have subscribed with the same bot_id"
+		}
+		d.log("[channel:%s] wecom disconnected_event received: %s", d.cfg.Name, reason)
+
 	case "template_card_event":
-		taskID := ev.Event.TaskID
-		eventKey := ev.Event.EventKey
+		taskID := strings.TrimSpace(ev.Event.TaskID)
+		eventKey := strings.TrimSpace(ev.Event.EventKey)
 		if eventKey == "" {
-			eventKey = ev.Event.EventKeyAlt
+			eventKey = strings.TrimSpace(ev.Event.EventKeyAlt)
 		}
 		if ev.Event.TemplateCardEvent != nil {
-			if ev.Event.TemplateCardEvent.TaskID != "" {
-				taskID = ev.Event.TemplateCardEvent.TaskID
+			if t := strings.TrimSpace(ev.Event.TemplateCardEvent.TaskID); t != "" {
+				taskID = t
 			}
-			if ev.Event.TemplateCardEvent.EventKey != "" {
-				eventKey = ev.Event.TemplateCardEvent.EventKey
-			} else if ev.Event.TemplateCardEvent.EventKeyAlt != "" {
-				eventKey = ev.Event.TemplateCardEvent.EventKeyAlt
+			if k := strings.TrimSpace(ev.Event.TemplateCardEvent.EventKey); k != "" {
+				eventKey = k
+			} else if k := strings.TrimSpace(ev.Event.TemplateCardEvent.EventKeyAlt); k != "" {
+				eventKey = k
 			}
 		}
-		operator := ev.From.UserID
+		operator := strings.TrimSpace(ev.From.UserID)
 		if operator == "" {
-			operator = ev.Event.UserID
+			operator = strings.TrimSpace(ev.Event.UserID)
 		}
-		if taskID == "" {
+		if taskID == "" || operator == "" {
+			d.log("[channel:%s] wecom template_card_event ignored: missing task_id or operator", d.cfg.Name)
 			return
 		}
 		dec, err := channel.ParseApprovalDecision(eventKey)
 		if err != nil {
+			d.log("[channel:%s] wecom template_card_event invalid decision %q: %v", d.cfg.Name, eventKey, err)
 			return
 		}
 		pending, err := d.broker.Resolve(taskID, dec, operator, d.cfg, true)
 		if err != nil {
+			d.log("[channel:%s] wecom approval resolve failed (task=%s, operator=%s): %v", d.cfg.Name, taskID, operator, err)
 			return
 		}
 
-		label := "✅ 已批准（本次）"
-		switch dec {
-		case channel.DecisionSession:
-			label = "✅ 已批准（本会话始终允许）"
-		case channel.DecisionDeny:
-			label = "❌ 已拒绝"
-		}
 		if reqID != "" {
-			updatedCard := map[string]any{
-				"card_type": "text_notice",
-				"main_title": map[string]string{
-					"title": "工具执行审批 — " + label,
-					"desc":  pending.Request.ToolName,
-				},
-				"sub_title_text": pending.Request.Summary,
-				"horizontal_content_list": []any{
-					map[string]string{"keyname": "审批人", "value": operator},
-				},
+			updatedCard := buildApprovalResultCard(taskID, dec.Label(), pending.Request.ToolName, pending.Request.Summary, operator)
+			if err := d.ws.RespondUpdateCard(ctx, reqID, updatedCard); err != nil {
+				d.log("[channel:%s] wecom update approval card failed (task=%s): %v", d.cfg.Name, taskID, err)
 			}
-			_ = d.ws.RespondUpdateCard(ctx, reqID, updatedCard)
 		}
 	}
 }
@@ -279,16 +394,46 @@ func (d *Driver) processEventCallback(ctx context.Context, reqID string, rawBody
 func (d *Driver) processMsgCallback(ctx context.Context, reqID string, rawBody json.RawMessage) {
 	var msg callbackMsgBody
 	if err := json.Unmarshal(rawBody, &msg); err != nil {
+		d.log("[channel:%s] wecom msg unmarshal error: %v", d.cfg.Name, err)
 		return
 	}
-	if msg.From.UserID == "" && msg.ChatID == "" {
+	senderID := strings.TrimSpace(msg.From.UserID)
+	if senderID == "" {
+		d.log("[channel:%s] wecom msg ignored: empty from.userid (msgid=%s)", d.cfg.Name, msg.MsgID)
 		return
 	}
 
 	isGroup := strings.EqualFold(msg.ChatType, "group")
+	chatID := strings.TrimSpace(msg.ChatID)
+	if chatID == "" {
+		chatID = senderID
+	}
+
+	// Enforce ACL & group policy BEFORE dedup and media downloads so unauthorized
+	// senders cannot trigger media fetches or decrypt work.
+	if !d.cfg.AllowsUser(senderID) {
+		return
+	}
+	if isGroup {
+		if !d.cfg.AllowsChat(chatID) {
+			return
+		}
+		if d.cfg.EffectiveGroupPolicy() == config.GroupPolicyDisabled {
+			return
+		}
+	}
+
+	// Deduplicate retried callbacks in-memory before downloading media.
+	if msg.MsgID != "" && !d.markSeenInMem(msg.MsgID) {
+		return
+	}
+
 	var (
-		textParts   []string
-		attachments []channel.InboundAttachment
+		textParts      []string
+		attachments    []channel.InboundAttachment
+		mediaFailed    bool
+		totalMediaSize int64
+		imageCount     int
 	)
 
 	dlCtx, dlCancel := context.WithTimeout(ctx, 30*time.Second)
@@ -305,13 +450,21 @@ func (d *Driver) processMsgCallback(ctx context.Context, reqID string, rawBody j
 		}
 	case "image":
 		if msg.Image != nil && msg.Image.URL != "" {
-			if att, ok := d.downloadEncryptedMedia(dlCtx, "image", msg.Image.URL, msg.Image.AESKey, ""); ok {
+			att, err := d.downloadEncryptedMedia(dlCtx, "image", msg.Image.URL, msg.Image.AESKey, "")
+			if err != nil {
+				d.log("[channel:%s] wecom image download failed (%s): %v", d.cfg.Name, config.RedactURL(msg.Image.URL), err)
+				mediaFailed = true
+			} else {
 				attachments = append(attachments, att)
 			}
 		}
 	case "file":
 		if msg.File != nil && msg.File.URL != "" {
-			if att, ok := d.downloadEncryptedMedia(dlCtx, "file", msg.File.URL, msg.File.AESKey, msg.File.Filename); ok {
+			att, err := d.downloadEncryptedMedia(dlCtx, "file", msg.File.URL, msg.File.AESKey, msg.File.Filename)
+			if err != nil {
+				d.log("[channel:%s] wecom file download failed (%s): %v", d.cfg.Name, config.RedactURL(msg.File.URL), err)
+				mediaFailed = true
+			} else {
 				attachments = append(attachments, att)
 			}
 		}
@@ -324,21 +477,40 @@ func (d *Driver) processMsgCallback(ctx context.Context, reqID string, rawBody j
 						textParts = append(textParts, strings.TrimSpace(it.Text.Content))
 					}
 				case "image":
-					if it.Image != nil && it.Image.URL != "" {
-						if att, ok := d.downloadEncryptedMedia(dlCtx, "image", it.Image.URL, it.Image.AESKey, ""); ok {
-							attachments = append(attachments, att)
-						}
+					if it.Image == nil || it.Image.URL == "" {
+						continue
 					}
+					if imageCount >= maxInboundImages || totalMediaSize >= maxInboundTotalBytes {
+						d.log("[channel:%s] wecom mixed message image skipped: exceeded inbound limit (count=%d, bytes=%d)",
+							d.cfg.Name, imageCount, totalMediaSize)
+						mediaFailed = true
+						continue
+					}
+					att, err := d.downloadEncryptedMedia(dlCtx, "image", it.Image.URL, it.Image.AESKey, "")
+					if err != nil {
+						d.log("[channel:%s] wecom mixed image download failed (%s): %v", d.cfg.Name, config.RedactURL(it.Image.URL), err)
+						mediaFailed = true
+						continue
+					}
+					if totalMediaSize+int64(len(att.Data)) > maxInboundTotalBytes {
+						d.log("[channel:%s] wecom mixed message image dropped: exceeds aggregate 40 MiB cap", d.cfg.Name)
+						mediaFailed = true
+						continue
+					}
+					imageCount++
+					totalMediaSize += int64(len(att.Data))
+					attachments = append(attachments, att)
 				}
 			}
 		}
 	default:
+		d.log("[channel:%s] wecom unsupported msgtype %q ignored (msgid=%s)", d.cfg.Name, msg.MsgType, msg.MsgID)
 		return
 	}
 
 	text := strings.TrimSpace(strings.Join(textParts, "\n"))
 	if isGroup {
-		text = strings.TrimSpace(leadingAtMentionRe.ReplaceAllString(text, ""))
+		text = stripLeadingAtMention(text)
 	}
 
 	var quotedText string
@@ -351,12 +523,11 @@ func (d *Driver) processMsgCallback(ctx context.Context, reqID string, rawBody j
 	}
 
 	if text == "" && len(attachments) == 0 {
+		if mediaFailed && reqID != "" {
+			_ = d.ws.RespondStream(ctx, reqID, generateReqID("stream"),
+				"⚠️ 附件下载或解密失败（可能超过 20 MB 限制或链接已过期），请重新发送。", true)
+		}
 		return
-	}
-
-	chatID := msg.ChatID
-	if chatID == "" {
-		chatID = msg.From.UserID
 	}
 
 	d.mu.Lock()
@@ -374,7 +545,7 @@ func (d *Driver) processMsgCallback(ctx context.Context, reqID string, rawBody j
 		ThreadKey:     chatID,
 		IsGroup:       isGroup,
 		MentionedBot:  true, // WeCom AI Bot only pushes group messages when mentioned
-		SenderID:      msg.From.UserID,
+		SenderID:      senderID,
 		Text:          text,
 		QuotedText:    quotedText,
 		Attachments:   attachments,
@@ -383,31 +554,93 @@ func (d *Driver) processMsgCallback(ctx context.Context, reqID string, rawBody j
 	})
 }
 
-func (d *Driver) downloadEncryptedMedia(ctx context.Context, kind, mediaURL, aesKey, fallbackName string) (channel.InboundAttachment, bool) {
+func (d *Driver) validateMediaURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return errors.New("invalid media URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	requireHTTPS := strings.HasPrefix(strings.ToLower(d.cfg.EffectiveWeComWSURL()), "wss://")
+	if requireHTTPS {
+		if scheme != "https" {
+			return fmt.Errorf("media URL scheme %q rejected (https required)", u.Scheme)
+		}
+		return nil
+	}
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("media URL scheme %q rejected (http/https required)", u.Scheme)
+	}
+	return nil
+}
+
+func (d *Driver) mediaHTTPClient() *http.Client {
+	cp := *d.httpClient
+	oldCheck := cp.CheckRedirect
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("stopped after 5 redirects")
+		}
+		if err := d.validateMediaURL(req.URL.String()); err != nil {
+			return err
+		}
+		if oldCheck != nil {
+			return oldCheck(req, via)
+		}
+		return nil
+	}
+	return &cp
+}
+
+func (d *Driver) downloadEncryptedMedia(ctx context.Context, kind, mediaURL, aesKey, fallbackName string) (channel.InboundAttachment, error) {
+	if err := d.validateMediaURL(mediaURL); err != nil {
+		return channel.InboundAttachment{}, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
 	if err != nil {
-		return channel.InboundAttachment{}, false
+		return channel.InboundAttachment{}, err
 	}
-	resp, err := d.httpClient.Do(req)
+	resp, err := d.mediaHTTPClient().Do(req)
 	if err != nil {
-		return channel.InboundAttachment{}, false
+		return channel.InboundAttachment{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return channel.InboundAttachment{}, false
+		return channel.InboundAttachment{}, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, session.MaxAssetBytes+1))
-	if err != nil || len(raw) == 0 || len(raw) > session.MaxAssetBytes {
-		return channel.InboundAttachment{}, false
+
+	hasKey := strings.TrimSpace(aesKey) != ""
+	maxWireBytes := int64(session.MaxAssetBytes)
+	if hasKey {
+		// Encrypted ciphertext of a 20 MiB plaintext includes up to pkcs7BlockSize (32) bytes of padding.
+		maxWireBytes += pkcs7BlockSize
 	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxWireBytes+1))
+	if err != nil {
+		return channel.InboundAttachment{}, err
+	}
+	if len(raw) == 0 {
+		return channel.InboundAttachment{}, errors.New("empty media payload")
+	}
+	if int64(len(raw)) > maxWireBytes {
+		return channel.InboundAttachment{}, fmt.Errorf("media exceeds max size (%d bytes)", session.MaxAssetBytes)
+	}
+
 	data := raw
-	if strings.TrimSpace(aesKey) != "" {
+	if hasKey {
 		dec, err := DecryptMedia(aesKey, raw)
 		if err != nil {
-			return channel.InboundAttachment{}, false
+			return channel.InboundAttachment{}, err
 		}
 		data = dec
 	}
+	if len(data) == 0 {
+		return channel.InboundAttachment{}, errors.New("decrypted media payload is empty")
+	}
+	if len(data) > session.MaxAssetBytes {
+		return channel.InboundAttachment{}, fmt.Errorf("decrypted media exceeds max size (%d bytes)", session.MaxAssetBytes)
+	}
+
+	mimeType := http.DetectContentType(data[:min(len(data), 512)])
 	filename := strings.TrimSpace(fallbackName)
 	if filename == "" {
 		if cd := resp.Header.Get("Content-Disposition"); cd != "" {
@@ -418,18 +651,37 @@ func (d *Driver) downloadEncryptedMedia(ctx context.Context, kind, mediaURL, aes
 	}
 	if filename == "" {
 		if kind == "image" {
-			filename = "image.jpg"
+			filename = defaultImageFilename(mimeType)
 		} else {
 			filename = "attachment.bin"
 		}
 	}
-	mimeType := http.DetectContentType(data[:min(len(data), 512)])
 	return channel.InboundAttachment{
 		Kind:     kind,
 		Filename: filename,
 		MIMEType: mimeType,
 		Data:     data,
-	}, true
+	}, nil
+}
+
+func defaultImageFilename(mimeType string) string {
+	switch {
+	case strings.HasPrefix(mimeType, "image/png"):
+		return "image.png"
+	case strings.HasPrefix(mimeType, "image/gif"):
+		return "image.gif"
+	case strings.HasPrefix(mimeType, "image/webp"):
+		return "image.webp"
+	default:
+		return "image.jpg"
+	}
+}
+
+func stripLeadingAtMention(text string) string {
+	if leadingFourPerEmMentionRe.MatchString(text) {
+		return strings.TrimSpace(leadingFourPerEmMentionRe.ReplaceAllString(text, ""))
+	}
+	return strings.TrimSpace(leadingAtMentionRe.ReplaceAllString(text, ""))
 }
 
 // --- Native Streaming Responder & Interactive Template Card Approver ---
@@ -439,151 +691,110 @@ type wecomStreamResponder struct {
 	inbound  channel.InboundMessage
 	reqID    string
 	streamID string
+	buf      *channel.StreamBuffer
 
-	mu          sync.Mutex
-	buf         strings.Builder
-	activeTool  string
-	thinkingLen int
-	lastFlush   time.Time
-	finished    bool
+	// sendMu strictly serializes streaming flush writes and Finish so finish:false
+	// can never overtake or arrive after finish:true.
+	sendMu sync.Mutex
+}
+
+// OnRunStart implements channel.SessionAwareResponder so an initial "思考中…" frame
+// is sent immediately when an LLM turn begins (satisfying WeCom's initial callback timeout
+// without flashing a streaming frame for instant slash commands).
+func (r *wecomStreamResponder) OnRunStart(_, _, _, _, _ string) {
+	if r.driver.cfg.Streaming {
+		r.flushStream(true)
+	}
 }
 
 func (r *wecomStreamResponder) OnThinkingDelta(text string) {
-	r.mu.Lock()
-	r.thinkingLen += len([]rune(text))
-	shouldFlush := r.driver.cfg.Streaming && r.buf.Len() == 0 && time.Since(r.lastFlush) > 500*time.Millisecond
-	r.mu.Unlock()
-	if shouldFlush {
+	if r.buf.OnThinkingDelta(text, 500*time.Millisecond) && r.driver.cfg.Streaming {
 		r.flushStream(false)
 	}
 }
 
 func (r *wecomStreamResponder) OnTextDelta(text string) {
-	if text == "" {
-		return
-	}
-	r.mu.Lock()
-	r.buf.WriteString(text)
-	shouldFlush := r.driver.cfg.Streaming && time.Since(r.lastFlush) >= 150*time.Millisecond
-	r.mu.Unlock()
-	if shouldFlush {
+	if r.buf.OnTextDelta(text, 150*time.Millisecond) && r.driver.cfg.Streaming {
 		r.flushStream(false)
 	}
 }
 
 func (r *wecomStreamResponder) OnToolCallStart(_, _, summary string) {
-	r.mu.Lock()
-	r.activeTool = summary
-	streaming := r.driver.cfg.Streaming
-	r.mu.Unlock()
-	if streaming {
-		r.flushStream(false)
+	r.buf.OnToolCallStart(summary)
+	if r.driver.cfg.Streaming {
+		r.flushStream(true)
 	}
 }
 
 func (r *wecomStreamResponder) OnToolCallResult(_, _ string, _ tools.Result) {
-	r.mu.Lock()
-	r.activeTool = ""
-	r.mu.Unlock()
+	r.buf.OnToolCallResult()
 }
 
 func (r *wecomStreamResponder) OnSubagentStart(targetAgent, _ string, _ int) {
-	r.mu.Lock()
-	r.activeTool = "delegate_agent " + targetAgent
-	streaming := r.driver.cfg.Streaming
-	r.mu.Unlock()
-	if streaming {
-		r.flushStream(false)
+	r.buf.OnSubagentStart(targetAgent)
+	if r.driver.cfg.Streaming {
+		r.flushStream(true)
 	}
 }
 
 func (r *wecomStreamResponder) OnSubagentEnd(string, error) {
-	r.mu.Lock()
-	r.activeTool = ""
-	r.mu.Unlock()
+	r.buf.OnSubagentEnd()
 }
 
 func (r *wecomStreamResponder) OnUsage(llm.Usage) {}
 func (r *wecomStreamResponder) OnTurnEnd(string)  {}
 
-func (r *wecomStreamResponder) renderCurrentLocked() string {
-	body := r.buf.String()
-	if r.activeTool != "" {
-		status := fmt.Sprintf("\n\n> ⏳ 正在执行: `%s`", r.activeTool)
-		if body == "" {
-			return strings.TrimSpace(status)
-		}
-		return body + status
-	}
-	if body == "" {
-		if r.thinkingLen > 0 {
-			return fmt.Sprintf("💭 思考中（已生成 %d 字）…", r.thinkingLen)
-		}
-		return "思考中…"
-	}
-	return body
-}
-
 func (r *wecomStreamResponder) flushStream(force bool) {
-	r.mu.Lock()
-	if r.finished || r.reqID == "" {
-		r.mu.Unlock()
+	if r.reqID == "" {
 		return
 	}
-	if !force && time.Since(r.lastFlush) < 120*time.Millisecond {
-		r.mu.Unlock()
-		return
-	}
-	content := truncateUTF8Bytes(r.renderCurrentLocked(), maxStreamContentBytes)
-	r.lastFlush = time.Now()
-	r.mu.Unlock()
+	r.sendMu.Lock()
+	defer r.sendMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	snap, ok := r.buf.BeginFlush(force, 120*time.Millisecond)
+	if !ok {
+		return
+	}
+	content := channel.TruncateUTF8Bytes(snap, maxStreamContentBytes)
+	fCtx, cancel := context.WithTimeout(r.driver.baseContext(), 5*time.Second)
 	defer cancel()
-	_ = r.driver.ws.RespondStream(ctx, r.reqID, r.streamID, content, false)
+	if err := r.driver.ws.RespondStream(fCtx, r.reqID, r.streamID, content, false); err != nil {
+		r.driver.log("[channel:%s] wecom stream flush failed: %v", r.driver.cfg.Name, err)
+	}
 }
 
 func (r *wecomStreamResponder) Finish(ctx context.Context, finalText string, turnErr error) error {
-	r.mu.Lock()
-	r.finished = true
-	if finalText == "" {
-		finalText = r.buf.String()
-	}
-	reqID := r.reqID
-	streamID := r.streamID
-	r.mu.Unlock()
+	r.sendMu.Lock()
+	defer r.sendMu.Unlock()
 
-	out := strings.TrimSpace(finalText)
-	if turnErr != nil {
-		if out != "" {
-			out += "\n\n"
-		}
-		out += fmt.Sprintf("⚠️ **执行中断**: %v", turnErr)
-	}
-	if out == "" {
-		out = "（无文本输出）"
-	}
-
+	merged := r.buf.MarkFinished(finalText)
+	out := channel.FormatFinalText(merged, turnErr)
 	target := proactiveTarget(r.inbound)
-	if reqID != "" {
+
+	if r.reqID != "" {
 		if len(out) <= maxStreamContentBytes {
-			return r.driver.ws.RespondStream(ctx, reqID, streamID, out, true)
-		}
-		head, rest := splitHeadUTF8(out, maxStreamContentBytes)
-		if err := r.driver.ws.RespondStream(ctx, reqID, streamID, head, true); err != nil {
-			return err
-		}
-		for _, chunk := range splitUTF8Chunks(rest, maxProactiveChunkBytes) {
-			if err := r.driver.ws.SendProactive(ctx, target, r.inbound.IsGroup, map[string]any{
-				"msgtype":  "markdown",
-				"markdown": map[string]string{"content": chunk},
-			}); err != nil {
-				return err
+			if err := r.driver.ws.RespondStream(ctx, r.reqID, r.streamID, out, true); err == nil {
+				return nil
+			} else {
+				r.driver.log("[channel:%s] wecom RespondStream failed (%v); falling back to proactive send", r.driver.cfg.Name, err)
+			}
+		} else {
+			head, rest := splitHeadUTF8(out, maxStreamContentBytes)
+			if err := r.driver.ws.RespondStream(ctx, r.reqID, r.streamID, head, true); err == nil {
+				return r.sendProactiveChunks(ctx, target, rest)
+			} else {
+				r.driver.log("[channel:%s] wecom RespondStream head failed (%v); falling back to proactive send", r.driver.cfg.Name, err)
 			}
 		}
+	}
+	return r.sendProactiveChunks(ctx, target, out)
+}
+
+func (r *wecomStreamResponder) sendProactiveChunks(ctx context.Context, target, text string) error {
+	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	for _, chunk := range splitUTF8Chunks(out, maxProactiveChunkBytes) {
+	for _, chunk := range channel.SplitUTF8Chunks(text, maxProactiveChunkBytes) {
 		if err := r.driver.ws.SendProactive(ctx, target, r.inbound.IsGroup, map[string]any{
 			"msgtype":  "markdown",
 			"markdown": map[string]string{"content": chunk},
@@ -603,26 +814,93 @@ func (r *wecomStreamResponder) Approver(sessionKey, requesterID string, isGroup 
 		IsGroup:     isGroup,
 		Timeout:     r.driver.cfg.EffectiveApprovalTimeout(),
 		SendPrompt: func(ctx context.Context, p *channel.PendingApproval) error {
-			card := map[string]any{
-				"card_type": "button_interaction",
-				"task_id":   p.ID,
-				"main_title": map[string]string{
-					"title": "需要确认操作",
-					"desc":  p.Request.ToolName,
-				},
-				"sub_title_text": p.Request.Summary,
-				"button_list": []any{
-					map[string]any{"text": "同意一次", "style": 1, "key": string(channel.DecisionOnce)},
-					map[string]any{"text": "本会话允许", "style": 2, "key": string(channel.DecisionSession)},
-					map[string]any{"text": "拒绝", "style": 3, "key": string(channel.DecisionDeny)},
-				},
-			}
+			card := buildApprovalPromptCard(p)
 			return r.driver.ws.SendProactive(ctx, targetChat, r.inbound.IsGroup, map[string]any{
 				"msgtype":       "template_card",
 				"template_card": card,
 			})
 		},
+		OnTimeout: func(ctx context.Context, p *channel.PendingApproval) {
+			card := buildApprovalResultCard(p.ID+"_timeout", "⏰ 审批已超时（未执行）", p.Request.ToolName, p.Request.Summary, "系统")
+			if err := r.driver.ws.SendProactive(ctx, targetChat, r.inbound.IsGroup, map[string]any{
+				"msgtype":       "template_card",
+				"template_card": card,
+			}); err != nil {
+				r.driver.log("[channel:%s] wecom approval timeout notice failed (task=%s): %v", r.driver.cfg.Name, p.ID, err)
+			}
+		},
+		OnCancel: func(ctx context.Context, p *channel.PendingApproval) {
+			card := buildApprovalResultCard(p.ID+"_cancel", "🚫 审批已取消（未执行）", p.Request.ToolName, p.Request.Summary, "系统")
+			if err := r.driver.ws.SendProactive(ctx, targetChat, r.inbound.IsGroup, map[string]any{
+				"msgtype":       "template_card",
+				"template_card": card,
+			}); err != nil {
+				r.driver.log("[channel:%s] wecom approval cancel notice failed (task=%s): %v", r.driver.cfg.Name, p.ID, err)
+			}
+		},
 	}
+}
+
+func buildApprovalPromptCard(p *channel.PendingApproval) map[string]any {
+	card := map[string]any{
+		"card_type": "button_interaction",
+		"task_id":   p.ID,
+		"main_title": map[string]string{
+			"title": clampRunes("需要确认操作", cardMaxTitleRunes),
+			"desc":  clampRunes(p.Request.ToolName, cardMaxDescRunes),
+		},
+		"sub_title_text": clampRunes(singleLineText(p.Request.Summary), cardMaxSubTitleRunes),
+		"button_list": []any{
+			map[string]any{"text": "同意一次", "style": 1, "key": string(channel.DecisionOnce)},
+			map[string]any{"text": "本会话允许", "style": 2, "key": string(channel.DecisionSession)},
+			map[string]any{"text": "拒绝", "style": 3, "key": string(channel.DecisionDeny)},
+		},
+	}
+	if detail := strings.TrimSpace(p.Request.Detail); detail != "" {
+		card["quote_area"] = map[string]any{
+			"type":       0,
+			"title":      "操作详情",
+			"quote_text": clampRunes(detail, cardMaxQuoteRunes),
+		}
+	}
+	return card
+}
+
+func buildApprovalResultCard(taskID, label, toolName, summary, operator string) map[string]any {
+	card := map[string]any{
+		"card_type": "text_notice",
+		"task_id":   taskID,
+		"main_title": map[string]string{
+			"title": clampRunes("工具执行审批 — "+label, cardMaxTitleRunes),
+			"desc":  clampRunes(toolName, cardMaxDescRunes),
+		},
+		"sub_title_text": clampRunes(singleLineText(summary), cardMaxSubTitleRunes),
+		"horizontal_content_list": []any{
+			map[string]string{"keyname": "审批人", "value": clampRunes(operator, cardMaxFieldValRunes)},
+		},
+	}
+	return card
+}
+
+func singleLineText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.TrimSpace(s)
+}
+
+func clampRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return s
+	}
+	runes := []rune(strings.TrimSpace(s))
+	if len(runes) <= maxRunes {
+		return string(runes)
+	}
+	if maxRunes <= 1 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }
 
 // --- Dynamic Channel Tools (WS Chunked Upload + Template Card) ---
@@ -693,7 +971,7 @@ func (t *wecomSendCardTool) Parameters() json.RawMessage {
         "required": ["key", "value"]
       }
     },
-    "url": { "type": "string", "description": "Optional URL opened when clicking the card." }
+    "url": { "type": "string", "description": "Optional http(s) URL opened when clicking the card." }
   },
   "required": ["title"]
 }`)
@@ -720,21 +998,26 @@ func (t *wecomSendCardTool) Execute(ctx context.Context, _ *tools.ExecContext, a
 	if err := json.Unmarshal(args, &in); err != nil {
 		return tools.ErrorResult(fmt.Sprintf("invalid arguments: %v", err)), nil
 	}
-	if strings.TrimSpace(in.Title) == "" {
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
 		return tools.ErrorResult("title is required"), nil
 	}
-	card := map[string]any{
-		"card_type": "text_notice",
-		"main_title": map[string]string{
-			"title": in.Title,
-			"desc":  in.Desc,
-		},
+	mainTitle := map[string]string{
+		"title": clampRunes(title, cardMaxTitleRunes),
 	}
-	if in.EmphasisTitle != "" {
-		card["emphasis_content"] = map[string]string{
-			"title": in.EmphasisTitle,
-			"desc":  in.EmphasisDesc,
+	if desc := strings.TrimSpace(in.Desc); desc != "" {
+		mainTitle["desc"] = clampRunes(desc, cardMaxDescRunes)
+	}
+	card := map[string]any{
+		"card_type":  "text_notice",
+		"main_title": mainTitle,
+	}
+	if em := strings.TrimSpace(in.EmphasisTitle); em != "" {
+		ec := map[string]string{"title": clampRunes(em, cardMaxTitleRunes)}
+		if ed := strings.TrimSpace(in.EmphasisDesc); ed != "" {
+			ec["desc"] = clampRunes(ed, cardMaxDescRunes)
 		}
+		card["emphasis_content"] = ec
 	}
 	if len(in.Fields) > 0 {
 		rows := make([]map[string]string, 0, min(len(in.Fields), 6))
@@ -742,12 +1025,19 @@ func (t *wecomSendCardTool) Execute(ctx context.Context, _ *tools.ExecContext, a
 			if i >= 6 {
 				break
 			}
-			rows = append(rows, map[string]string{"keyname": f.Key, "value": f.Value})
+			rows = append(rows, map[string]string{
+				"keyname": clampRunes(f.Key, cardMaxFieldKeyRunes),
+				"value":   clampRunes(f.Value, cardMaxFieldValRunes),
+			})
 		}
 		card["horizontal_content_list"] = rows
 	}
-	if u := strings.TrimSpace(in.URL); u != "" {
-		card["card_action"] = map[string]any{"type": 1, "url": u}
+	if rawURL := strings.TrimSpace(in.URL); rawURL != "" {
+		u, err := url.Parse(rawURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return tools.ErrorResult("url must be a valid http:// or https:// URL"), nil
+		}
+		card["card_action"] = map[string]any{"type": 1, "url": rawURL}
 	}
 	if err := t.driver.ws.SendProactive(ctx, t.chatID, t.isGroup, map[string]any{
 		"msgtype":       "template_card",
@@ -755,18 +1045,7 @@ func (t *wecomSendCardTool) Execute(ctx context.Context, _ *tools.ExecContext, a
 	}); err != nil {
 		return tools.ErrorResult(fmt.Sprintf("send wecom card: %v", err)), nil
 	}
-	return tools.TextResult(fmt.Sprintf("Sent WeCom template card %q.", in.Title)), nil
-}
-
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if len(s) <= maxBytes || maxBytes <= 0 {
-		return s
-	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
+	return tools.TextResult(fmt.Sprintf("Sent WeCom template card %q.", title)), nil
 }
 
 func splitHeadUTF8(s string, maxBytes int) (string, string) {
@@ -774,33 +1053,24 @@ func splitHeadUTF8(s string, maxBytes int) (string, string) {
 		return s, ""
 	}
 	cut := maxBytes
+	splitOnNewline := false
 	if nl := strings.LastIndexByte(s[:cut], '\n'); nl > maxBytes/2 {
 		cut = nl
+		splitOnNewline = true
 	} else {
 		for cut > 0 && !utf8.RuneStart(s[cut]) {
 			cut--
 		}
 	}
-	return s[:cut], strings.TrimPrefix(s[cut:], "\n")
-}
-
-func splitUTF8Chunks(s string, maxBytes int) []string {
-	if len(s) <= maxBytes || maxBytes <= 0 {
-		return []string{s}
-	}
-	var out []string
-	for len(s) > 0 {
-		if len(s) <= maxBytes {
-			out = append(out, s)
-			break
+	if cut == 0 {
+		_, size := utf8.DecodeRuneInString(s)
+		if size <= 0 {
+			size = 1
 		}
-		head, rest := splitHeadUTF8(s, maxBytes)
-		if head == "" {
-			head = truncateUTF8Bytes(s, maxBytes)
-			rest = s[len(head):]
-		}
-		out = append(out, head)
-		s = rest
+		cut = size
 	}
-	return out
+	if splitOnNewline && cut < len(s) && s[cut] == '\n' {
+		return s[:cut], s[cut+1:]
+	}
+	return s[:cut], s[cut:]
 }
