@@ -89,7 +89,7 @@ func ResolveUserContext(rootDir, user string) (*UserContext, error) {
 	workspaceDir := filepath.Join(userDir, "workspace")
 	sessionsDir := filepath.Join(userDir, "sessions")
 
-	if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
+	if err := os.MkdirAll(workspaceDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create user workspace %s: %w", workspaceDir, err)
 	}
 
@@ -127,7 +127,7 @@ func LoadUserMeta(userDir string) (UserMeta, error) {
 
 // SaveUserMeta persists data/users/<user>/user.yaml.
 func SaveUserMeta(userDir string, meta UserMeta) error {
-	if err := os.MkdirAll(userDir, 0o755); err != nil {
+	if err := os.MkdirAll(userDir, 0o711); err != nil {
 		return err
 	}
 	raw, err := yaml.Marshal(meta)
@@ -135,7 +135,7 @@ func SaveUserMeta(userDir string, meta UserMeta) error {
 		return err
 	}
 	path := filepath.Join(userDir, "user.yaml")
-	if err := os.WriteFile(path, raw, 0o644); err != nil {
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			return fmt.Errorf("write %s: %w", path, err)
 		}

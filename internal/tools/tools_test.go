@@ -14,6 +14,7 @@ import (
 
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
+	"github.com/yankeguo/weft/internal/sandbox"
 )
 
 func createTestPNG(t *testing.T, path string) {
@@ -192,5 +193,95 @@ func TestHeadTailBufferAndUTF8SafeTruncation(t *testing.T) {
 	}
 	if !utf8.ValidString(res.Parts[0].Text) || !strings.Contains(res.Parts[0].Text, "[truncated]") {
 		t.Fatalf("expected valid UTF-8 truncated line, got valid=%v", utf8.ValidString(res.Parts[0].Text))
+	}
+}
+
+func TestSandboxedToolsBlockEscapeAndScrubEnv(t *testing.T) {
+	root := t.TempDir()
+	ws := filepath.Join(root, "alice", "workspace")
+	home := filepath.Join(root, "alice", "home")
+	tmp := filepath.Join(root, "alice", "tmp")
+	bobWS := filepath.Join(root, "bob", "workspace")
+	skillDir := filepath.Join(root, "skills", "demo")
+	for _, d := range []string{ws, home, tmp, bobWS, skillDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(bobWS, "secret.txt"), []byte("BOB_ONLY\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("DEMO_SKILL_BODY\n"), 0o644)
+	_ = os.Symlink(filepath.Join(bobWS, "secret.txt"), filepath.Join(ws, "escape.txt"))
+
+	skills := map[string]*config.SkillConfig{
+		"demo": {Name: "demo", BaseDir: skillDir},
+	}
+	sbFS, err := sandbox.OpenFS(ws, skills, sandbox.Credential{})
+	if err != nil {
+		t.Fatalf("OpenFS: %v", err)
+	}
+	defer sbFS.Close()
+
+	iso := &sandbox.UserIsolation{
+		Mode:    sandbox.ModeOff,
+		User:    "alice",
+		RootDir: root,
+		WorkDir: ws,
+		HomeDir: home,
+		TmpDir:  tmp,
+	}
+	ectx := &ExecContext{
+		User:      "alice",
+		WorkDir:   ws,
+		Skills:    skills,
+		Sandbox:   sbFS,
+		Isolation: iso,
+	}
+
+	// Write + Edit + Read + Glob + Grep inside workspace succeed.
+	wf := &WriteFileTool{}
+	if res, err := wf.Execute(context.Background(), ectx, json.RawMessage(`{"path":"notes/a.txt","content":"hello world\n"}`)); err != nil || res.IsError {
+		t.Fatalf("sandbox write_file failed: err=%v res=%+v", err, res)
+	}
+	ef := &EditFileTool{}
+	if res, err := ef.Execute(context.Background(), ectx, json.RawMessage(`{"path":"notes/a.txt","old_text":"world","new_text":"weft"}`)); err != nil || res.IsError {
+		t.Fatalf("sandbox edit_file failed: err=%v res=%+v", err, res)
+	}
+	rf := &ReadFileTool{}
+	if res, err := rf.Execute(context.Background(), ectx, json.RawMessage(`{"path":"notes/a.txt"}`)); err != nil || res.IsError || !strings.Contains(res.Parts[0].Text, "hello weft") {
+		t.Fatalf("sandbox read_file failed: err=%v res=%+v", err, res)
+	}
+
+	// Permitted skill is readable but not writable.
+	skillArgs, _ := json.Marshal(map[string]string{"path": filepath.Join(skillDir, "SKILL.md")})
+	if res, err := rf.Execute(context.Background(), ectx, skillArgs); err != nil || res.IsError || !strings.Contains(res.Parts[0].Text, "DEMO_SKILL_BODY") {
+		t.Fatalf("expected permitted skill to be readable: err=%v res=%+v", err, res)
+	}
+	skillWriteArgs, _ := json.Marshal(map[string]string{"path": filepath.Join(skillDir, "evil.txt"), "content": "x"})
+	if res, err := wf.Execute(context.Background(), ectx, skillWriteArgs); err != nil || !res.IsError {
+		t.Fatalf("expected write to read-only skill to fail: err=%v res=%+v", err, res)
+	}
+
+	// Symlink escape & .. escape are blocked across read/glob/grep/bash-workdir.
+	if res, err := rf.Execute(context.Background(), ectx, json.RawMessage(`{"path":"escape.txt"}`)); err != nil || !res.IsError {
+		t.Fatalf("expected read_file symlink escape to fail: err=%v res=%+v", err, res)
+	}
+	gt := &GlobTool{}
+	if res, err := gt.Execute(context.Background(), ectx, json.RawMessage(`{"pattern":"**/*"}`)); err != nil || res.IsError || strings.Contains(res.Parts[0].Text, "escape.txt") {
+		t.Fatalf("glob should not expose escaping symlink: err=%v res=%+v", err, res)
+	}
+	gr := &GrepTool{}
+	if res, err := gr.Execute(context.Background(), ectx, json.RawMessage(`{"pattern":"BOB_ONLY"}`)); err != nil || res.IsError || !strings.Contains(res.Parts[0].Text, "No matches found") || strings.Contains(res.Parts[0].Text, "escape.txt") {
+		t.Fatalf("grep should not match escaping symlink: err=%v res=%+v", err, res)
+	}
+
+	// Bash scrubs secret env vars and rejects out-of-workspace workdir.
+	t.Setenv("ANTHROPIC_API_KEY", "sk-should-not-leak")
+	bt := &BashTool{}
+	if res, err := bt.Execute(context.Background(), ectx, json.RawMessage(`{"command":"env"}`)); err != nil || res.IsError || strings.Contains(res.Parts[0].Text, "sk-should-not-leak") {
+		t.Fatalf("bash leaked secret env var: err=%v res=%+v", err, res)
+	}
+	badWDArgs, _ := json.Marshal(map[string]string{"command": "pwd", "workdir": bobWS})
+	if res, err := bt.Execute(context.Background(), ectx, badWDArgs); err != nil || !res.IsError {
+		t.Fatalf("expected bash with out-of-workspace workdir to fail: err=%v res=%+v", err, res)
 	}
 }

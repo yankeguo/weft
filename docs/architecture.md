@@ -89,7 +89,8 @@ Inject API keys via container environment variables at runtime (process environm
 
 - Configuration files support `${VAR}`, `${VAR:-default}`, and `${VAR-default}` interpolation (with `$$` escaping a literal `$`).
 - Lookup order is **OS environment variables first**, falling back to `./.env` in the weft root.
-- `./.env` is parsed strictly into an in-memory map for config expansion—it is **never** merged into `os.Environ()` and **never** leaked into `bash` tool subprocesses.
+- `./.env` is parsed strictly into an in-memory map for config expansion—it is **never** merged into `os.Environ()`.
+- Sandboxed `bash` tool subprocesses run with a strict **allowlist environment** (`PATH`, per-user `HOME`/`TMPDIR`, locale/proxy/toolchain variables)—API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.), `.env` values, and `WEFT_*` control variables are never inherited (operators can explicitly allow specific variables via `WEFT_BASH_ENV_PASS`).
 - `weft check` and `weft setup` warn when model files appear to contain hardcoded secrets (`sk-`, `AIza`, `xai-`, `gsk_`, `ghp_`, `Bearer `) or reference unset environment variables.
 
 ---
@@ -98,11 +99,26 @@ Inject API keys via container environment variables at runtime (process environm
 
 Every user principal (defaulting to `cli`, switchable via `--user <id>` or `WEFT_USER`) gets an isolated directory tree under `./data/users/<user>/`:
 
-- `workspace/` — User working directory created automatically on first run.
-- `user.yaml` — Optional per-user metadata (display name, channel, external ID).
-- `sessions/<session-id>/` — Self-contained session directory:
-  - `session.jsonl` — Append-only event log (`meta`, `message`, `agent_switch`, `usage`).
+- `workspace/` — User working directory (`0700`) created automatically on first run.
+- `home/` — Per-user `HOME` directory (`0700`) for caches/dotfiles (`.cache`, `.config`, `.gitconfig`) without cluttering `workspace/`.
+- `tmp/` — Per-user `TMPDIR` (`0700`).
+- `user.yaml` — Optional per-user metadata (`0600`, root-owned).
+- `sessions/<session-id>/` — Self-contained session directory (`0700`, root-owned):
+  - `session.jsonl` — Append-only event log (`0600`, `meta`, `message`, `agent_switch`, `usage`).
   - `assets/` — Binary image attachments stored by `sha256[:16]` + extension with per-session deduplication (up to 20 MiB per asset).
+
+### Single-Container Kernel-Enforced User Isolation
+
+`weft` provides strong multi-user isolation inside a **single standard container** (no `docker.sock`, no `--privileged`, no sidecar daemon):
+
+1. **Go `os.OpenRoot` Filesystem Confinement (always active)**:
+   - Built-in file tools (`read_file`, `write_file`, `edit_file`, `glob`, `grep`) and `bash`'s `workdir` operate strictly through Go's `os.OpenRoot` handles (`openat2(RESOLVE_BENEATH)` on Linux).
+   - Writes are confined to the active user's `workspace/`; reads extend only to `workspace/` and the active agent's permitted `./skills/<name>/` directories (read-only). Both `..` traversal and symlink escapes pointing to other users' workspaces or `.env` are rejected by the OS kernel.
+2. **Linux Multi-UID OS Isolation (`--isolation auto | strict | off`, env `WEFT_ISOLATION`)**:
+   - Automatically activates in `auto` mode when running on Linux as UID 0 (default in Docker containers); set `WEFT_ISOLATION=strict` to fail fast if UID isolation cannot be enforced.
+   - Assigns each user a persistent, collision-free Linux UID/GID (`20000..60000`, stored in `data/.uidmap.json` with `flock` synchronization).
+   - Hardens directory permissions: `.env` (`0600`), `models/` & `agents/` & `sessions/` (`0700 root:root`), `data/` & `data/users/` & `skills/` (`0711 root:root` — traverse-only, no directory listing), `data/users/<user>/` (`0710 root:<user-gid>` — blocks cross-user traversal even if a user runs `chmod 777` inside their workspace), and `workspace/`/`home/`/`tmp/` (`0700 <uid>:<gid>`).
+   - Spawns `bash` via `syscall.Credential` under the user's non-root UID/GID with cleared supplementary groups (zero Linux capabilities), `umask 0077`, and a scrubbed allowlist environment. Files created via `write_file`/`edit_file` are `f.Chown`ed on the open descriptor to `<uid>:<gid>` so user `bash` processes own them cleanly.
 
 ### Key Storage Guarantees
 

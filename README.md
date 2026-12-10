@@ -14,7 +14,7 @@ Every model endpoint, agent persona, thinking policy, multimodal capability, and
 - **Native Multi-Protocol LLM Layer**: Built on Go's standard HTTP client and an unlimited-line SSE parser supporting `openai`, `openai-responses`, `anthropic` (with `thinking.signature` / `redacted_thinking`), and `gemini` (with `thinkingConfig` & `thoughtSignature`).
 - **Full-Screen Terminal TUI**: Powered by Bubble Tea and Glamour with live Markdown/code rendering, collapsible thinking blocks (`Ctrl+T`), tool/subagent timers, inline approval cards, scrolling slash-command & argument autocomplete, and automatic plain-text fallback for pipes.
 - **Guided `weft setup` Mode**: Interactive model selector and `models.dev` configuration wizard, pre-session validation diagnostics, and `/fix` to resolve config issues with an embedded specification assistant.
-- **Multi-User & Container Ready**: Strict per-user isolation under `./data/users/<user>/{workspace,sessions}`, SHA-256 deduplicated lazy-loaded session assets, and process-group-safe built-in tools with `ask | auto | readonly` approval modes.
+- **Single-Container Multi-User Isolation**: Kernel-enforced Linux per-user UID/GID separation (automatically active in Docker containers, no `docker.sock` or `--privileged` needed), Go `os.OpenRoot` symlink-safe workspace confinement, allowlisted `bash` environments, and SHA-256 deduplicated lazy-loaded session assets under `./data/users/<user>/`.
 
 ## Directory Layout
 

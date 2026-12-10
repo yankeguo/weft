@@ -1,0 +1,247 @@
+package sandbox
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/yankeguo/weft/internal/config"
+)
+
+func TestParseMode(t *testing.T) {
+	cases := map[string]Mode{
+		"":          ModeAuto,
+		"auto":      ModeAuto,
+		"AUTO":      ModeAuto,
+		"strict":    ModeStrict,
+		"uid":       ModeStrict,
+		"off":       ModeOff,
+		"none":      ModeOff,
+		"workspace": ModeOff,
+	}
+	for in, want := range cases {
+		got, err := ParseMode(in)
+		if err != nil || got != want {
+			t.Fatalf("ParseMode(%q) = (%q, %v), want (%q, nil)", in, got, err, want)
+		}
+	}
+	if _, err := ParseMode("bogus"); err == nil {
+		t.Fatalf("expected error for invalid isolation mode")
+	}
+}
+
+func TestAllocateUIDConcurrencyAndPersistence(t *testing.T) {
+	root := t.TempDir()
+
+	const numUsers = 20
+	results := make([]uint32, numUsers)
+	errs := make([]error, numUsers)
+
+	var wg sync.WaitGroup
+	for i := range numUsers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			user := fmt.Sprintf("user_%02d", idx)
+			results[idx], errs[idx] = AllocateUID(root, user)
+		}(i)
+	}
+	wg.Wait()
+
+	seen := make(map[uint32]bool)
+	for i := range numUsers {
+		if errs[i] != nil {
+			t.Fatalf("AllocateUID(user_%02d) failed: %v", i, errs[i])
+		}
+		uid := results[i]
+		if uid < BaseUID || uid > MaxUID {
+			t.Fatalf("UID %d out of range [%d..%d]", uid, BaseUID, MaxUID)
+		}
+		if seen[uid] {
+			t.Fatalf("duplicate UID %d allocated under concurrency", uid)
+		}
+		seen[uid] = true
+
+		// Idempotent repeat call returns the exact same UID.
+		again, err := AllocateUID(root, fmt.Sprintf("user_%02d", i))
+		if err != nil || again != uid {
+			t.Fatalf("repeat AllocateUID mismatch: got (%d, %v), want (%d, nil)", again, err, uid)
+		}
+
+		looked, ok, err := LookupUID(root, fmt.Sprintf("user_%02d", i))
+		if err != nil || !ok || looked != uid {
+			t.Fatalf("LookupUID mismatch: got (%d, %v, %v), want (%d, true, nil)", looked, ok, err, uid)
+		}
+	}
+
+	info, err := os.Stat(UIDMapPath(root))
+	if err != nil {
+		t.Fatalf("stat uidmap: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("uidmap permissions = %o, want 0600", perm)
+	}
+}
+
+func TestBuildBashEnvScrubsSecrets(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-secret")
+	t.Setenv("WEFT_APPROVAL", "auto")
+	t.Setenv("SUPER_SECRET_TOKEN", "top-secret")
+	t.Setenv("ALLOWED_EXTRA_VAR", "hello-pass")
+	t.Setenv("WEFT_BASH_ENV_PASS", "ALLOWED_EXTRA_VAR")
+
+	iso := &UserIsolation{
+		User:    "alice",
+		WorkDir: "/weft/data/users/alice/workspace",
+		HomeDir: "/weft/data/users/alice/home",
+		TmpDir:  "/weft/data/users/alice/tmp",
+	}
+
+	env := BuildBashEnv(iso, iso.WorkDir)
+	envMap := make(map[string]string, len(env))
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok {
+			envMap[k] = v
+		}
+	}
+
+	for _, forbidden := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "WEFT_APPROVAL", "SUPER_SECRET_TOKEN", "WEFT_BASH_ENV_PASS"} {
+		if _, leaked := envMap[forbidden]; leaked {
+			t.Fatalf("secret/internal env var %s leaked into bash env", forbidden)
+		}
+	}
+	if envMap["HOME"] != iso.HomeDir {
+		t.Fatalf("HOME = %q, want %q", envMap["HOME"], iso.HomeDir)
+	}
+	if envMap["TMPDIR"] != iso.TmpDir {
+		t.Fatalf("TMPDIR = %q, want %q", envMap["TMPDIR"], iso.TmpDir)
+	}
+	if envMap["USER"] != "alice" {
+		t.Fatalf("USER = %q, want alice", envMap["USER"])
+	}
+	if envMap["ALLOWED_EXTRA_VAR"] != "hello-pass" {
+		t.Fatalf("expected WEFT_BASH_ENV_PASS var to pass through, got %q", envMap["ALLOWED_EXTRA_VAR"])
+	}
+}
+
+func TestFSConfinementAndSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	aliceWS := filepath.Join(root, "data", "users", "alice", "workspace")
+	bobWS := filepath.Join(root, "data", "users", "bob", "workspace")
+	allowedSkill := filepath.Join(root, "skills", "allowed-skill")
+	deniedSkill := filepath.Join(root, "skills", "denied-skill")
+	dotEnv := filepath.Join(root, ".env")
+
+	for _, d := range []string{aliceWS, bobWS, allowedSkill, deniedSkill} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(bobWS, "secret.txt"), []byte("BOB_SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dotEnv, []byte("API_KEY=REAL_SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(allowedSkill, "SKILL.md"), []byte("allowed skill docs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deniedSkill, "SKILL.md"), []byte("denied skill docs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant malicious symlinks inside Alice's workspace pointing outside.
+	if err := os.Symlink(filepath.Join(bobWS, "secret.txt"), filepath.Join(aliceWS, "leak-file.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(bobWS, filepath.Join(aliceWS, "leak-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dotEnv, filepath.Join(aliceWS, "leak-env")); err != nil {
+		t.Fatal(err)
+	}
+
+	sb, err := OpenFS(aliceWS, map[string]*config.SkillConfig{
+		"allowed-skill": {Name: "allowed-skill", BaseDir: allowedSkill},
+	}, Credential{})
+	if err != nil {
+		t.Fatalf("OpenFS: %v", err)
+	}
+	defer sb.Close()
+
+	// 1. Normal workspace write + read + walk work.
+	if err := sb.WriteFileAtomic("sub/hello.txt", []byte("hi alice"), 0o644); err != nil {
+		t.Fatalf("WriteFileAtomic inside workspace failed: %v", err)
+	}
+	got, err := sb.ReadFile("sub/hello.txt", 1024)
+	if err != nil || string(got) != "hi alice" {
+		t.Fatalf("ReadFile inside workspace = (%q, %v)", string(got), err)
+	}
+
+	// 2. Permitted skill is read-only.
+	skData, err := sb.ReadFile(filepath.Join(allowedSkill, "SKILL.md"), 1024)
+	if err != nil || string(skData) != "allowed skill docs" {
+		t.Fatalf("ReadFile permitted skill = (%q, %v)", string(skData), err)
+	}
+	if err := sb.WriteFileAtomic(filepath.Join(allowedSkill, "poison.txt"), []byte("bad"), 0o644); err == nil {
+		t.Fatalf("expected write to permitted skill to be denied")
+	}
+
+	// 3. Unpermitted skill, .env, and Bob's workspace are all denied.
+	for _, forbidden := range []string{
+		filepath.Join(deniedSkill, "SKILL.md"),
+		dotEnv,
+		filepath.Join(bobWS, "secret.txt"),
+		"../../bob/workspace/secret.txt",
+		"../../../../.env",
+	} {
+		if _, err := sb.ReadFile(forbidden, 1024); err == nil {
+			t.Fatalf("expected ReadFile(%q) to be denied", forbidden)
+		}
+	}
+
+	// 4. Symlink escapes inside workspace are blocked by os.Root.
+	if _, err := sb.ReadFile("leak-file.txt", 1024); err == nil {
+		t.Fatalf("expected symlink escape ReadFile(leak-file.txt) to be blocked")
+	}
+	if _, err := sb.ReadFile("leak-dir/secret.txt", 1024); err == nil {
+		t.Fatalf("expected symlink dir escape ReadFile(leak-dir/secret.txt) to be blocked")
+	}
+	if err := sb.WriteFileAtomic("leak-dir/pwn.txt", []byte("pwn"), 0o644); err == nil {
+		t.Fatalf("expected symlink dir escape WriteFileAtomic(leak-dir/pwn.txt) to be blocked")
+	}
+	if _, err := sb.ResolveWorkDir("leak-dir"); err == nil {
+		t.Fatalf("expected symlink dir escape ResolveWorkDir(leak-dir) to be blocked")
+	}
+
+	// 5. WriteFileAtomic onto a symlink replaces the symlink itself and NEVER modifies target .env.
+	if err := sb.WriteFileAtomic("leak-env", []byte("LOCAL_ONLY\n"), 0o644); err != nil {
+		t.Fatalf("WriteFileAtomic replacing symlink failed: %v", err)
+	}
+	envAfter, err := os.ReadFile(dotEnv)
+	if err != nil || string(envAfter) != "API_KEY=REAL_SECRET\n" {
+		t.Fatalf("real .env was modified through symlink! content=%q err=%v", string(envAfter), err)
+	}
+
+	// 6. Walk skips escaping symlinks and only yields legitimate workspace files.
+	var walked []string
+	if err := sb.Walk(".", func(relSlash string, d fs.DirEntry, open func() (*os.File, error)) error {
+		if !d.IsDir() {
+			walked = append(walked, relSlash)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Walk failed: %v", err)
+	}
+	for _, w := range walked {
+		if strings.Contains(w, "leak-file") || strings.Contains(w, "leak-dir") || strings.Contains(w, "secret.txt") {
+			t.Fatalf("Walk exposed escaping symlink entry %q (walked=%v)", w, walked)
+		}
+	}
+}

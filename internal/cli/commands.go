@@ -18,6 +18,7 @@ import (
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
+	"github.com/yankeguo/weft/internal/sandbox"
 	"github.com/yankeguo/weft/internal/session"
 	"github.com/yankeguo/weft/internal/setup"
 	"github.com/yankeguo/weft/internal/tools"
@@ -73,6 +74,11 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 	if err := session.ValidateUser(base.User); err != nil {
 		return err
 	}
+	isoMode, err := base.effectiveIsolation()
+	if err != nil {
+		return err
+	}
+	isoStatus := sandbox.InspectStatus(reg.RootDir, base.User, isoMode)
 
 	color := a.useStdoutColor()
 	var styles cliPalette
@@ -81,6 +87,7 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 	}
 	fmt.Fprintf(a.Stdout, "Root dir:    %s\n", reg.RootDir)
 	fmt.Fprintf(a.Stdout, "User:        %s (workspace: %s)\n", base.User, filepath.Join(session.UsersRoot(reg.RootDir), base.User, "workspace"))
+	fmt.Fprintf(a.Stdout, "Isolation:   %s\n", formatIsolationStatus(isoStatus))
 	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s)\n", len(reg.Models), len(reg.Agents), len(reg.Skills))
 
 	diags := reg.Validate()
@@ -467,6 +474,14 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 	if err != nil {
 		return err
 	}
+	isoMode, err := base.effectiveIsolation()
+	if err != nil {
+		return err
+	}
+	iso, err := sandbox.PrepareUser(reg.RootDir, uctx, isoMode)
+	if err != nil {
+		return err
+	}
 	if err := a.enterUserWorkspace(uctx); err != nil {
 		return err
 	}
@@ -540,6 +555,7 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 		Approver:     approver,
 		ApprovalMode: approvalMode,
 		Observer:     obs,
+		Isolation:    iso,
 	}
 
 	runCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -554,6 +570,29 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 		UserParts:        parts,
 	})
 	return err
+}
+
+func formatIsolationStatus(st sandbox.Status) string {
+	if st.UIDActive {
+		if st.HasMapped {
+			return fmt.Sprintf("mode=%s -> Linux multi-UID active (uid=%d, gid=%d) + os.OpenRoot", st.Mode, st.UID, st.GID)
+		}
+		return fmt.Sprintf("mode=%s -> Linux multi-UID ready (UID allocated on first run) + os.OpenRoot", st.Mode)
+	}
+	return fmt.Sprintf("mode=%s -> %s", st.Mode, st.Reason)
+}
+
+func formatUserIsolation(iso *sandbox.UserIsolation) string {
+	if iso == nil {
+		return "workspace os.OpenRoot"
+	}
+	if iso.Active {
+		return fmt.Sprintf("Linux multi-UID (uid=%d, gid=%d) + os.OpenRoot", iso.Cred.UID, iso.Cred.GID)
+	}
+	if iso.Notice != "" {
+		return fmt.Sprintf("workspace os.OpenRoot (%s)", iso.Notice)
+	}
+	return "workspace os.OpenRoot"
 }
 
 type cliPalette struct {

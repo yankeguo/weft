@@ -9,6 +9,7 @@ import (
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
 	"github.com/yankeguo/weft/internal/llm/factory"
+	"github.com/yankeguo/weft/internal/sandbox"
 	"github.com/yankeguo/weft/internal/session"
 	"github.com/yankeguo/weft/internal/tools"
 )
@@ -51,6 +52,7 @@ type Runner struct {
 	ApprovalMode    tools.ApprovalMode
 	Observer        Observer
 	PathPolicy      func(op, absPath string) error
+	Isolation       *sandbox.UserIsolation
 }
 
 // TurnRequest specifies all inputs for a single user turn.
@@ -158,6 +160,7 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 		model:            req.Model,
 		thinkingOverride: req.ThinkingOverride,
 		sess:             req.Session,
+		isolation:        r.Isolation,
 		depth:            0,
 		observer:         obs,
 	})
@@ -172,6 +175,7 @@ type loopParams struct {
 	systemPromptOverride string
 	sess                 *session.Session // nil for isolated in-memory loops
 	messages             []llm.Message    // used when sess == nil
+	isolation            *sandbox.UserIsolation
 	depth                int
 	observer             Observer
 }
@@ -223,10 +227,27 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 	var totalUsage llm.Usage
 	var lastMsg llm.Message
 
+	// Enforce kernel-level os.Root confinement for all persistent user sessions
+	// and explicitly isolated runs (ephemeral `weft setup` runs keep root access).
+	var sbFS *sandbox.FS
+	if p.workDir != "" && (p.sess != nil || p.isolation != nil) {
+		var cred sandbox.Credential
+		if p.isolation != nil {
+			cred = p.isolation.Cred
+		}
+		sbFS, err = sandbox.OpenFS(p.workDir, skillMap, cred)
+		if err != nil {
+			return nil, fmt.Errorf("open workspace sandbox: %w", err)
+		}
+		defer sbFS.Close()
+	}
+
 	subRunner := &subagentAdapter{
-		runner:  r,
-		user:    p.user,
-		workDir: p.workDir,
+		runner:    r,
+		user:      p.user,
+		workDir:   p.workDir,
+		isolation: p.isolation,
+		confined:  sbFS != nil,
 	}
 
 	for turn := 1; turn <= maxTurns; turn++ {
@@ -307,6 +328,8 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 			Subagents:      subMap,
 			Approver:       r.Approver,
 			PathPolicy:     r.PathPolicy,
+			Sandbox:        sbFS,
+			Isolation:      p.isolation,
 			SubagentRunner: subRunner,
 			Depth:          p.depth,
 		}
@@ -437,9 +460,11 @@ func (r *Runner) observer() Observer {
 }
 
 type subagentAdapter struct {
-	runner  *Runner
-	user    string
-	workDir string
+	runner    *Runner
+	user      string
+	workDir   string
+	isolation *sandbox.UserIsolation
+	confined  bool
 }
 
 func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task string, depth int) (string, error) {
@@ -452,16 +477,26 @@ func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task str
 		return "", err
 	}
 
+	iso := a.isolation
+	if iso == nil && a.confined {
+		iso = &sandbox.UserIsolation{
+			Mode:    sandbox.ModeOff,
+			User:    a.user,
+			WorkDir: a.workDir,
+		}
+	}
+
 	obs := a.runner.observer()
 	obs.OnSubagentStart(targetAgent, task, depth)
 	res, err := a.runner.runLoop(ctx, loopParams{
-		user:     a.user,
-		workDir:  a.workDir,
-		agent:    ag,
-		model:    model,
-		messages: []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart(task)}}},
-		depth:    depth,
-		observer: NopObserver{},
+		user:      a.user,
+		workDir:   a.workDir,
+		agent:     ag,
+		model:     model,
+		messages:  []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart(task)}}},
+		isolation: iso,
+		depth:     depth,
+		observer:  NopObserver{},
 	})
 	obs.OnSubagentEnd(targetAgent, err)
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/sandbox"
 	"github.com/yankeguo/weft/internal/session"
 	"github.com/yankeguo/weft/internal/tools"
 )
@@ -40,12 +41,13 @@ func NewApp() *App {
 }
 
 type commonFlags struct {
-	User     string
-	Agent    string
-	Session  string
-	Thinking string
-	Approval string
-	Yes      bool
+	User      string
+	Agent     string
+	Session   string
+	Thinking  string
+	Approval  string
+	Isolation string
+	Yes       bool
 }
 
 func defaultCommonFlags() commonFlags {
@@ -54,14 +56,16 @@ func defaultCommonFlags() commonFlags {
 		user = session.DefaultUser
 	}
 	return commonFlags{
-		User:     user,
-		Approval: os.Getenv("WEFT_APPROVAL"),
+		User:      user,
+		Approval:  os.Getenv("WEFT_APPROVAL"),
+		Isolation: os.Getenv("WEFT_ISOLATION"),
 	}
 }
 
 func (c *commonFlags) bindBase(fs *flag.FlagSet) {
 	fs.StringVar(&c.User, "user", c.User, "User identity for session and workspace isolation (default: cli)")
 	fs.StringVar(&c.User, "u", c.User, "Alias for --user")
+	fs.StringVar(&c.Isolation, "isolation", c.Isolation, "User isolation mode: auto | strict | off (env: WEFT_ISOLATION)")
 }
 
 func (c *commonFlags) bindRun(fs *flag.FlagSet) {
@@ -90,6 +94,10 @@ func (c *commonFlags) effectiveApproval(defaultMode tools.ApprovalMode) (tools.A
 	default:
 		return "", fmt.Errorf("invalid approval mode %q (expected ask|auto|readonly)", raw)
 	}
+}
+
+func (c *commonFlags) effectiveIsolation() (sandbox.Mode, error) {
+	return sandbox.ParseMode(c.Isolation)
 }
 
 func (a *App) resolveRootDir() (string, error) {
@@ -241,9 +249,10 @@ Common Flags:
   -u, --user <name>        User identity for session/workspace isolation (default: cli, env: WEFT_USER)
   -a, --agent <name>       Agent name from ./agents/ (default: agent with default: true)
   -s, --session <id|last>  Resume an existing session
-      --thinking <effort>  Override thinking effort (none|minimal|low|medium|high|xhigh|max)
-      --approval <mode>    Tool approval policy: ask | auto | readonly (env: WEFT_APPROVAL)
-  -y, --yes                Auto-approve all mutating tool calls
+      --thinking <effort>   Override thinking effort (none|minimal|low|medium|high|xhigh|max)
+      --approval <mode>     Tool approval policy: ask | auto | readonly (env: WEFT_APPROVAL)
+      --isolation <mode>    User isolation mode: auto | strict | off (env: WEFT_ISOLATION)
+  -y, --yes                 Auto-approve all mutating tool calls
 `, a.version())
 }
 

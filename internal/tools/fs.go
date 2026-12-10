@@ -132,20 +132,60 @@ func (t *ReadFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 		return ErrorResult("path is required"), nil
 	}
 
-	absPath, err := ectx.ResolvePath("read", in.Path)
-	if err != nil {
-		return ErrorResult(err.Error()), nil
-	}
-	info, err := os.Stat(absPath)
-	if err != nil {
-		return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
+	var (
+		info    os.FileInfo
+		entries []os.DirEntry
+		data    []byte
+		base    string
+	)
+	if ectx.Sandbox != nil {
+		var err error
+		info, err = ectx.Sandbox.Stat("read", in.Path)
+		if err != nil {
+			return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
+		}
+		if info.IsDir() {
+			entries, err = ectx.Sandbox.ReadDir(in.Path)
+			if err != nil {
+				return ErrorResult(fmt.Sprintf("read dir %s: %v", in.Path, err)), nil
+			}
+		} else {
+			if info.Size() > session.MaxAssetBytes {
+				return ErrorResult(fmt.Sprintf("file %s (%s) exceeds max readable size (%s)", in.Path, llm.FormatByteSize(info.Size()), llm.FormatByteSize(session.MaxAssetBytes))), nil
+			}
+			data, err = ectx.Sandbox.ReadFile(in.Path, session.MaxAssetBytes)
+			if err != nil {
+				return ErrorResult(fmt.Sprintf("read file %s: %v", in.Path, err)), nil
+			}
+			base = filepath.Base(in.Path)
+		}
+	} else {
+		absPath, err := ectx.ResolvePath("read", in.Path)
+		if err != nil {
+			return ErrorResult(err.Error()), nil
+		}
+		info, err = os.Stat(absPath)
+		if err != nil {
+			return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
+		}
+		if info.IsDir() {
+			entries, err = os.ReadDir(absPath)
+			if err != nil {
+				return ErrorResult(fmt.Sprintf("read dir %s: %v", in.Path, err)), nil
+			}
+		} else {
+			if info.Size() > session.MaxAssetBytes {
+				return ErrorResult(fmt.Sprintf("file %s (%s) exceeds max readable size (%s)", in.Path, llm.FormatByteSize(info.Size()), llm.FormatByteSize(session.MaxAssetBytes))), nil
+			}
+			data, err = os.ReadFile(absPath)
+			if err != nil {
+				return ErrorResult(fmt.Sprintf("read file %s: %v", in.Path, err)), nil
+			}
+			base = filepath.Base(absPath)
+		}
 	}
 
 	if info.IsDir() {
-		entries, err := os.ReadDir(absPath)
-		if err != nil {
-			return ErrorResult(fmt.Sprintf("read dir %s: %v", in.Path, err)), nil
-		}
 		var names []string
 		for _, e := range entries {
 			n := e.Name()
@@ -158,16 +198,7 @@ func (t *ReadFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 		return TextResult(fmt.Sprintf("Directory %s (%d entries):\n%s", in.Path, len(names), strings.Join(names, "\n"))), nil
 	}
 
-	if info.Size() > session.MaxAssetBytes {
-		return ErrorResult(fmt.Sprintf("file %s (%s) exceeds max readable size (%s)", in.Path, llm.FormatByteSize(info.Size()), llm.FormatByteSize(session.MaxAssetBytes))), nil
-	}
-
-	data, err := os.ReadFile(absPath)
-	if err != nil {
-		return ErrorResult(fmt.Sprintf("read file %s: %v", in.Path, err)), nil
-	}
-
-	if mimeType, isImg := isLikelyImage(absPath, data); isImg {
+	if mimeType, isImg := isLikelyImage(in.Path, data); isImg {
 		modelName := "unknown"
 		visionOK := false
 		if ectx.Model != nil {
@@ -180,7 +211,7 @@ func (t *ReadFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 				in.Path, mimeType, llm.FormatByteSize(int64(len(data))), modelName,
 			)), nil
 		}
-		imgPart := llm.ImagePart(mimeType, data, filepath.Base(absPath))
+		imgPart := llm.ImagePart(mimeType, data, base)
 		return Result{
 			Parts: []llm.ContentPart{
 				llm.TextPart(fmt.Sprintf("Loaded image %s (%s, %s).", in.Path, mimeType, llm.FormatByteSize(int64(len(data))))),
@@ -273,12 +304,18 @@ func (t *WriteFileTool) Execute(_ context.Context, ectx *ExecContext, args json.
 	if strings.TrimSpace(in.Path) == "" {
 		return ErrorResult("path is required"), nil
 	}
-	absPath, err := ectx.ResolvePath("write", in.Path)
-	if err != nil {
-		return ErrorResult(err.Error()), nil
-	}
-	if err := atomicWriteFile(absPath, []byte(in.Content), 0o644); err != nil {
-		return ErrorResult(fmt.Sprintf("write %s: %v", in.Path, err)), nil
+	if ectx.Sandbox != nil {
+		if err := ectx.Sandbox.WriteFileAtomic(in.Path, []byte(in.Content), 0o644); err != nil {
+			return ErrorResult(fmt.Sprintf("write %s: %v", in.Path, err)), nil
+		}
+	} else {
+		absPath, err := ectx.ResolvePath("write", in.Path)
+		if err != nil {
+			return ErrorResult(err.Error()), nil
+		}
+		if err := atomicWriteFile(absPath, []byte(in.Content), 0o644); err != nil {
+			return ErrorResult(fmt.Sprintf("write %s: %v", in.Path, err)), nil
+		}
 	}
 	lines := strings.Count(in.Content, "\n") + 1
 	return TextResult(fmt.Sprintf("Wrote %d bytes (%d lines) to %s.", len(in.Content), lines, in.Path)), nil
@@ -334,17 +371,35 @@ func (t *EditFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 		return ErrorResult("old_text must not be empty"), nil
 	}
 
-	absPath, err := ectx.ResolvePath("write", in.Path)
-	if err != nil {
-		return ErrorResult(err.Error()), nil
-	}
-	info, err := os.Stat(absPath)
-	if err != nil {
-		return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
-	}
-	raw, err := os.ReadFile(absPath)
-	if err != nil {
-		return ErrorResult(fmt.Sprintf("read %s: %v", in.Path, err)), nil
+	var (
+		absPath string
+		info    os.FileInfo
+		raw     []byte
+	)
+	if ectx.Sandbox != nil {
+		var err error
+		info, err = ectx.Sandbox.Stat("write", in.Path)
+		if err != nil {
+			return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
+		}
+		raw, err = ectx.Sandbox.ReadFile(in.Path, session.MaxAssetBytes)
+		if err != nil {
+			return ErrorResult(fmt.Sprintf("read %s: %v", in.Path, err)), nil
+		}
+	} else {
+		var err error
+		absPath, err = ectx.ResolvePath("write", in.Path)
+		if err != nil {
+			return ErrorResult(err.Error()), nil
+		}
+		info, err = os.Stat(absPath)
+		if err != nil {
+			return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
+		}
+		raw, err = os.ReadFile(absPath)
+		if err != nil {
+			return ErrorResult(fmt.Sprintf("read %s: %v", in.Path, err)), nil
+		}
 	}
 	orig := string(raw)
 	count := strings.Count(orig, in.OldText)
@@ -361,8 +416,14 @@ func (t *EditFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 	} else {
 		updated = strings.Replace(orig, in.OldText, in.NewText, 1)
 	}
-	if err := atomicWriteFile(absPath, []byte(updated), info.Mode().Perm()); err != nil {
-		return ErrorResult(fmt.Sprintf("write %s: %v", in.Path, err)), nil
+	if ectx.Sandbox != nil {
+		if err := ectx.Sandbox.WriteFileAtomic(in.Path, []byte(updated), info.Mode().Perm()); err != nil {
+			return ErrorResult(fmt.Sprintf("write %s: %v", in.Path, err)), nil
+		}
+	} else {
+		if err := atomicWriteFile(absPath, []byte(updated), info.Mode().Perm()); err != nil {
+			return ErrorResult(fmt.Sprintf("write %s: %v", in.Path, err)), nil
+		}
 	}
 	replaced := 1
 	if in.ReplaceAll {

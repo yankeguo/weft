@@ -89,7 +89,8 @@ ENTRYPOINT ["/usr/local/bin/weft"]
 
 - 配置文件支持 `${VAR}`、`${VAR:-default}` 与 `${VAR-default}` 变量插值（`$$` 转义为字面量 `$`）。
 - 查找优先级：**进程环境变量优先**，缺失时回退至根目录 `./.env`。
-- `./.env` 仅解析进独立的内存映射表用于配置渲染，**不会**写入 `os.Environ()`，也**不会**注入 `bash` 工具子进程环境。
+- `./.env` 仅解析进独立的内存映射表用于配置渲染，**不会**写入 `os.Environ()`。
+- 用户会话中的 `bash` 工具默认采用**环境变量白名单**运行（仅保留 `PATH`、独立 `HOME`/`TMPDIR` 与常规语言/代理/工具链变量），容器传入的 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 等密钥、`.env` 内容及 `WEFT_*` 变量**绝不会**被子进程继承（如需显式放行特定自定义变量，可通过 `WEFT_BASH_ENV_PASS` 逗号列表指定）。
 - `weft check` 与 `weft setup` 会自动检测疑似硬编码密钥（`sk-`、`AIza`、`xai-`、`gsk_`、`ghp_`、`Bearer `）以及未设置的环境变量并给出警告。
 
 ---
@@ -98,11 +99,26 @@ ENTRYPOINT ["/usr/local/bin/weft"]
 
 每个用户身份（默认 `cli`，可通过 `--user <id>` 或 `WEFT_USER` 切换）在 `./data/users/<user>/` 下拥有独立目录树：
 
-- `workspace/` — 首次运行时自动创建的用户工作目录。
-- `user.yaml` — 可选的用户元数据（显示名、渠道、外部 ID）。
-- `sessions/<session-id>/` — 自包含的独立会话目录：
-  - `session.jsonl` — 追加式事件日志（`meta`、`message`、`agent_switch`、`usage`）。
+- `workspace/` — 首次运行时自动创建的用户工作目录（`0700`）。
+- `home/` — 用户独立的 `HOME` 目录（`0700`），承接 `.cache`、`.config`、`.gitconfig` 等缓存而不污染 `workspace/`。
+- `tmp/` — 用户独立的 `TMPDIR`（`0700`）。
+- `user.yaml` — 可选的用户元数据（`0600`，root 属主）。
+- `sessions/<session-id>/` — 自包含的独立会话目录（`0700`，root 属主）：
+  - `session.jsonl` — 追加式事件日志（`0600`，`meta`、`message`、`agent_switch`、`usage`）。
   - `assets/` — 二进制图片附件，按 `sha256[:16]` + 扩展名在会话内自动去重存储（单资产上限 20 MiB）。
+
+### 单容器内核级多用户隔离机制
+
+`weft` 无需挂载 `docker.sock`、无需 `--privileged`、也无需多容器/多 Pod 编排，在**单个普通容器内**即可提供内核级多用户隔离：
+
+1. **Go `os.OpenRoot` 文件系统监禁（始终开启）**：
+   - 所有内置文件工具（`read_file`、`write_file`、`edit_file`、`glob`、`grep`）及 `bash` 的 `workdir` 均通过 Go 标准库 `os.OpenRoot`（Linux 底层 `openat2(RESOLVE_BENEATH)`）访问。
+   - 写操作严格限定在当前用户的 `workspace/` 内；读操作仅限 `workspace/` 与当前 Agent 被授权的 `./skills/<name>/`（只读）。任何 `..` 路径穿越或软链逃逸（如指向他人 workspace 或 `.env`）都会在内核层被拒绝。
+2. **Linux 多 UID 系统级隔离（`--isolation auto | strict | off`，环境变量 `WEFT_ISOLATION`）**：
+   - `auto`（默认）在 Linux 且以 UID 0 运行时（Docker 容器默认形态）自动开启；生产环境可设 `WEFT_ISOLATION=strict`，若无法开启多 UID 隔离则直接快速失败。
+   - 为每个用户分配持久化、无冲突的独立 Linux UID/GID（`20000..60000`，通过 `flock` 并发安全地持久化在 `data/.uidmap.json`）。
+   - 自动收紧目录权限：`.env`（`0600`）、`models/` / `agents/` / `sessions/`（`0700 root:root`）、`data/` / `data/users/` / `skills/`（`0711 root:root`，仅可穿过、禁止 `ls` 列举）、`data/users/<user>/`（`0710 root:<user-gid>`，即使用户在自己 workspace 内执行 `chmod 777`，其他用户仍会被挡在用户根目录外）、`workspace/` / `home/` / `tmp/`（`0700 <uid>:<gid>`）。
+   - `bash` 子进程通过 `syscall.Credential` 降权至该用户的非 root UID/GID 并清空附加组（内核自动清零全部 Linux capabilities），同时启用 `umask 0077` 与白名单环境变量；`write_file`/`edit_file` 写入文件时直接在打开的 FD 上 `f.Chown` 为 `<uid>:<gid>`，与 `bash` 权限无缝衔接。
 
 ### 核心存储保障
 

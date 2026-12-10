@@ -99,6 +99,10 @@ COPY skills/ ./skills/
 
 VOLUME ["/weft/data"]
 
+# Linux multi-UID user isolation activates automatically when running as UID 0;
+# uncomment to enforce fail-fast strict isolation in production:
+# ENV WEFT_ISOLATION=strict
+
 ENTRYPOINT ["/usr/local/bin/weft"]
 `,
 	},

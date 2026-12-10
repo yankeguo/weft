@@ -16,6 +16,7 @@ import (
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
+	"github.com/yankeguo/weft/internal/sandbox"
 	"github.com/yankeguo/weft/internal/session"
 	"github.com/yankeguo/weft/internal/tools"
 	"github.com/yankeguo/weft/internal/tui"
@@ -29,6 +30,7 @@ type replState struct {
 	reg              *config.Registry
 	store            *session.Store
 	uctx             *session.UserContext
+	isolation        *sandbox.UserIsolation
 	sess             *session.Session
 	ag               *config.AgentConfig
 	model            *config.ModelConfig
@@ -60,6 +62,14 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 		return err
 	}
 	uctx, err := session.ResolveUserContext(reg.RootDir, base.User)
+	if err != nil {
+		return err
+	}
+	isoMode, err := base.effectiveIsolation()
+	if err != nil {
+		return err
+	}
+	iso, err := sandbox.PrepareUser(reg.RootDir, uctx, isoMode)
 	if err != nil {
 		return err
 	}
@@ -111,6 +121,7 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 		reg:              reg,
 		store:            store,
 		uctx:             uctx,
+		isolation:        iso,
 		sess:             sess,
 		ag:               ag,
 		model:            model,
@@ -138,6 +149,7 @@ func (st *replState) printBanner() {
 	fmt.Fprintf(st.app.Stdout, "  root:      %s\n", st.rootDir)
 	fmt.Fprintf(st.app.Stdout, "  user:      %s\n", st.uctx.User)
 	fmt.Fprintf(st.app.Stdout, "  workspace: %s\n", st.uctx.WorkspaceDir)
+	fmt.Fprintf(st.app.Stdout, "  isolation: %s\n", formatUserIsolation(st.isolation))
 	fmt.Fprintf(st.app.Stdout, "  agent:     %s\n", st.ag.Name)
 	fmt.Fprintf(st.app.Stdout, "  model:     %s (%s / %s, vision=%v, thinking=%s)\n",
 		st.model.Name, st.model.Provider, st.model.EffectiveModelID(), st.model.Vision, st.thinkingLabel())
@@ -445,6 +457,7 @@ func (st *replState) executeTurn(ctx context.Context, text string, extraImages [
 		Approver:     st.approver,
 		ApprovalMode: st.approvalMode,
 		Observer:     st.renderer,
+		Isolation:    st.isolation,
 	}
 
 	res, err := runner.RunTurn(turnCtx, agent.TurnRequest{
@@ -598,10 +611,11 @@ func (c *chatTUIController) InitialBlocks() []tui.Block {
 			Kind:  tui.BlockSystem,
 			Title: "Session Ready",
 			Body: fmt.Sprintf(
-				"- **Agent**: `%s` · **Model**: `%s` (`%s` / `%s`, vision=`%v`, thinking=`%s`)\n- **User**: `%s` · **Workspace**: `%s`\n- **Session**: `%s` (%d msgs, %d assets)",
+				"- **Agent**: `%s` · **Model**: `%s` (`%s` / `%s`, vision=`%v`, thinking=`%s`)\n- **User**: `%s` · **Workspace**: `%s`\n- **Isolation**: `%s`\n- **Session**: `%s` (%d msgs, %d assets)",
 				c.st.ag.Name, c.st.model.Name, c.st.model.Provider, c.st.model.EffectiveModelID(),
 				c.st.model.Vision, c.st.thinkingLabel(),
 				c.st.uctx.User, c.st.uctx.WorkspaceDir,
+				formatUserIsolation(c.st.isolation),
 				c.st.sess.Meta.ID, len(c.st.sess.Messages), c.st.sess.AssetCount(),
 			),
 			Done: true,
@@ -946,6 +960,7 @@ func (c *chatTUIController) RunTurn(ctx context.Context, text string, obs agent.
 		Approver:     approver,
 		ApprovalMode: c.st.approvalMode,
 		Observer:     obs,
+		Isolation:    c.st.isolation,
 	}
 	c.st.mu.Unlock()
 

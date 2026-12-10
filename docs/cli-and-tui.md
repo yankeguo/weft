@@ -30,6 +30,8 @@ Run all commands from a weft root directory (containing `./models`, `./agents`, 
 | `-s, --session <id\|last>` | — | Resume an existing session by ID or `last` / `latest`. |
 | `--thinking <effort>` | — | Override thinking effort (`none\|minimal\|low\|medium\|high\|xhigh\|max`). |
 | `--approval <mode>` | `WEFT_APPROVAL` | Mutating tool approval policy: `ask \| auto \| readonly`. |
+| `--isolation <mode>` | `WEFT_ISOLATION` | Linux multi-UID OS isolation mode: `auto` (default, activates automatically as Linux UID 0) \| `strict` (fail fast if unavailable) \| `off`. (`os.OpenRoot` workspace confinement and clean bash env always remain active.) |
+| — | `WEFT_BASH_ENV_PASS` | Optional comma-separated list of additional host env var names to pass into sandboxed `bash` subprocesses. |
 | `-y, --yes` | — | Auto-approve all mutating tool calls (alias for `--approval auto`). |
 | `-i, --image <path>` | — | (`weft run` only) Attach a local image file (repeatable). |
 | `--output <text\|json>` | — | (`weft run` only) Emit human text or NDJSON event stream (`thinking_delta`, `text_delta`, `tool_start`, `tool_result`, `subagent_start`, `subagent_end`, `usage`, `turn_end`). |

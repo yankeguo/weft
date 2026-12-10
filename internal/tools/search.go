@@ -69,42 +69,66 @@ func (t *GlobTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 	if strings.TrimSpace(in.Pattern) == "" {
 		return ErrorResult("pattern is required"), nil
 	}
-	baseDir, err := ectx.ResolvePath("read", in.Path)
-	if err != nil {
-		return ErrorResult(err.Error()), nil
-	}
-
 	pattern := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(in.Pattern), "./"))
 	var matches []string
 	truncated := false
 
-	_ = filepath.WalkDir(baseDir, func(p string, d fs.DirEntry, err error) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	if ectx.Sandbox != nil {
+		if _, err := ectx.Sandbox.Stat("read", in.Path); err != nil {
+			return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
 		}
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if p != baseDir && defaultIgnoredDirs[d.Name()] && !strings.HasPrefix(pattern, d.Name()) {
-				return filepath.SkipDir
+		_ = ectx.Sandbox.Walk(in.Path, func(relSlash string, d fs.DirEntry, _ func() (*os.File, error)) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if d.IsDir() {
+				if defaultIgnoredDirs[d.Name()] && !strings.HasPrefix(pattern, d.Name()) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if matchGlob(pattern, relSlash) {
+				if len(matches) >= defaultGlobLimit {
+					truncated = true
+					return fs.SkipAll
+				}
+				matches = append(matches, relSlash)
 			}
 			return nil
-		}
-		rel, err := filepath.Rel(baseDir, p)
+		})
+	} else {
+		baseDir, err := ectx.ResolvePath("read", in.Path)
 		if err != nil {
-			return nil
+			return ErrorResult(err.Error()), nil
 		}
-		relSlash := filepath.ToSlash(rel)
-		if matchGlob(pattern, relSlash) {
-			if len(matches) >= defaultGlobLimit {
-				truncated = true
-				return fs.SkipAll
+		_ = filepath.WalkDir(baseDir, func(p string, d fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			matches = append(matches, relSlash)
-		}
-		return nil
-	})
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if p != baseDir && defaultIgnoredDirs[d.Name()] && !strings.HasPrefix(pattern, d.Name()) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			rel, err := filepath.Rel(baseDir, p)
+			if err != nil {
+				return nil
+			}
+			relSlash := filepath.ToSlash(rel)
+			if matchGlob(pattern, relSlash) {
+				if len(matches) >= defaultGlobLimit {
+					truncated = true
+					return fs.SkipAll
+				}
+				matches = append(matches, relSlash)
+			}
+			return nil
+		})
+	}
 
 	slices.Sort(matches)
 	if len(matches) == 0 {
@@ -225,24 +249,11 @@ func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 		limit = maxGrepLimit
 	}
 
-	targetPath, err := ectx.ResolvePath("read", in.Path)
-	if err != nil {
-		return ErrorResult(err.Error()), nil
-	}
-	info, err := os.Stat(targetPath)
-	if err != nil {
-		return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
-	}
-
 	var results []string
 	truncated := false
 	scannerBuf := make([]byte, 0, 64*1024)
 
-	scanFile := func(fullPath, displayPath string) error {
-		f, err := os.Open(fullPath)
-		if err != nil {
-			return nil
-		}
+	scanOpenFile := func(f *os.File, displayPath string) error {
 		defer f.Close()
 
 		// Probe for binary files
@@ -278,43 +289,98 @@ func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 		return nil
 	}
 
-	if !info.IsDir() {
-		rel, err := filepath.Rel(ectx.WorkDir, targetPath)
-		if err != nil || strings.HasPrefix(rel, "..") {
-			rel = targetPath
+	globPat := filepath.ToSlash(strings.TrimSpace(in.Glob))
+
+	if ectx.Sandbox != nil {
+		info, err := ectx.Sandbox.Stat("read", in.Path)
+		if err != nil {
+			return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
 		}
-		_ = scanFile(targetPath, filepath.ToSlash(rel))
-	} else {
-		globPat := filepath.ToSlash(strings.TrimSpace(in.Glob))
-		_ = filepath.WalkDir(targetPath, func(p string, d fs.DirEntry, err error) error {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
+		if !info.IsDir() {
+			f, display, err := ectx.Sandbox.OpenRead(in.Path)
 			if err != nil {
-				return nil
+				return ErrorResult(fmt.Sprintf("cannot open %s: %v", in.Path, err)), nil
 			}
-			if d.IsDir() {
-				if p != targetPath && defaultIgnoredDirs[d.Name()] {
-					return filepath.SkipDir
+			_ = scanOpenFile(f, display)
+		} else {
+			_ = ectx.Sandbox.Walk(in.Path, func(relSlash string, d fs.DirEntry, open func() (*os.File, error)) error {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
-				return nil
-			}
-			rel, err := filepath.Rel(targetPath, p)
-			if err != nil {
-				return nil
-			}
-			relSlash := filepath.ToSlash(rel)
-			if globPat != "" {
-				matched := matchGlob(globPat, relSlash)
-				if !matched && !strings.Contains(globPat, "/") {
-					matched, _ = path.Match(globPat, d.Name())
-				}
-				if !matched {
+				if d.IsDir() {
+					if defaultIgnoredDirs[d.Name()] {
+						return filepath.SkipDir
+					}
 					return nil
 				}
+				if globPat != "" {
+					matched := matchGlob(globPat, relSlash)
+					if !matched && !strings.Contains(globPat, "/") {
+						matched, _ = path.Match(globPat, d.Name())
+					}
+					if !matched {
+						return nil
+					}
+				}
+				f, err := open()
+				if err != nil {
+					return nil
+				}
+				return scanOpenFile(f, relSlash)
+			})
+		}
+	} else {
+		targetPath, err := ectx.ResolvePath("read", in.Path)
+		if err != nil {
+			return ErrorResult(err.Error()), nil
+		}
+		info, err := os.Stat(targetPath)
+		if err != nil {
+			return ErrorResult(fmt.Sprintf("cannot access %s: %v", in.Path, err)), nil
+		}
+		if !info.IsDir() {
+			rel, err := filepath.Rel(ectx.WorkDir, targetPath)
+			if err != nil || strings.HasPrefix(rel, "..") {
+				rel = targetPath
 			}
-			return scanFile(p, relSlash)
-		})
+			if f, err := os.Open(targetPath); err == nil {
+				_ = scanOpenFile(f, filepath.ToSlash(rel))
+			}
+		} else {
+			_ = filepath.WalkDir(targetPath, func(p string, d fs.DirEntry, err error) error {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if err != nil {
+					return nil
+				}
+				if d.IsDir() {
+					if p != targetPath && defaultIgnoredDirs[d.Name()] {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				rel, err := filepath.Rel(targetPath, p)
+				if err != nil {
+					return nil
+				}
+				relSlash := filepath.ToSlash(rel)
+				if globPat != "" {
+					matched := matchGlob(globPat, relSlash)
+					if !matched && !strings.Contains(globPat, "/") {
+						matched, _ = path.Match(globPat, d.Name())
+					}
+					if !matched {
+						return nil
+					}
+				}
+				f, err := os.Open(p)
+				if err != nil {
+					return nil
+				}
+				return scanOpenFile(f, relSlash)
+			})
+		}
 	}
 
 	if len(results) == 0 {

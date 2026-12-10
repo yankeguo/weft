@@ -183,4 +183,35 @@ func TestCLIAutoChdirToCLIWorkspace(t *testing.T) {
 	if !strings.Contains(out.String(), "Reloaded configs from "+rootResolved) {
 		t.Fatalf("expected /reload to still reload from root dir after chdir, got:\n%s", out.String())
 	}
+	if !strings.Contains(out.String(), "isolation:") {
+		t.Fatalf("expected startup banner to report isolation status, got:\n%s", out.String())
+	}
+}
+
+func TestCLICheckReportsIsolationAndValidatesMode(t *testing.T) {
+	root := t.TempDir()
+	if _, err := setup.BootstrapRoot(root); err != nil {
+		t.Fatalf("BootstrapRoot failed: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(root, "models", "m.md"), []byte("---\nprovider: openai\nmodel: gpt-5\ndefault: true\n---\n"), 0o644)
+
+	var out, errBuf bytes.Buffer
+	app := &App{
+		RootDir: root,
+		Stdin:   strings.NewReader(""),
+		Stdout:  &out,
+		Stderr:  &errBuf,
+	}
+	if err := app.Run(context.Background(), []string{"check", "--user", "alice"}); err != nil {
+		t.Fatalf("check failed: %v\nstderr: %s", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Isolation:") {
+		t.Fatalf("expected check output to include Isolation line:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := app.Run(context.Background(), []string{"check", "--isolation", "bogus"}); err == nil {
+		t.Fatalf("expected invalid --isolation mode to return error")
+	}
 }

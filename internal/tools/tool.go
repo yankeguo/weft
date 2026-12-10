@@ -9,6 +9,7 @@ import (
 
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
+	"github.com/yankeguo/weft/internal/sandbox"
 )
 
 // ApprovalMode controls how mutating tools are authorized.
@@ -55,7 +56,9 @@ type ExecContext struct {
 	Skills         map[string]*config.SkillConfig
 	Subagents      map[string]*config.AgentConfig
 	Approver       Approver
-	PathPolicy     func(op, absPath string) error // Reserved hook for future IM sandbox enforcement
+	PathPolicy     func(op, absPath string) error // Optional hook for custom path enforcement
+	Sandbox        *sandbox.FS                    // Kernel-confined os.Root filesystem for user sessions
+	Isolation      *sandbox.UserIsolation         // Per-user UID/GID and scrubbed bash environment
 	SubagentRunner SubagentRunner
 	Depth          int
 	MaxDepth       int

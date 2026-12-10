@@ -106,7 +106,7 @@ func (s *Session) SaveAsset(data []byte, mimeType, origName string) (string, err
 	if len(data) > MaxAssetBytes {
 		return "", fmt.Errorf("asset exceeds maximum allowed size of %d bytes", MaxAssetBytes)
 	}
-	if err := os.MkdirAll(s.AssetsDir(), 0o755); err != nil {
+	if err := os.MkdirAll(s.AssetsDir(), 0o700); err != nil {
 		return "", fmt.Errorf("create session assets dir: %w", err)
 	}
 
@@ -283,7 +283,7 @@ func (st *Store) Create(uctx *UserContext, meta Meta) (*Session, error) {
 	meta.UpdatedAt = now
 
 	sessDir := filepath.Join(uctx.SessionsDir, meta.ID)
-	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+	if err := os.MkdirAll(sessDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create session dir: %w", err)
 	}
 
@@ -358,7 +358,7 @@ func (st *Store) appendEvent(sess *Session, ev Event) error {
 	if err != nil {
 		return fmt.Errorf("marshal session event: %w", err)
 	}
-	f, err := os.OpenFile(sess.LogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(sess.LogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("open session log: %w", err)
 	}

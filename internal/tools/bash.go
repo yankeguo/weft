@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/yankeguo/weft/internal/sandbox"
 )
 
 const (
@@ -65,7 +67,13 @@ func (t *BashTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 	}
 
 	workDir := ectx.WorkDir
-	if strings.TrimSpace(in.WorkDir) != "" {
+	if ectx.Sandbox != nil {
+		var err error
+		workDir, err = ectx.Sandbox.ResolveWorkDir(in.WorkDir)
+		if err != nil {
+			return ErrorResult(err.Error()), nil
+		}
+	} else if strings.TrimSpace(in.WorkDir) != "" {
 		var err error
 		workDir, err = ectx.ResolvePath("exec", in.WorkDir)
 		if err != nil {
@@ -84,9 +92,9 @@ func (t *BashTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
-	cmd := exec.Command("/bin/sh", "-c", in.Command)
-	cmd.Dir = workDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	shellCmd := sandbox.WrapShellCommand(in.Command, ectx.Isolation)
+	cmd := exec.Command("/bin/sh", "-c", shellCmd)
+	sandbox.ConfigureCmd(cmd, ectx.Isolation, workDir)
 
 	output := newHeadTailBuffer(maxBashOutputBytes)
 	cmd.Stdout = output

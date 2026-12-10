@@ -1,0 +1,294 @@
+//go:build linux
+
+package sandbox
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"syscall"
+
+	"github.com/yankeguo/weft/internal/session"
+)
+
+// SupportsUIDIsolation reports whether the current process can enforce Linux
+// multi-UID OS isolation (requires Linux with effective UID 0).
+func SupportsUIDIsolation() (bool, string) {
+	if os.Geteuid() != 0 {
+		return false, fmt.Sprintf("not running as root (euid=%d)", os.Geteuid())
+	}
+	return true, ""
+}
+
+// HardenRoot applies strict root-owned directory and file permissions across the
+// weft root so unprivileged per-user UIDs cannot read .env, models, agents,
+// session logs, or other users' workspaces, while still traversing to their own
+// workspace and reading/executing permitted skills.
+func HardenRoot(rootDir string) error {
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return fmt.Errorf("resolve root dir: %w", err)
+	}
+
+	// Root itself needs execute bit for user UIDs to traverse into data/users/<u >/workspace
+	// and skills/<name>, but does not need world-read so users cannot list root contents.
+	if err := chmodIgnoreROFS(absRoot, 0o711); err != nil {
+		return err
+	}
+
+	// Sensitive config and secrets: root-only (0600 / 0700).
+	if err := tightenIfExists(filepath.Join(absRoot, ".env"), 0o600, 0, 0); err != nil {
+		return err
+	}
+	if err := tightenIfExists(filepath.Join(absRoot, "models"), 0o700, 0, 0); err != nil {
+		return err
+	}
+	if err := tightenIfExists(filepath.Join(absRoot, "agents"), 0o700, 0, 0); err != nil {
+		return err
+	}
+
+	// Skills directory: traverse-only at top level (0711) so users cannot enumerate
+	// ungranted skills, and read-only (0755 dirs, 0644/0755 files) inside each skill
+	// so permitted skills and companion scripts can be read/executed but never modified.
+	skillsDir := filepath.Join(absRoot, "skills")
+	if info, err := os.Lstat(skillsDir); err == nil && info.IsDir() {
+		if err := lchownIgnoreROFS(skillsDir, 0, 0); err != nil {
+			return err
+		}
+		if err := chmodIgnoreROFS(skillsDir, 0o711); err != nil {
+			return err
+		}
+		_ = filepath.WalkDir(skillsDir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil || p == skillsDir {
+				return nil
+			}
+			if d.Type()&fs.ModeSymlink != 0 {
+				return nil
+			}
+			_ = lchownIgnoreROFS(p, 0, 0)
+			if d.IsDir() {
+				_ = chmodIgnoreROFS(p, 0o755)
+				return nil
+			}
+			if fi, err := d.Info(); err == nil {
+				// Ensure world-readable, never group/world-writable; keep executable bits for scripts.
+				mode := (fi.Mode().Perm() | 0o444) &^ 0o022
+				if fi.Mode().Perm()&0o100 != 0 {
+					mode |= 0o111
+				}
+				_ = chmodIgnoreROFS(p, mode)
+			}
+			return nil
+		})
+	}
+
+	// Runtime data directories: traverse-only (0711) to prevent enumerating users or reading .uidmap.json.
+	dataDir := filepath.Join(absRoot, "data")
+	if err := os.MkdirAll(dataDir, 0o711); err != nil {
+		return fmt.Errorf("create data dir: %w", err)
+	}
+	if err := lchownIgnoreROFS(dataDir, 0, 0); err != nil {
+		return err
+	}
+	if err := chmodIgnoreROFS(dataDir, 0o711); err != nil {
+		return err
+	}
+	if err := tightenIfExists(filepath.Join(dataDir, uidMapFileName), 0o600, 0, 0); err != nil {
+		return err
+	}
+	if err := tightenIfExists(filepath.Join(dataDir, uidLockFileName), 0o600, 0, 0); err != nil {
+		return err
+	}
+
+	usersDir := filepath.Join(dataDir, "users")
+	if err := os.MkdirAll(usersDir, 0o711); err != nil {
+		return fmt.Errorf("create users dir: %w", err)
+	}
+	if err := lchownIgnoreROFS(usersDir, 0, 0); err != nil {
+		return err
+	}
+	if err := chmodIgnoreROFS(usersDir, 0o711); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// PrepareUser initializes per-user isolated directories and, when active on Linux
+// as UID 0, allocates a persistent UID/GID and hardens all directory permissions.
+func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIsolation, error) {
+	if mode == "" {
+		mode = DefaultMode()
+	}
+	if uctx == nil {
+		return nil, errors.New("user context is required")
+	}
+
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve root dir: %w", err)
+	}
+
+	homeDir := filepath.Join(uctx.UserDir, "home")
+	tmpDir := filepath.Join(uctx.UserDir, "tmp")
+
+	for _, d := range []string{uctx.WorkspaceDir, homeDir, tmpDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, fmt.Errorf("create user dir %s: %w", d, err)
+		}
+	}
+
+	iso := &UserIsolation{
+		Mode:    mode,
+		User:    uctx.User,
+		RootDir: absRoot,
+		WorkDir: uctx.WorkspaceDir,
+		HomeDir: homeDir,
+		TmpDir:  tmpDir,
+	}
+
+	if mode == ModeOff {
+		iso.Notice = "UID isolation disabled (mode=off)"
+		return iso, nil
+	}
+
+	supported, reason := SupportsUIDIsolation()
+	if !supported {
+		if mode == ModeStrict {
+			return nil, fmt.Errorf("strict user isolation unavailable: %s (run container as UID 0 or set --isolation auto)", reason)
+		}
+		iso.Notice = reason
+		return iso, nil
+	}
+
+	if err := HardenRoot(absRoot); err != nil {
+		return nil, fmt.Errorf("harden weft root: %w", err)
+	}
+
+	uid, err := AllocateUID(absRoot, uctx.User)
+	if err != nil {
+		return nil, fmt.Errorf("allocate UID for user %q: %w", uctx.User, err)
+	}
+
+	// User container dir: 0710 root:<user-gid> (rwx--x---).
+	// Only this user's GID (and root) can traverse into workspace/home/tmp, and
+	// because root owns UserDir the user cannot weaken permissions or list/modify
+	// sibling entries such as sessions/ or user.yaml. Even if the user runs
+	// `chmod 777` inside workspace, other users are still blocked at UserDir.
+	if err := lchownIgnoreROFS(uctx.UserDir, 0, int(uid)); err != nil {
+		return nil, err
+	}
+	if err := chmodIgnoreROFS(uctx.UserDir, 0o710); err != nil {
+		return nil, err
+	}
+	if err := tightenIfExists(filepath.Join(uctx.UserDir, "user.yaml"), 0o600, 0, 0); err != nil {
+		return nil, err
+	}
+
+	// Sessions directory is strictly root-only (0700 0:0) so user bash cannot tamper with logs.
+	if err := os.MkdirAll(uctx.SessionsDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create sessions dir: %w", err)
+	}
+	if err := lchownIgnoreROFS(uctx.SessionsDir, 0, 0); err != nil {
+		return nil, err
+	}
+	if err := chmodIgnoreROFS(uctx.SessionsDir, 0o700); err != nil {
+		return nil, err
+	}
+
+	// User-owned private directories: 0700 uid:uid.
+	for _, dir := range []string{uctx.WorkspaceDir, homeDir, tmpDir} {
+		if err := adoptUserOwnedDir(dir, uid); err != nil {
+			return nil, fmt.Errorf("prepare user directory %s: %w", dir, err)
+		}
+	}
+
+	iso.Cred = Credential{UID: uid, GID: uid, Active: true}
+	iso.Active = true
+	return iso, nil
+}
+
+// adoptUserOwnedDir sets dir to 0700 uid:uid. If dir was previously root-owned
+// (e.g., migrating an existing workspace), it safely Lchowns root-owned entries
+// inside without ever following symlinks.
+func adoptUserOwnedDir(dir string, uid uint32) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%s must be a real directory", dir)
+	}
+
+	var curUID uint32
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		curUID = st.Uid
+	}
+
+	if curUID == 0 {
+		// One-time migration of pre-existing root-owned entries; strictly Lstat/Lchown, never follow symlinks.
+		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			fi, err := os.Lstat(p)
+			if err != nil {
+				return nil
+			}
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid == 0 {
+				_ = os.Lchown(p, int(uid), int(uid))
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return nil
+			}
+			return nil
+		})
+	}
+
+	if err := os.Lchown(dir, int(uid), int(uid)); err != nil {
+		return fmt.Errorf("lchown %s: %w", dir, err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("chmod %s: %w", dir, err)
+	}
+	return nil
+}
+
+func tightenIfExists(path string, mode os.FileMode, uid, gid int) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	if err := lchownIgnoreROFS(path, uid, gid); err != nil {
+		return err
+	}
+	return chmodIgnoreROFS(path, mode)
+}
+
+func chmodIgnoreROFS(path string, mode os.FileMode) error {
+	if err := os.Chmod(path, mode); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.EROFS) {
+			return nil
+		}
+		return fmt.Errorf("chmod %s: %w", path, err)
+	}
+	return nil
+}
+
+func lchownIgnoreROFS(path string, uid, gid int) error {
+	if err := os.Lchown(path, uid, gid); err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.EROFS) {
+			return nil
+		}
+		return fmt.Errorf("lchown %s: %w", path, err)
+	}
+	return nil
+}

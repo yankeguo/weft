@@ -14,7 +14,7 @@
 - **轻量化自研多协议 LLM 层**：基于 Go 标准库 HTTP 与无行长限制 SSE 解析，原生支持 `openai`、`openai-responses`、`anthropic`（跨轮保留 `thinking.signature` / `redacted_thinking`）与 `gemini`（保留 `thinkingConfig` 与 `thoughtSignature`）。
 - **全屏终端 TUI**：基于 Bubble Tea + Glamour 实现实时 Markdown/代码高亮渲染、可折叠思考块（`Ctrl+T`）、工具/子智能体耗时卡片、内联工具审批卡片、可滚动斜杠命令及参数补全浮层；非 TTY 管道模式自动降级为纯文本输出。
 - **引导式 `weft setup` 配置模式**：内置统一模型选择界面与 `models.dev` 实时配置向导、启动前配置检查诊断卡片，以及 `/fix` 一键将问题注入对话快速修复。
-- **多用户隔离与容器友好**：按 `./data/users/<user>/{workspace,sessions}` 隔离用户数据，图片资产按 SHA-256 会话内去重与懒加载；内置工具支持独立进程组超时清理与 `ask | auto | readonly` 审批策略。
+- **单容器内核级多用户隔离**：无需 `docker.sock` 或 `--privileged`，Linux 容器内自动启用按用户分 UID/GID 的系统级降权隔离 + Go `os.OpenRoot` 防软链逃逸 + `bash` 环境变量白名单清洗，配合 `./data/users/<user>/` 会话与去重图片资产隔离及 `ask | auto | readonly` 审批策略。
 
 ## 目录结构概览
 
