@@ -10,202 +10,69 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/yankeguo/weft/internal/dotenv"
 	"github.com/yankeguo/weft/internal/frontmatter"
 )
 
-// LoadOptions controls how configuration directories and data directories are discovered.
-type LoadOptions struct {
-	ConfigDir string // Explicit --dir / WEFT_DIR; if set, used as the sole config layer.
-	DataDir   string // Explicit --data-dir / WEFT_DATA_DIR for ./users/.
-	WorkDir   string // Current working directory (defaults to os.Getwd()).
-	HomeDir   string // User home directory (defaults to os.UserHomeDir()).
+// IsWeftRoot reports whether dir looks like a weft root directory
+// (containing at least one of ./models, ./agents, ./skills, or ./AGENTS.md).
+func IsWeftRoot(dir string) bool {
+	if dirExists(filepath.Join(dir, "models")) ||
+		dirExists(filepath.Join(dir, "agents")) ||
+		dirExists(filepath.Join(dir, "skills")) {
+		return true
+	}
+	if info, err := os.Stat(filepath.Join(dir, "AGENTS.md")); err == nil && !info.IsDir() {
+		return true
+	}
+	return false
 }
 
-// Load discovers and parses all filesystem configurations across layers.
-func Load(opts LoadOptions) (*Registry, error) {
-	workDir := opts.WorkDir
-	if workDir == "" {
+// Load discovers and parses all filesystem configurations from rootDir (defaulting to os.Getwd()).
+func Load(rootDir string) (*Registry, error) {
+	if strings.TrimSpace(rootDir) == "" {
 		var err error
-		workDir, err = os.Getwd()
+		rootDir, err = os.Getwd()
 		if err != nil {
 			return nil, fmt.Errorf("get working directory: %w", err)
 		}
 	}
-	workDir, err := filepath.Abs(workDir)
+	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve working directory: %w", err)
-	}
-
-	homeDir := opts.HomeDir
-	if homeDir == "" {
-		homeDir, _ = os.UserHomeDir()
-	}
-
-	layers, err := resolveConfigLayers(opts.ConfigDir, workDir, homeDir)
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("resolve root directory: %w", err)
 	}
 
 	reg := &Registry{
-		ConfigDirs: layers,
-		WorkDir:    workDir,
-		Models:     make(map[string]*ModelConfig),
-		Agents:     make(map[string]*AgentConfig),
-		Skills:     make(map[string]*SkillConfig),
+		RootDir: absRoot,
+		Models:  make(map[string]*ModelConfig),
+		Agents:  make(map[string]*AgentConfig),
+		Skills:  make(map[string]*SkillConfig),
 	}
 
-	// Load .env files in ascending precedence order (isolated from os.Environ).
-	envPaths := make([]string, 0, len(layers)+1)
-	for _, dir := range layers {
-		envPaths = append(envPaths, filepath.Join(dir, ".env"))
-	}
-	if opts.ConfigDir != "" {
-		// Also load .env in workDir if distinct from explicit config dir.
-		workEnv := filepath.Join(workDir, ".env")
-		if !slices.Contains(envPaths, workEnv) {
-			envPaths = append(envPaths, workEnv)
-		}
-	}
-	envMap, err := dotenv.LoadFiles(envPaths...)
+	// Load optional .env in rootDir (isolated from os.Environ).
+	envMap, err := dotenv.LoadFile(filepath.Join(absRoot, ".env"))
 	if err != nil {
 		reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
 			Severity: "error",
+			File:     filepath.Join(absRoot, ".env"),
 			Message:  fmt.Sprintf("failed to load .env: %v", err),
 		})
 		envMap = map[string]string{}
 	}
 	lookup := dotenv.Lookup(envMap)
 
-	// Load each layer from lowest to highest precedence.
-	for _, dir := range layers {
-		loadWorkspaceYAML(reg, filepath.Join(dir, "weft.yaml"), lookup)
-		loadSystemMD(reg, filepath.Join(dir, "SYSTEM.md"))
-		loadModelsDir(reg, filepath.Join(dir, "models"), lookup)
-		loadAgentsDir(reg, filepath.Join(dir, "agents"))
-		loadSkillsDir(reg, filepath.Join(dir, "skills"))
-	}
-
-	// Load AGENTS.md from working directory (and config dir if distinct and not yet loaded).
-	agentsMDPath := filepath.Join(workDir, "AGENTS.md")
+	// Load optional AGENTS.md from rootDir.
+	agentsMDPath := filepath.Join(absRoot, "AGENTS.md")
 	if content, ok := readOptionalText(agentsMDPath); ok && strings.TrimSpace(content) != "" {
-		reg.AgentsMD = &PromptFragment{
-			SourcePath: agentsMDPath,
-			Content:    strings.TrimSpace(content),
-		}
+		reg.AgentsMD = strings.TrimSpace(content)
+		reg.AgentsMDPath = agentsMDPath
 	}
 
-	reg.DataDir = resolveDataDir(opts, reg.Workspace.DataDir, workDir, homeDir)
+	loadModelsDir(reg, filepath.Join(absRoot, "models"), lookup)
+	loadAgentsDir(reg, filepath.Join(absRoot, "agents"))
+	loadSkillsDir(reg, filepath.Join(absRoot, "skills"))
+
 	return reg, nil
-}
-
-func resolveConfigLayers(explicitConfigDir, workDir, homeDir string) ([]string, error) {
-	if strings.TrimSpace(explicitConfigDir) != "" {
-		abs, err := filepath.Abs(explicitConfigDir)
-		if err != nil {
-			return nil, fmt.Errorf("resolve config dir: %w", err)
-		}
-		return []string{abs}, nil
-	}
-
-	var layers []string
-	addIfExists := func(p string) {
-		if p == "" {
-			return
-		}
-		abs, err := filepath.Abs(p)
-		if err != nil {
-			return
-		}
-		if info, err := os.Stat(abs); err == nil && info.IsDir() {
-			if !slices.Contains(layers, abs) {
-				layers = append(layers, abs)
-			}
-		}
-	}
-
-	if homeDir != "" {
-		addIfExists(filepath.Join(homeDir, ".weft"))
-	}
-	addIfExists(filepath.Join(workDir, ".weft"))
-	addIfExists(workDir)
-	return layers, nil
-}
-
-func resolveDataDir(opts LoadOptions, wsDataDir, workDir, homeDir string) string {
-	if strings.TrimSpace(opts.DataDir) != "" {
-		if abs, err := filepath.Abs(opts.DataDir); err == nil {
-			return abs
-		}
-		return opts.DataDir
-	}
-	if strings.TrimSpace(wsDataDir) != "" {
-		base := workDir
-		if opts.ConfigDir != "" {
-			if abs, err := filepath.Abs(opts.ConfigDir); err == nil {
-				base = abs
-			}
-		}
-		if filepath.IsAbs(wsDataDir) {
-			return wsDataDir
-		}
-		return filepath.Join(base, wsDataDir)
-	}
-	if strings.TrimSpace(opts.ConfigDir) != "" {
-		if abs, err := filepath.Abs(opts.ConfigDir); err == nil {
-			return abs
-		}
-		return opts.ConfigDir
-	}
-	if dirExists(filepath.Join(workDir, "users")) || dirExists(filepath.Join(workDir, "models")) {
-		return workDir
-	}
-	if dirExists(filepath.Join(workDir, ".weft")) {
-		return filepath.Join(workDir, ".weft")
-	}
-	if homeDir != "" {
-		return filepath.Join(homeDir, ".weft")
-	}
-	return filepath.Join(workDir, ".weft")
-}
-
-func loadWorkspaceYAML(reg *Registry, path string, lookup func(string) (string, bool)) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
-		}
-		return
-	}
-	var ws WorkspaceConfig
-	if err := yaml.Unmarshal(raw, &ws); err != nil {
-		reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: fmt.Sprintf("invalid weft.yaml: %v", err)})
-		return
-	}
-	if ws.DefaultModel != "" {
-		reg.Workspace.DefaultModel = ws.DefaultModel
-	}
-	if ws.DefaultAgent != "" {
-		reg.Workspace.DefaultAgent = ws.DefaultAgent
-	}
-	if ws.Approval != "" {
-		reg.Workspace.Approval = strings.ToLower(strings.TrimSpace(ws.Approval))
-	}
-	if ws.DataDir != "" {
-		expanded, _ := dotenv.Expand(ws.DataDir, lookup)
-		reg.Workspace.DataDir = expanded
-	}
-}
-
-func loadSystemMD(reg *Registry, path string) {
-	if content, ok := readOptionalText(path); ok && strings.TrimSpace(content) != "" {
-		reg.SystemPrompts = append(reg.SystemPrompts, PromptFragment{
-			SourcePath: path,
-			Content:    strings.TrimSpace(content),
-		})
-	}
 }
 
 type rawModelFrontMatter struct {
@@ -388,6 +255,7 @@ func loadModelsDir(reg *Registry, dir string, lookup func(string) (string, bool)
 
 type rawAgentFrontMatter struct {
 	Description     string          `yaml:"description"`
+	Default         bool            `yaml:"default"`
 	Model           string          `yaml:"model"`
 	Thinking        *ThinkingConfig `yaml:"thinking"`
 	Tools           []string        `yaml:"tools"`
@@ -438,6 +306,7 @@ func loadAgentsDir(reg *Registry, dir string) {
 			Name:            name,
 			SourcePath:      path,
 			Description:     strings.TrimSpace(fm.Description),
+			Default:         fm.Default,
 			Model:           strings.TrimSpace(fm.Model),
 			Thinking:        fm.Thinking,
 			Tools:           fm.Tools,

@@ -24,48 +24,40 @@ func TestValidateUserAndWorkDir(t *testing.T) {
 		}
 	}
 
-	dataDir := t.TempDir()
-	cwd := t.TempDir()
+	rootDir := t.TempDir()
 
-	// cli defaults to cwd
-	cliCtx, err := ResolveUserContext(dataDir, "", "", cwd)
+	// cli gets users/cli/workspace/ automatically created
+	cliCtx, err := ResolveUserContext(rootDir, "")
 	if err != nil {
 		t.Fatalf("ResolveUserContext cli failed: %v", err)
 	}
-	if cliCtx.User != DefaultUser || cliCtx.WorkDir != cwd {
+	wantCLIWS := filepath.Join(rootDir, "users", "cli", "workspace")
+	if cliCtx.User != DefaultUser || cliCtx.WorkDir != wantCLIWS || cliCtx.WorkspaceDir != wantCLIWS {
 		t.Fatalf("unexpected cliCtx: %+v", cliCtx)
 	}
+	if info, err := os.Stat(wantCLIWS); err != nil || !info.IsDir() {
+		t.Fatalf("expected cli workspace dir to be created: %v", err)
+	}
 
-	// non-cli defaults to users/<user>/workspace/ and creates it
-	botCtx, err := ResolveUserContext(dataDir, "feishu_ou_1", "", cwd)
+	// non-cli user gets identical per-user layout users/<user>/workspace/
+	botCtx, err := ResolveUserContext(rootDir, "feishu_ou_1")
 	if err != nil {
 		t.Fatalf("ResolveUserContext bot failed: %v", err)
 	}
-	wantWS := filepath.Join(dataDir, "users", "feishu_ou_1", "workspace")
+	wantWS := filepath.Join(rootDir, "users", "feishu_ou_1", "workspace")
 	if botCtx.WorkDir != wantWS {
 		t.Fatalf("bot WorkDir = %q, want %q", botCtx.WorkDir, wantWS)
 	}
 	if info, err := os.Stat(wantWS); err != nil || !info.IsDir() {
 		t.Fatalf("expected user workspace dir to be created: %v", err)
 	}
-
-	// explicit --workdir overrides both
-	customWD := t.TempDir()
-	overrideCtx, err := ResolveUserContext(dataDir, "feishu_ou_1", customWD, cwd)
-	if err != nil {
-		t.Fatalf("override failed: %v", err)
-	}
-	if overrideCtx.WorkDir != customWD {
-		t.Fatalf("override WorkDir = %q, want %q", overrideCtx.WorkDir, customWD)
-	}
 }
 
 func TestStoreLifecycleAssetsAndLazyHydration(t *testing.T) {
-	dataDir := t.TempDir()
-	cwd := t.TempDir()
-	store := NewStore(dataDir)
+	rootDir := t.TempDir()
+	store := NewStore(rootDir)
 
-	uctx, err := ResolveUserContext(dataDir, "cli", "", cwd)
+	uctx, err := ResolveUserContext(rootDir, "cli")
 	if err != nil {
 		t.Fatalf("ResolveUserContext failed: %v", err)
 	}

@@ -26,7 +26,7 @@ import (
 
 type replState struct {
 	app              *App
-	flags            commonFlags
+	rootDir          string // Captured startup weft root (survives os.Chdir into workspace)
 	reg              *config.Registry
 	store            *session.Store
 	uctx             *session.UserContext
@@ -51,14 +51,18 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 		return err
 	}
 
-	reg, err := a.loadConfig(base)
+	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
-	uctx, err := a.resolveUserContext(reg, base)
+	uctx, err := session.ResolveUserContext(reg.RootDir, base.User)
 	if err != nil {
 		return err
 	}
+	if err := a.enterUserWorkspace(uctx); err != nil {
+		return err
+	}
+
 	ag, err := reg.ResolveAgent(base.Agent)
 	if err != nil {
 		return err
@@ -77,12 +81,12 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 		thinkingOverride = &tc
 	}
 
-	approvalMode, err := base.effectiveApproval(reg.Workspace, tools.ApprovalAsk)
+	approvalMode, err := base.effectiveApproval(tools.ApprovalAsk)
 	if err != nil {
 		return err
 	}
 
-	store := session.NewStore(reg.DataDir)
+	store := session.NewStore(reg.RootDir)
 	sess, err := loadOrCreateSession(store, uctx, base.Session, ag.Name, model.Name)
 	if err != nil {
 		return err
@@ -104,7 +108,7 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 
 	st := &replState{
 		app:              a,
-		flags:            base,
+		rootDir:          reg.RootDir,
 		reg:              reg,
 		store:            store,
 		uctx:             uctx,
@@ -127,7 +131,7 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 
 func (st *replState) promptString() string {
 	label := st.model.Name
-	if st.ag != nil && st.ag.Name != "default" {
+	if st.ag != nil && st.ag.Name != st.reg.DefaultAgentName() && st.ag.Name != "default" {
 		label = st.ag.Name + ":" + label
 	}
 	if len(st.pendingImages) > 0 {
@@ -149,12 +153,13 @@ func (st *replState) printBanner() {
 		}
 	}
 	fmt.Fprintf(st.app.Stdout, "weft %s interactive session\n", st.app.version())
-	fmt.Fprintf(st.app.Stdout, "  user:    %s\n", st.uctx.User)
-	fmt.Fprintf(st.app.Stdout, "  workdir: %s\n", st.uctx.WorkDir)
-	fmt.Fprintf(st.app.Stdout, "  agent:   %s\n", st.ag.Name)
-	fmt.Fprintf(st.app.Stdout, "  model:   %s (%s / %s, vision=%v, thinking=%s)\n",
+	fmt.Fprintf(st.app.Stdout, "  root:      %s\n", st.rootDir)
+	fmt.Fprintf(st.app.Stdout, "  user:      %s\n", st.uctx.User)
+	fmt.Fprintf(st.app.Stdout, "  workspace: %s\n", st.uctx.WorkspaceDir)
+	fmt.Fprintf(st.app.Stdout, "  agent:     %s\n", st.ag.Name)
+	fmt.Fprintf(st.app.Stdout, "  model:     %s (%s / %s, vision=%v, thinking=%s)\n",
 		st.model.Name, st.model.Provider, st.model.EffectiveModelID(), st.model.Vision, thinkDesc)
-	fmt.Fprintf(st.app.Stdout, "  session: %s (%d msgs, %d assets)\n",
+	fmt.Fprintf(st.app.Stdout, "  session:   %s (%d msgs, %d assets)\n",
 		st.sess.Meta.ID, len(st.sess.Messages), st.sess.AssetCount())
 	fmt.Fprintln(st.app.Stdout, "Type /help for commands, Ctrl+C to interrupt a turn, Ctrl+D or /exit to quit.")
 	fmt.Fprintln(st.app.Stdout)
@@ -254,8 +259,8 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
   /skills                    List available skills for the active agent
   /skill <name> [prompt]     Load a skill and optionally send a prompt immediately
   /image <path> [prompt]     Attach a local image (immediately if prompt given, else queued for next message)
-  /reload                    Hot-reload ./models, ./agents, ./skills, SYSTEM.md, AGENTS.md, .env from disk
-  /user                      Show active user, working directory, session directory, and asset count
+  /reload                    Hot-reload ./models, ./agents, ./skills, ./AGENTS.md, ./.env from root
+  /user                      Show active user, workspace, session directory, and asset count
   /sessions                  List sessions for the current user
   /resume <id|last>          Switch to an existing session
   /new                       Start a fresh session
@@ -350,10 +355,8 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 			return false, errors.New("usage: /image <path> [optional prompt]")
 		}
 		imgPath, msg, hasMsg := splitPathAndPrompt(rest)
-		if !filepath.IsAbs(imgPath) {
-			imgPath = filepath.Join(st.uctx.WorkDir, imgPath)
-		}
-		part, err := tools.LoadImageFile(imgPath)
+		resolved := resolveInputImagePath(imgPath, st.uctx.WorkspaceDir, st.rootDir)
+		part, err := tools.LoadImageFile(resolved)
 		if err != nil {
 			return false, err
 		}
@@ -366,7 +369,7 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		return false, nil
 
 	case "/reload":
-		newReg, err := st.app.loadConfig(st.flags)
+		newReg, err := config.Load(st.rootDir)
 		if err != nil {
 			return false, err
 		}
@@ -377,14 +380,15 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		if m, err := newReg.ResolveModel(st.model.Name, st.ag); err == nil {
 			st.model = m
 		}
-		fmt.Fprintf(st.app.Stdout, "Reloaded configs from disk: %d model(s), %d agent(s), %d skill(s).\n",
-			len(st.reg.Models), len(st.reg.Agents), len(st.reg.Skills))
+		fmt.Fprintf(st.app.Stdout, "Reloaded configs from %s: %d model(s), %d agent(s), %d skill(s).\n",
+			st.rootDir, len(st.reg.Models), len(st.reg.Agents), len(st.reg.Skills))
 		return false, nil
 
 	case "/user":
+		fmt.Fprintf(st.app.Stdout, "Root:        %s\n", st.rootDir)
 		fmt.Fprintf(st.app.Stdout, "User:        %s\n", st.uctx.User)
 		fmt.Fprintf(st.app.Stdout, "User Dir:    %s\n", st.uctx.UserDir)
-		fmt.Fprintf(st.app.Stdout, "WorkDir:     %s\n", st.uctx.WorkDir)
+		fmt.Fprintf(st.app.Stdout, "Workspace:   %s\n", st.uctx.WorkspaceDir)
 		fmt.Fprintf(st.app.Stdout, "Session:     %s\n", st.sess.Meta.ID)
 		fmt.Fprintf(st.app.Stdout, "Session Dir: %s\n", st.sess.Dir)
 		fmt.Fprintf(st.app.Stdout, "Assets:      %d file(s)\n", st.sess.AssetCount())
@@ -477,7 +481,6 @@ func (st *replState) executeTurn(ctx context.Context, text string, extraImages [
 	parts = append(parts, st.pendingImages...)
 	parts = append(parts, extraImages...)
 
-	// Consume pending images only if the turn proceeds past initial vision check.
 	turnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 

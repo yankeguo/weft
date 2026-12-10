@@ -66,51 +66,26 @@ func validateDirKey(label, key string) error {
 	return nil
 }
 
-// ResolveUserContext resolves per-user directories and the effective tool working directory.
-// Rules:
-// - user defaults to DefaultUser ("cli").
-// - If explicitWorkDir is non-empty, use it.
-// - Else if user == "cli", use cwd.
-// - Else use and create <dataDir>/users/<user>/workspace/.
-func ResolveUserContext(dataDir, user, explicitWorkDir, cwd string) (*UserContext, error) {
+// ResolveUserContext resolves per-user directories under <rootDir>/users/<user>/
+// and ensures <rootDir>/users/<user>/workspace/ exists for every user (including cli).
+func ResolveUserContext(rootDir, user string) (*UserContext, error) {
 	if strings.TrimSpace(user) == "" {
 		user = DefaultUser
 	}
 	if err := ValidateUser(user); err != nil {
 		return nil, err
 	}
-	absData, err := filepath.Abs(dataDir)
+	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve data dir: %w", err)
+		return nil, fmt.Errorf("resolve root dir: %w", err)
 	}
 
-	userDir := filepath.Join(absData, "users", user)
+	userDir := filepath.Join(absRoot, "users", user)
 	workspaceDir := filepath.Join(userDir, "workspace")
 	sessionsDir := filepath.Join(userDir, "sessions")
 
-	var workDir string
-	switch {
-	case strings.TrimSpace(explicitWorkDir) != "":
-		workDir, err = filepath.Abs(explicitWorkDir)
-		if err != nil {
-			return nil, fmt.Errorf("resolve workdir: %w", err)
-		}
-	case user == DefaultUser:
-		if cwd == "" {
-			cwd, err = os.Getwd()
-			if err != nil {
-				return nil, fmt.Errorf("get cwd: %w", err)
-			}
-		}
-		workDir, err = filepath.Abs(cwd)
-		if err != nil {
-			return nil, fmt.Errorf("resolve cwd: %w", err)
-		}
-	default:
-		if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
-			return nil, fmt.Errorf("create user workspace %s: %w", workspaceDir, err)
-		}
-		workDir = workspaceDir
+	if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create user workspace %s: %w", workspaceDir, err)
 	}
 
 	meta := UserMeta{User: user}
@@ -126,7 +101,7 @@ func ResolveUserContext(dataDir, user, explicitWorkDir, cwd string) (*UserContex
 		UserDir:      userDir,
 		WorkspaceDir: workspaceDir,
 		SessionsDir:  sessionsDir,
-		WorkDir:      workDir,
+		WorkDir:      workspaceDir,
 		Meta:         meta,
 	}, nil
 }

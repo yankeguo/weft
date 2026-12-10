@@ -14,16 +14,8 @@ type templateFile struct {
 
 var starterTemplates = []templateFile{
 	{
-		relPath: "weft.yaml",
-		content: `# Optional workspace defaults for weft.
-default_model: claude-sonnet
-default_agent: default
-approval: ask # ask | auto | readonly
-`,
-	},
-	{
-		relPath: "SYSTEM.md",
-		content: `You are weft, a helpful AI assistant configured via the local filesystem.
+		relPath: "AGENTS.md",
+		content: `You are weft, an AI assistant configured via the local filesystem.
 
 Guidelines:
 - Prefer reading existing files and verifying facts before making claims.
@@ -33,7 +25,7 @@ Guidelines:
 	},
 	{
 		relPath: ".env.example",
-		content: `# Copy to .env and fill in the keys for the models you plan to use.
+		content: `# Copy to .env for local testing (or pass as container environment variables).
 OPENAI_API_KEY=
 ANTHROPIC_API_KEY=
 GEMINI_API_KEY=
@@ -126,6 +118,7 @@ thinking:
 	{
 		relPath: "agents/default.md",
 		content: `---
+default: true
 description: General-purpose engineering assistant with full workspace tools.
 tools:
   - "*"

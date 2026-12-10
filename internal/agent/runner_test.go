@@ -36,8 +36,7 @@ func (p *scriptedProvider) Stream(_ context.Context, req *llm.GenerateRequest, e
 }
 
 func TestRunnerToolLoopApprovalAndSubagent(t *testing.T) {
-	dir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello weft\n"), 0o644)
+	rootDir := t.TempDir()
 
 	model := &config.ModelConfig{
 		Name:         "mock-vision",
@@ -71,12 +70,8 @@ func TestRunnerToolLoopApprovalAndSubagent(t *testing.T) {
 	}
 
 	reg := &config.Registry{
-		DataDir: dir,
-		WorkDir: dir,
-		SystemPrompts: []config.PromptFragment{
-			{SourcePath: "SYSTEM.md", Content: "Global SYSTEM prompt."},
-		},
-		AgentsMD: &config.PromptFragment{SourcePath: "AGENTS.md", Content: "Repo AGENTS notes."},
+		RootDir:  rootDir,
+		AgentsMD: "Root AGENTS instructions.",
 		Models: map[string]*config.ModelConfig{
 			"mock-vision": model,
 			"mock-text":   nonVisionModel,
@@ -90,19 +85,21 @@ func TestRunnerToolLoopApprovalAndSubagent(t *testing.T) {
 		},
 	}
 
-	store := session.NewStore(dir)
-	uctx, err := session.ResolveUserContext(dir, "cli", dir, dir)
+	store := session.NewStore(rootDir)
+	uctx, err := session.ResolveUserContext(rootDir, "cli")
 	if err != nil {
 		t.Fatalf("ResolveUserContext: %v", err)
 	}
+	_ = os.WriteFile(filepath.Join(uctx.WorkspaceDir, "hello.txt"), []byte("hello weft\n"), 0o644)
+
 	sess, err := store.Create(uctx, session.Meta{Agent: "default", Model: "mock-vision"})
 	if err != nil {
 		t.Fatalf("Create session: %v", err)
 	}
 
-	// Verify prompt composition order
-	prompt := ComposeSystemPrompt(reg, mainAgent, model, dir, "cli")
-	for _, want := range []string{"Global SYSTEM prompt.", "Agent prompt.", "Model specific hint.", "Repo AGENTS notes.", "<available_skills>", "<available_agents>"} {
+	// Verify prompt composition includes AGENTS.md, agent prompt, model body, skills, subagents
+	prompt := ComposeSystemPrompt(reg, mainAgent, model, uctx.WorkDir, "cli")
+	for _, want := range []string{"Root AGENTS instructions.", "Agent prompt.", "Model specific hint.", "<available_skills>", "<available_agents>"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
@@ -128,14 +125,12 @@ func TestRunnerToolLoopApprovalAndSubagent(t *testing.T) {
 					StopReason: "tool_calls",
 				}, nil
 			case 2:
-				// Reviewer subagent call
 				return &llm.Response{
 					Message:    llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{llm.TextPart("LGTM from reviewer")}},
 					Usage:      llm.Usage{InputTokens: 4, OutputTokens: 3},
 					StopReason: "stop",
 				}, nil
 			default:
-				// Verify tool results arrived in history
 				raw, _ := json.Marshal(req.Messages)
 				if !strings.Contains(string(raw), "denied by approval policy") || !strings.Contains(string(raw), "LGTM from reviewer") {
 					t.Errorf("expected both denied write_file and reviewer output in messages: %s", string(raw))
@@ -173,7 +168,7 @@ func TestRunnerToolLoopApprovalAndSubagent(t *testing.T) {
 	if res.FinalMessage.TextContent() != "All done." {
 		t.Fatalf("FinalMessage = %q", res.FinalMessage.TextContent())
 	}
-	if _, err := os.Stat(filepath.Join(dir, "blocked.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(uctx.WorkspaceDir, "blocked.txt")); !os.IsNotExist(err) {
 		t.Fatalf("blocked.txt should not have been created when denied")
 	}
 

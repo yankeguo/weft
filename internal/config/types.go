@@ -166,28 +166,28 @@ type CapabilitiesConfig struct {
 
 // ModelConfig represents a resolved ./models/<name>.md file.
 type ModelConfig struct {
-	Name            string
-	SourcePath      string
-	Provider        string
-	URL             string
-	Model           string
-	APIKey          string
-	RawAPIKey       string
-	MissingEnvVars  []string
-	Headers         map[string]string
-	Timeout         time.Duration
-	Default         bool
-	Vision          bool
-	Tools           bool
-	Streaming       bool
-	ContextWindow   int
-	MaxTokens       int
-	Thinking        ThinkingConfig
-	Temperature     *float64
-	TopP            *float64
-	Stop            []string
-	ExtraBody       map[string]any
-	SystemPrompt    string
+	Name           string
+	SourcePath     string
+	Provider       string
+	URL            string
+	Model          string
+	APIKey         string
+	RawAPIKey      string
+	MissingEnvVars []string
+	Headers        map[string]string
+	Timeout        time.Duration
+	Default        bool
+	Vision         bool
+	Tools          bool
+	Streaming      bool
+	ContextWindow  int
+	MaxTokens      int
+	Thinking       ThinkingConfig
+	Temperature    *float64
+	TopP           *float64
+	Stop           []string
+	ExtraBody      map[string]any
+	SystemPrompt   string
 }
 
 // DefaultBaseURL returns the standard API base URL for this model's provider.
@@ -272,6 +272,7 @@ type AgentConfig struct {
 	Name            string
 	SourcePath      string
 	Description     string
+	Default         bool
 	Model           string
 	Thinking        *ThinkingConfig
 	Tools           []string
@@ -336,20 +337,6 @@ type SkillConfig struct {
 	Files        []string // Relative paths of companion files under BaseDir (excluding SKILL.md)
 }
 
-// WorkspaceConfig represents optional weft.yaml settings.
-type WorkspaceConfig struct {
-	DefaultModel string `yaml:"default_model"`
-	DefaultAgent string `yaml:"default_agent"`
-	Approval     string `yaml:"approval"` // ask | auto | readonly
-	DataDir      string `yaml:"data_dir"`
-}
-
-// PromptFragment holds a loaded prompt file along with its source path.
-type PromptFragment struct {
-	SourcePath string
-	Content    string
-}
-
 // Diagnostic represents a configuration validation error or warning.
 type Diagnostic struct {
 	Severity string // "error" | "warning"
@@ -364,18 +351,15 @@ func (d Diagnostic) String() string {
 	return fmt.Sprintf("[%s] %s", d.Severity, d.Message)
 }
 
-// Registry contains all configurations loaded from the filesystem layers.
+// Registry contains all configurations loaded from the weft root directory.
 type Registry struct {
-	ConfigDirs    []string
-	DataDir       string
-	WorkDir       string
-	Workspace     WorkspaceConfig
-	SystemPrompts []PromptFragment
-	AgentsMD      *PromptFragment
-	Models        map[string]*ModelConfig
-	Agents        map[string]*AgentConfig
-	Skills        map[string]*SkillConfig
-	Diagnostics   []Diagnostic
+	RootDir      string
+	AgentsMD     string
+	AgentsMDPath string
+	Models       map[string]*ModelConfig
+	Agents       map[string]*AgentConfig
+	Skills       map[string]*SkillConfig
+	Diagnostics  []Diagnostic
 }
 
 // ModelNames returns all discovered model names sorted lexicographically.
@@ -408,8 +392,35 @@ func (r *Registry) SkillNames() []string {
 	return names
 }
 
-// ResolveAgent resolves an explicit agent name, workspace default, or "default" agent.
-// If no agent files exist and name is empty, it returns a synthetic built-in default agent.
+// DefaultModelName returns the name of the model marked default: true, or the first model if none marked.
+func (r *Registry) DefaultModelName() string {
+	names := r.ModelNames()
+	for _, n := range names {
+		if r.Models[n].Default {
+			return n
+		}
+	}
+	if len(names) > 0 {
+		return names[0]
+	}
+	return ""
+}
+
+// DefaultAgentName returns the name of the agent marked default: true, or "default" if present.
+func (r *Registry) DefaultAgentName() string {
+	for _, n := range r.AgentNames() {
+		if r.Agents[n].Default {
+			return n
+		}
+	}
+	if _, ok := r.Agents["default"]; ok {
+		return "default"
+	}
+	return ""
+}
+
+// ResolveAgent resolves an agent in priority order:
+// explicit name > agent with default: true > ./agents/default.md > built-in fallback agent.
 func (r *Registry) ResolveAgent(name string) (*AgentConfig, error) {
 	if name != "" {
 		ag, ok := r.Agents[name]
@@ -418,13 +429,8 @@ func (r *Registry) ResolveAgent(name string) (*AgentConfig, error) {
 		}
 		return ag, nil
 	}
-	if r.Workspace.DefaultAgent != "" {
-		if ag, ok := r.Agents[r.Workspace.DefaultAgent]; ok {
-			return ag, nil
-		}
-	}
-	if ag, ok := r.Agents["default"]; ok {
-		return ag, nil
+	if def := r.DefaultAgentName(); def != "" {
+		return r.Agents[def], nil
 	}
 	return &AgentConfig{
 		Name:        "default",
@@ -434,10 +440,10 @@ func (r *Registry) ResolveAgent(name string) (*AgentConfig, error) {
 }
 
 // ResolveModel resolves a model in priority order:
-// explicit name > agent.Model > workspace.DefaultModel > model with default: true > sole/first model.
+// explicit name > agent.Model > model with default: true > first sorted model.
 func (r *Registry) ResolveModel(name string, agent *AgentConfig) (*ModelConfig, error) {
 	if len(r.Models) == 0 {
-		return nil, fmt.Errorf("no models found in models/ directory; run `weft init` or create ./models/<name>.md")
+		return nil, fmt.Errorf("no models found in ./models; run `weft init` or create ./models/<name>.md")
 	}
 	lookup := func(n string) (*ModelConfig, error) {
 		m, ok := r.Models[n]
@@ -452,13 +458,8 @@ func (r *Registry) ResolveModel(name string, agent *AgentConfig) (*ModelConfig, 
 	if agent != nil && agent.Model != "" {
 		return lookup(agent.Model)
 	}
-	if r.Workspace.DefaultModel != "" {
-		return lookup(r.Workspace.DefaultModel)
-	}
-	for _, n := range r.ModelNames() {
-		if r.Models[n].Default {
-			return r.Models[n], nil
-		}
+	if def := r.DefaultModelName(); def != "" {
+		return r.Models[def], nil
 	}
 	names := r.ModelNames()
 	return r.Models[names[0]], nil
@@ -468,8 +469,12 @@ func (r *Registry) ResolveModel(name string, agent *AgentConfig) (*ModelConfig, 
 func (r *Registry) Validate() []Diagnostic {
 	diags := append([]Diagnostic(nil), r.Diagnostics...)
 
+	var defaultModels []string
 	for _, name := range r.ModelNames() {
 		m := r.Models[name]
+		if m.Default {
+			defaultModels = append(defaultModels, name)
+		}
 		if !IsValidProvider(m.Provider) {
 			diags = append(diags, Diagnostic{
 				Severity: "error",
@@ -499,9 +504,19 @@ func (r *Registry) Validate() []Diagnostic {
 			})
 		}
 	}
+	if len(defaultModels) > 1 {
+		diags = append(diags, Diagnostic{
+			Severity: "warning",
+			Message:  fmt.Sprintf("multiple models marked default: true (%s); %q will be used", strings.Join(defaultModels, ", "), defaultModels[0]),
+		})
+	}
 
+	var defaultAgents []string
 	for _, name := range r.AgentNames() {
 		ag := r.Agents[name]
+		if ag.Default {
+			defaultAgents = append(defaultAgents, name)
+		}
 		if ag.Model != "" {
 			if _, ok := r.Models[ag.Model]; !ok {
 				diags = append(diags, Diagnostic{
@@ -536,6 +551,12 @@ func (r *Registry) Validate() []Diagnostic {
 			}
 		}
 	}
+	if len(defaultAgents) > 1 {
+		diags = append(diags, Diagnostic{
+			Severity: "warning",
+			Message:  fmt.Sprintf("multiple agents marked default: true (%s); %q will be used", strings.Join(defaultAgents, ", "), defaultAgents[0]),
+		})
+	}
 
 	for _, name := range r.SkillNames() {
 		sk := r.Skills[name]
@@ -544,23 +565,6 @@ func (r *Registry) Validate() []Diagnostic {
 				Severity: "warning",
 				File:     sk.FilePath,
 				Message:  fmt.Sprintf("skill %q is missing a description in front matter", name),
-			})
-		}
-	}
-
-	if r.Workspace.DefaultModel != "" {
-		if _, ok := r.Models[r.Workspace.DefaultModel]; !ok {
-			diags = append(diags, Diagnostic{
-				Severity: "error",
-				Message:  fmt.Sprintf("weft.yaml default_model %q not found", r.Workspace.DefaultModel),
-			})
-		}
-	}
-	if r.Workspace.DefaultAgent != "" {
-		if _, ok := r.Agents[r.Workspace.DefaultAgent]; !ok {
-			diags = append(diags, Diagnostic{
-				Severity: "error",
-				Message:  fmt.Sprintf("weft.yaml default_agent %q not found", r.Workspace.DefaultAgent),
 			})
 		}
 	}

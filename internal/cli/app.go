@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/yankeguo/weft/internal/config"
@@ -23,7 +24,7 @@ type App struct {
 	Stdout     io.Writer
 	Stderr     io.Writer
 	HTTPClient *http.Client
-	HomeDir    string
+	RootDir    string // Optional override for tests; empty means os.Getwd() with automatic chdir to workspace.
 	Version    string
 }
 
@@ -38,16 +39,13 @@ func NewApp() *App {
 }
 
 type commonFlags struct {
-	ConfigDir string
-	DataDir   string
-	User      string
-	WorkDir   string
-	Model     string
-	Agent     string
-	Session   string
-	Thinking  string
-	Approval  string
-	Yes       bool
+	User     string
+	Model    string
+	Agent    string
+	Session  string
+	Thinking string
+	Approval string
+	Yes      bool
 }
 
 func defaultCommonFlags() commonFlags {
@@ -56,20 +54,14 @@ func defaultCommonFlags() commonFlags {
 		user = session.DefaultUser
 	}
 	return commonFlags{
-		ConfigDir: os.Getenv("WEFT_DIR"),
-		DataDir:   os.Getenv("WEFT_DATA_DIR"),
-		User:      user,
+		User:     user,
+		Approval: os.Getenv("WEFT_APPROVAL"),
 	}
 }
 
 func (c *commonFlags) bindBase(fs *flag.FlagSet) {
-	fs.StringVar(&c.ConfigDir, "dir", c.ConfigDir, "Configuration root directory (default: layered ~/.weft < ./.weft < .)")
-	fs.StringVar(&c.ConfigDir, "d", c.ConfigDir, "Alias for --dir")
-	fs.StringVar(&c.DataDir, "data-dir", c.DataDir, "Runtime data root directory for ./users/")
 	fs.StringVar(&c.User, "user", c.User, "User identity for session and workspace isolation (default: cli)")
 	fs.StringVar(&c.User, "u", c.User, "Alias for --user")
-	fs.StringVar(&c.WorkDir, "workdir", c.WorkDir, "Explicit working directory override")
-	fs.StringVar(&c.WorkDir, "w", c.WorkDir, "Alias for --workdir")
 }
 
 func (c *commonFlags) bindRun(fs *flag.FlagSet) {
@@ -81,19 +73,16 @@ func (c *commonFlags) bindRun(fs *flag.FlagSet) {
 	fs.StringVar(&c.Session, "session", c.Session, "Resume session by ID or 'last'")
 	fs.StringVar(&c.Session, "s", c.Session, "Alias for --session")
 	fs.StringVar(&c.Thinking, "thinking", c.Thinking, "Override thinking effort (none|minimal|low|medium|high|xhigh|max)")
-	fs.StringVar(&c.Approval, "approval", c.Approval, "Tool approval mode: ask | auto | readonly")
+	fs.StringVar(&c.Approval, "approval", c.Approval, "Tool approval mode: ask | auto | readonly (env: WEFT_APPROVAL)")
 	fs.BoolVar(&c.Yes, "yes", c.Yes, "Auto-approve all mutating tool calls (alias for --approval auto)")
 	fs.BoolVar(&c.Yes, "y", c.Yes, "Alias for --yes")
 }
 
-func (c *commonFlags) effectiveApproval(ws config.WorkspaceConfig, defaultMode tools.ApprovalMode) (tools.ApprovalMode, error) {
+func (c *commonFlags) effectiveApproval(defaultMode tools.ApprovalMode) (tools.ApprovalMode, error) {
 	if c.Yes {
 		return tools.ApprovalAuto, nil
 	}
 	raw := strings.ToLower(strings.TrimSpace(c.Approval))
-	if raw == "" {
-		raw = strings.ToLower(strings.TrimSpace(ws.Approval))
-	}
 	if raw == "" {
 		return defaultMode, nil
 	}
@@ -105,25 +94,43 @@ func (c *commonFlags) effectiveApproval(ws config.WorkspaceConfig, defaultMode t
 	}
 }
 
-func (a *App) loadConfig(c commonFlags) (*config.Registry, error) {
-	return config.Load(config.LoadOptions{
-		ConfigDir: c.ConfigDir,
-		DataDir:   c.DataDir,
-		WorkDir:   c.WorkDir,
-		HomeDir:   a.HomeDir,
-	})
+func (a *App) resolveRootDir() (string, error) {
+	if strings.TrimSpace(a.RootDir) != "" {
+		return filepath.Abs(a.RootDir)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("get working directory: %w", err)
+	}
+	return filepath.Abs(cwd)
 }
 
-func (a *App) resolveUserContext(reg *config.Registry, c commonFlags) (*session.UserContext, error) {
-	cwd := reg.WorkDir
-	return session.ResolveUserContext(reg.DataDir, c.User, c.WorkDir, cwd)
+func (a *App) loadRootConfig() (*config.Registry, error) {
+	rootDir, err := a.resolveRootDir()
+	if err != nil {
+		return nil, err
+	}
+	if !config.IsWeftRoot(rootDir) {
+		return nil, fmt.Errorf("current directory %s is not a weft root (expected ./models, ./agents, ./skills, or ./AGENTS.md); run from your weft root directory or run `weft init`", rootDir)
+	}
+	return config.Load(rootDir)
+}
+
+func (a *App) enterUserWorkspace(uctx *session.UserContext) error {
+	// In real CLI execution (RootDir not injected by tests), chdir into ./users/<user>/workspace.
+	if strings.TrimSpace(a.RootDir) == "" {
+		if err := os.Chdir(uctx.WorkspaceDir); err != nil {
+			return fmt.Errorf("chdir to workspace %s: %w", uctx.WorkspaceDir, err)
+		}
+	}
+	return nil
 }
 
 // Run dispatches CLI arguments to the appropriate subcommand.
 func (a *App) Run(ctx context.Context, args []string) error {
 	base := defaultCommonFlags()
 
-	// Allow leading global flags before a subcommand (e.g. `weft --dir ./cfg models`).
+	// Allow leading --user / -u flag before subcommand (e.g. `weft --user alice sessions`).
 	cmdIdx := 0
 	for cmdIdx < len(args) {
 		arg := args[cmdIdx]
@@ -140,7 +147,6 @@ func (a *App) Run(ctx context.Context, args []string) error {
 		}
 		consumed, ok := consumeLeadingFlag(&base, args[cmdIdx:])
 		if !ok {
-			// Belongs to default `chat` subcommand.
 			break
 		}
 		cmdIdx += consumed
@@ -161,7 +167,7 @@ func (a *App) Run(ctx context.Context, args []string) error {
 		fmt.Fprintf(a.Stdout, "weft %s\n", a.version())
 		return nil
 	case "init":
-		return a.cmdInit(base, rest)
+		return a.cmdInit(rest)
 	case "check", "doctor":
 		return a.cmdCheck(base, rest)
 	case "models":
@@ -187,28 +193,17 @@ func (a *App) Run(ctx context.Context, args []string) error {
 func consumeLeadingFlag(base *commonFlags, args []string) (int, bool) {
 	arg := args[0]
 	key, val, hasEq := strings.Cut(arg, "=")
-
-	setVal := func(dst *string) (int, bool) {
+	switch key {
+	case "--user", "-u":
 		if hasEq {
-			*dst = val
+			base.User = val
 			return 1, true
 		}
 		if len(args) < 2 {
 			return 0, false
 		}
-		*dst = args[1]
+		base.User = args[1]
 		return 2, true
-	}
-
-	switch key {
-	case "--dir", "-d":
-		return setVal(&base.ConfigDir)
-	case "--data-dir":
-		return setVal(&base.DataDir)
-	case "--user", "-u":
-		return setVal(&base.User)
-	case "--workdir", "-w":
-		return setVal(&base.WorkDir)
 	default:
 		return 0, false
 	}
@@ -224,26 +219,26 @@ func (a *App) version() string {
 func (a *App) printUsage() {
 	fmt.Fprintf(a.Stdout, `weft %s — filesystem-configured AI agent in Go
 
+Must be invoked from a weft root directory containing ./models, ./agents, ./skills, or ./AGENTS.md.
+At startup, working directory automatically switches to ./users/<user>/workspace/.
+
 Usage:
-  weft [chat] [flags]            Start an interactive terminal session
-  weft run [flags] [prompt]      Run a single turn (supports stdin pipe & --image)
-  weft init [dir]                Scaffold starter models/, agents/, skills/, SYSTEM.md
-  weft check [flags]             Validate all filesystem configs and env variables
-  weft models [show <name>]      List or inspect models in ./models/
-  weft agents [show <name>]      List or inspect agents in ./agents/
-  weft skills [show <name>]      List or inspect skills in ./skills/
+  weft [chat] [flags]               Start an interactive terminal session
+  weft run [flags] [prompt]         Run a single turn (supports stdin pipe & --image)
+  weft init [dir]                   Scaffold starter AGENTS.md, models/, agents/, skills/
+  weft check [flags]                Validate all filesystem configs and env variables
+  weft models [show <name>]         List or inspect models in ./models/
+  weft agents [show <name>]         List or inspect agents in ./agents/
+  weft skills [show <name>]         List or inspect skills in ./skills/
   weft sessions [list|show|delete]  Manage persisted sessions under ./users/<user>/sessions/
 
 Common Flags:
-  -d, --dir <path>         Configuration root directory (env: WEFT_DIR)
-      --data-dir <path>    Runtime data directory for ./users/ (env: WEFT_DATA_DIR)
   -u, --user <name>        User identity for session/workspace isolation (default: cli, env: WEFT_USER)
-  -w, --workdir <path>     Working directory override (default: cwd for cli, users/<user>/workspace for others)
-  -m, --model <name>       Model name from ./models/
-  -a, --agent <name>       Agent name from ./agents/
+  -m, --model <name>       Model name from ./models/ (default: model with default: true)
+  -a, --agent <name>       Agent name from ./agents/ (default: agent with default: true)
   -s, --session <id|last>  Resume an existing session
       --thinking <effort>  Override thinking effort (none|minimal|low|medium|high|xhigh|max)
-      --approval <mode>    Tool approval policy: ask | auto | readonly
+      --approval <mode>    Tool approval policy: ask | auto | readonly (env: WEFT_APPROVAL)
   -y, --yes                Auto-approve all mutating tool calls
 `, a.version())
 }

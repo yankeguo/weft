@@ -11,12 +11,11 @@ import (
 
 // ComposeSystemPrompt builds the complete system prompt in deterministic order:
 // 1. Runtime environment metadata
-// 2. Layered SYSTEM.md files
+// 2. Root AGENTS.md (if present)
 // 3. Active agent's Markdown body (./agents/<name>.md)
 // 4. Active model's Markdown body (./models/<name>.md, if non-empty)
-// 5. Workspace AGENTS.md (if present)
-// 6. <available_skills> catalog (progressive disclosure)
-// 7. <available_agents> catalog (if subagents are permitted)
+// 5. <available_skills> catalog (progressive disclosure)
+// 6. <available_agents> catalog (if subagents are permitted)
 func ComposeSystemPrompt(reg *config.Registry, ag *config.AgentConfig, model *config.ModelConfig, workDir, user string) string {
 	var sections []string
 
@@ -40,13 +39,9 @@ func ComposeSystemPrompt(reg *config.Registry, ag *config.AgentConfig, model *co
 	env.WriteString("</runtime_context>")
 	sections = append(sections, env.String())
 
-	// 2. Layered SYSTEM.md
-	if reg != nil {
-		for _, frag := range reg.SystemPrompts {
-			if s := strings.TrimSpace(frag.Content); s != "" {
-				sections = append(sections, s)
-			}
-		}
+	// 2. Root AGENTS.md
+	if reg != nil && strings.TrimSpace(reg.AgentsMD) != "" {
+		sections = append(sections, strings.TrimSpace(reg.AgentsMD))
 	}
 
 	// 3. Active agent prompt body
@@ -59,12 +54,7 @@ func ComposeSystemPrompt(reg *config.Registry, ag *config.AgentConfig, model *co
 		sections = append(sections, strings.TrimSpace(model.SystemPrompt))
 	}
 
-	// 5. Workspace AGENTS.md
-	if reg != nil && reg.AgentsMD != nil && strings.TrimSpace(reg.AgentsMD.Content) != "" {
-		sections = append(sections, "<workspace_instructions source=\"AGENTS.md\">\n"+strings.TrimSpace(reg.AgentsMD.Content)+"\n</workspace_instructions>")
-	}
-
-	// 6. Permitted skills catalog
+	// 5. Permitted skills catalog
 	if reg != nil {
 		skills := PermittedSkills(reg, ag)
 		if len(skills) > 0 {
@@ -83,7 +73,7 @@ func ComposeSystemPrompt(reg *config.Registry, ag *config.AgentConfig, model *co
 		}
 	}
 
-	// 7. Permitted subagents catalog
+	// 6. Permitted subagents catalog
 	if reg != nil {
 		subs := PermittedSubagents(reg, ag)
 		if len(subs) > 0 {

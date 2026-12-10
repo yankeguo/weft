@@ -21,7 +21,7 @@ import (
 	"github.com/yankeguo/weft/internal/ui"
 )
 
-func (a *App) cmdInit(base commonFlags, args []string) error {
+func (a *App) cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	if err := parseFlags(fs, args); err != nil {
@@ -33,8 +33,8 @@ func (a *App) cmdInit(base commonFlags, args []string) error {
 	target := "."
 	if fs.NArg() > 0 {
 		target = fs.Arg(0)
-	} else if base.ConfigDir != "" {
-		target = base.ConfigDir
+	} else if strings.TrimSpace(a.RootDir) != "" {
+		target = a.RootDir
 	}
 	absTarget, err := filepath.Abs(target)
 	if err != nil {
@@ -45,17 +45,17 @@ func (a *App) cmdInit(base commonFlags, args []string) error {
 		return err
 	}
 	if len(created) == 0 {
-		fmt.Fprintf(a.Stdout, "Workspace %s is already initialized (no files overwritten).\n", absTarget)
+		fmt.Fprintf(a.Stdout, "Directory %s is already initialized (no files overwritten).\n", absTarget)
 		return nil
 	}
-	fmt.Fprintf(a.Stdout, "Initialized weft workspace in %s:\n", absTarget)
+	fmt.Fprintf(a.Stdout, "Initialized weft root in %s:\n", absTarget)
 	for _, f := range created {
 		fmt.Fprintf(a.Stdout, "  + %s\n", f)
 	}
 	fmt.Fprintln(a.Stdout, "\nNext steps:")
-	fmt.Fprintln(a.Stdout, "  1. Copy .env.example to .env and add your API key(s)")
-	fmt.Fprintln(a.Stdout, "  2. Run `weft check` to verify configuration")
-	fmt.Fprintln(a.Stdout, "  3. Run `weft` to start an interactive session")
+	fmt.Fprintln(a.Stdout, "  1. Copy .env.example to .env and add your API key(s) (or export env vars)")
+	fmt.Fprintln(a.Stdout, "  2. Run `weft check` from this root directory")
+	fmt.Fprintln(a.Stdout, "  3. Run `weft` to start an interactive session (cwd switches to ./users/cli/workspace)")
 	return nil
 }
 
@@ -69,19 +69,18 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 		}
 		return err
 	}
-	reg, err := a.loadConfig(base)
+	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
-	uctx, err := a.resolveUserContext(reg, base)
-	if err != nil {
+	if err := session.ValidateUser(base.User); err != nil {
 		return err
 	}
 
-	fmt.Fprintf(a.Stdout, "Config layers: %s\n", strings.Join(reg.ConfigDirs, " -> "))
-	fmt.Fprintf(a.Stdout, "Data dir:      %s\n", reg.DataDir)
-	fmt.Fprintf(a.Stdout, "User:          %s (workdir: %s)\n", uctx.User, uctx.WorkDir)
-	fmt.Fprintf(a.Stdout, "Discovered:    %d model(s), %d agent(s), %d skill(s)\n", len(reg.Models), len(reg.Agents), len(reg.Skills))
+	fmt.Fprintf(a.Stdout, "Root dir:    %s\n", reg.RootDir)
+	fmt.Fprintf(a.Stdout, "User:        %s (workspace: %s)\n", base.User, filepath.Join(reg.RootDir, "users", base.User, "workspace"))
+	fmt.Fprintf(a.Stdout, "AGENTS.md:   %v\n", reg.AgentsMD != "")
+	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s)\n", len(reg.Models), len(reg.Agents), len(reg.Skills))
 
 	diags := reg.Validate()
 	if len(diags) == 0 {
@@ -107,7 +106,7 @@ func (a *App) cmdModels(base commonFlags, args []string) error {
 		}
 		return err
 	}
-	reg, err := a.loadConfig(base)
+	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
@@ -124,9 +123,10 @@ func (a *App) cmdModels(base commonFlags, args []string) error {
 
 	names := reg.ModelNames()
 	if len(names) == 0 {
-		fmt.Fprintln(a.Stdout, "No models found. Run `weft init` or add ./models/<name>.md.")
+		fmt.Fprintln(a.Stdout, "No models found in ./models/. Run `weft init` or add ./models/<name>.md.")
 		return nil
 	}
+	defName := reg.DefaultModelName()
 	tw := tabwriter.NewWriter(a.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "NAME\tPROVIDER\tMODEL ID\tVISION\tTHINKING\tSOURCE")
 	for _, n := range names {
@@ -142,16 +142,17 @@ func (a *App) cmdModels(base commonFlags, args []string) error {
 			}
 		}
 		label := m.Name
-		if m.Default || reg.Workspace.DefaultModel == m.Name {
+		if m.Name == defName {
 			label += "*"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\t%s\n", label, m.Provider, m.EffectiveModelID(), m.Vision, thinkStr, m.SourcePath)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\t%s\n", label, m.Provider, m.EffectiveModelID(), m.Vision, thinkStr, relDisplay(reg.RootDir, m.SourcePath))
 	}
 	return tw.Flush()
 }
 
 func (a *App) printModelDetail(m *config.ModelConfig) {
 	fmt.Fprintf(a.Stdout, "Name:           %s\n", m.Name)
+	fmt.Fprintf(a.Stdout, "Default:        %v\n", m.Default)
 	fmt.Fprintf(a.Stdout, "Source:         %s\n", m.SourcePath)
 	fmt.Fprintf(a.Stdout, "Provider:       %s\n", m.Provider)
 	fmt.Fprintf(a.Stdout, "URL:            %s\n", m.EffectiveURL())
@@ -179,7 +180,7 @@ func (a *App) cmdAgents(base commonFlags, args []string) error {
 		}
 		return err
 	}
-	reg, err := a.loadConfig(base)
+	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
@@ -189,6 +190,7 @@ func (a *App) cmdAgents(base commonFlags, args []string) error {
 			return fmt.Errorf("agent %q not found", fs.Arg(1))
 		}
 		fmt.Fprintf(a.Stdout, "Name:        %s\n", ag.Name)
+		fmt.Fprintf(a.Stdout, "Default:     %v\n", ag.Default)
 		fmt.Fprintf(a.Stdout, "Source:      %s\n", ag.SourcePath)
 		fmt.Fprintf(a.Stdout, "Description: %s\n", ag.Description)
 		fmt.Fprintf(a.Stdout, "Model:       %s\n", ag.Model)
@@ -207,15 +209,20 @@ func (a *App) cmdAgents(base commonFlags, args []string) error {
 		fmt.Fprintln(a.Stdout, "No agent definitions found in ./agents/ (built-in default agent will be used).")
 		return nil
 	}
+	defName := reg.DefaultAgentName()
 	tw := tabwriter.NewWriter(a.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "NAME\tMODEL\tSUBAGENTS\tDESCRIPTION\tSOURCE")
 	for _, n := range names {
 		ag := reg.Agents[n]
+		label := ag.Name
+		if ag.Name == defName {
+			label += "*"
+		}
 		modelStr := ag.Model
 		if modelStr == "" {
 			modelStr = "(default)"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", ag.Name, modelStr, strings.Join(ag.Subagents, ","), ag.Description, ag.SourcePath)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", label, modelStr, strings.Join(ag.Subagents, ","), ag.Description, relDisplay(reg.RootDir, ag.SourcePath))
 	}
 	return tw.Flush()
 }
@@ -230,7 +237,7 @@ func (a *App) cmdSkills(base commonFlags, args []string) error {
 		}
 		return err
 	}
-	reg, err := a.loadConfig(base)
+	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
@@ -258,7 +265,7 @@ func (a *App) cmdSkills(base commonFlags, args []string) error {
 	fmt.Fprintln(tw, "NAME\tFILES\tDESCRIPTION\tDIR")
 	for _, n := range names {
 		sk := reg.Skills[n]
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\n", sk.Name, len(sk.Files), sk.Description, sk.BaseDir)
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\n", sk.Name, len(sk.Files), sk.Description, relDisplay(reg.RootDir, sk.BaseDir))
 	}
 	return tw.Flush()
 }
@@ -275,11 +282,11 @@ func (a *App) cmdSessions(base commonFlags, args []string) error {
 		}
 		return err
 	}
-	reg, err := a.loadConfig(base)
+	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
-	store := session.NewStore(reg.DataDir)
+	store := session.NewStore(reg.RootDir)
 
 	action := "list"
 	if fs.NArg() > 0 {
@@ -310,7 +317,7 @@ func (a *App) cmdSessions(base commonFlags, args []string) error {
 			}
 		}
 		if total == 0 {
-			fmt.Fprintf(a.Stdout, "No sessions found (data dir: %s).\n", reg.DataDir)
+			fmt.Fprintf(a.Stdout, "No sessions found under %s/users.\n", reg.RootDir)
 			return nil
 		}
 		return tw.Flush()
@@ -390,12 +397,15 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 		return errors.New("prompt is required (pass arguments, --image, or pipe via stdin)")
 	}
 
-	reg, err := a.loadConfig(base)
+	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
-	uctx, err := a.resolveUserContext(reg, base)
+	uctx, err := session.ResolveUserContext(reg.RootDir, base.User)
 	if err != nil {
+		return err
+	}
+	if err := a.enterUserWorkspace(uctx); err != nil {
 		return err
 	}
 
@@ -417,17 +427,16 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 		thinkingOverride = &tc
 	}
 
-	// Default approval in non-interactive `run`: if stdin is not a TTY, default readonly unless --yes/--approval specified.
 	defaultApproval := tools.ApprovalAsk
 	if !a.isStdinTTY() {
 		defaultApproval = tools.ApprovalReadOnly
 	}
-	approvalMode, err := base.effectiveApproval(reg.Workspace, defaultApproval)
+	approvalMode, err := base.effectiveApproval(defaultApproval)
 	if err != nil {
 		return err
 	}
 
-	store := session.NewStore(reg.DataDir)
+	store := session.NewStore(reg.RootDir)
 	sess, err := loadOrCreateSession(store, uctx, base.Session, ag.Name, model.Name)
 	if err != nil {
 		return err
@@ -438,10 +447,7 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 		parts = append(parts, llm.TextPart(prompt))
 	}
 	for _, imgPath := range images {
-		resolved := imgPath
-		if !filepath.IsAbs(resolved) {
-			resolved = filepath.Join(uctx.WorkDir, resolved)
-		}
+		resolved := resolveInputImagePath(imgPath, uctx.WorkspaceDir, reg.RootDir)
 		imgPart, err := tools.LoadImageFile(resolved)
 		if err != nil {
 			return err
@@ -454,7 +460,6 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 	case "json":
 		obs = ui.NewJSONRenderer(a.Stdout)
 	case "text", "":
-		// Send thinking/tool/usage diagnostics to Stderr so Stdout stays clean for shell piping!
 		obs = ui.NewTerminalRenderer(a.Stdout, a.Stderr, true)
 	default:
 		return fmt.Errorf("invalid --output %q (expected text|json)", outputFmt)
@@ -484,6 +489,28 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 		UserParts:        parts,
 	})
 	return err
+}
+
+func resolveInputImagePath(imgPath, workspaceDir, rootDir string) string {
+	if filepath.IsAbs(imgPath) {
+		return imgPath
+	}
+	wsCandidate := filepath.Join(workspaceDir, imgPath)
+	if _, err := os.Stat(wsCandidate); err == nil {
+		return wsCandidate
+	}
+	rootCandidate := filepath.Join(rootDir, imgPath)
+	if _, err := os.Stat(rootCandidate); err == nil {
+		return rootCandidate
+	}
+	return wsCandidate
+}
+
+func relDisplay(root, target string) string {
+	if rel, err := filepath.Rel(root, target); err == nil && !strings.HasPrefix(rel, "..") {
+		return "./" + filepath.ToSlash(rel)
+	}
+	return target
 }
 
 func loadOrCreateSession(store *session.Store, uctx *session.UserContext, sessionFlag, agentName, modelName string) (*session.Session, error) {
