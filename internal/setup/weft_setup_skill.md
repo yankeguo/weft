@@ -1,6 +1,6 @@
 ---
 name: weft-setup-guide
-description: Authoritative specification of the weft filesystem layout, Markdown front matter schemas (models/, agents/, skills/, AGENTS.md), secret handling, and container conventions.
+description: Authoritative specification of the weft filesystem layout, Markdown front matter schemas (models/, agents/, skills/), secret handling, and container conventions.
 ---
 # weft Directory & Configuration Specification
 
@@ -16,7 +16,6 @@ Every `weft` root directory follows a strict, container-friendly layout:
 ├── .env                          # Local secrets (KEY=VALUE). Never committed to git.
 ├── .env.example                  # Committed placeholder template listing required env vars.
 ├── .gitignore                    # Should ignore .env, data/, bin/
-├── AGENTS.md                     # Global system & behavioral instructions injected into every agent.
 ├── models/                       # Model definitions: relative path without .md = model name.
 │   ├── claude-sonnet-4-6.md      #   -> model name: "claude-sonnet-4-6"
 │   └── openai/gpt-5.md           #   -> model name: "openai/gpt-5"
@@ -100,11 +99,7 @@ Every `weft` root directory follows a strict, container-friendly layout:
   - `metadata` (optional arbitrary map)
 - **Markdown body**: actionable instructions, steps, templates, and references to companion files relative to the skill directory.
 
-## 5. `./AGENTS.md`
-
-- Global workspace instructions injected into every agent's system prompt (after `<runtime_context>` and before the active agent's body and model's body).
-
-## 6. Secret & Container Best Practices
+## 5. Secret & Container Best Practices
 
 - Never commit `.env` or `./data/` to Git. Keep `.gitignore` covering `.env`, `data/`, `bin/`.
 - Keep `.env.example` updated whenever adding a new `${ENV_VAR}` in `./models/*.md`.
@@ -117,7 +112,7 @@ Every `weft` root directory follows a strict, container-friendly layout:
   VOLUME ["/weft/data"]
   ```
 
-## 7. How to Assist the User in Setup Mode
+## 6. How to Assist the User in Setup Mode
 
 - Inspect existing files (`glob`, `read_file`) before proposing or making changes.
 - When the user asks to add a model, call `search_models_dev` first to retrieve exact model IDs, API URLs, context/output limits, vision support, reasoning efforts, and env variable names from `models.dev`.

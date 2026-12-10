@@ -114,11 +114,11 @@ func TestChatModelLayoutPopupThinkingAndApproval(t *testing.T) {
 	// Stream thinking, tool, inline approval, and assistant markdown
 	m.busy = true
 	m.Update(thinkingDeltaMsg{text: "Deep internal reasoning step."})
-	m.Update(toolStartMsg{id: "t1", name: "write_file", summary: "write_file ./AGENTS.md"})
+	m.Update(toolStartMsg{id: "t1", name: "write_file", summary: "write_file ./agents/default.md"})
 
 	replyCh := make(chan approvalDecision, 1)
 	m.Update(approvalRequestMsg{
-		req:   tools.ApprovalRequest{ToolName: "write_file", Summary: "write_file ./AGENTS.md"},
+		req:   tools.ApprovalRequest{ToolName: "write_file", Summary: "write_file ./agents/default.md"},
 		reply: replyCh,
 	})
 	if !strings.Contains(m.View(), "Approval Required") {

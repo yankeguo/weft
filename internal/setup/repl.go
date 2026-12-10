@@ -356,7 +356,6 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 			return false, err
 		}
 		fmt.Fprintf(st.opts.Stdout, "Root dir:   %s\n", reg.RootDir)
-		fmt.Fprintf(st.opts.Stdout, "AGENTS.md:  %v\n", reg.AgentsMD != "")
 		fmt.Fprintf(st.opts.Stdout, "Discovered: %d model(s), %d agent(s), %d skill(s)\n",
 			len(reg.Models), len(reg.Agents), len(reg.Skills))
 		diags := reg.Validate()
@@ -673,8 +672,8 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 		}
 		diags := reg.Validate()
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "**Discovered**: %d model(s), %d agent(s), %d skill(s) · `AGENTS.md`=%v\n\n",
-			len(reg.Models), len(reg.Agents), len(reg.Skills), reg.AgentsMD != "")
+		fmt.Fprintf(&sb, "**Discovered**: %d model(s), %d agent(s), %d skill(s)\n\n",
+			len(reg.Models), len(reg.Agents), len(reg.Skills))
 		if len(diags) == 0 {
 			sb.WriteString("Status: **OK** (no errors or warnings)")
 			return tui.CommandResult{Output: sb.String()}

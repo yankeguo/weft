@@ -8,7 +8,6 @@
 
 - **单一根目录契约（容器友好）**
   - 在 `weft` 根目录启动，全部配置直接从当前目录加载。
-  - `./AGENTS.md`：全局系统与智能体指令。
   - `./models/<name>.md`：文件名（支持子目录如 `openai/gpt-5.md`）即模型名；YAML Front Matter 配置 `provider`、`url`、`model`、`api_key`、`default: true`（供未显式指定模型的 Agent 自动分配）、`vision`、`thinking`、`extra_body` 等，Markdown 正文作为该模型专属附加指令。
   - `./agents/<name>.md`：多智能体/角色定义；通过 Front Matter 的 `default: true` 标记默认 Agent，强绑定其 `model`（省略时自动分配默认模型），并可配置思考强度、工具白/黑名单、可见 Skill 及可委派子智能体（`subagents`）。
   - `./skills/<name>/SKILL.md`：遵循开放 Agent Skills 规范，启动时仅将摘要注入 System Prompt，运行时通过 `load_skill` 按需加载。
@@ -27,7 +26,7 @@
   - 可折叠思考块（`Ctrl+T` 展开/收起）、带动画 Spinner 的工具与子智能体进度卡片、内联工具审批卡片（`y` 放行 / `a` 本会话始终放行 / `n` 拒绝）。
   - 多行输入框（`Enter` 发送、`Ctrl+J` / `Alt+Enter` 换行）、输入 `/` 自动弹出命令补全浮层（`Tab` 补全）与上下键历史浏览；非 TTY 管道模式自动降级为轻量文本输出。
 - **引导式 `weft setup` 配置模式**
-  - 在目标根目录直接执行 `weft setup`（无命令行参数），自动初始化 `models/`、`agents/`、`skills/` 目录（全空时填充 `AGENTS.md`、示例 Agent 与示例 Skill，`models/` 保持为空）。
+  - 在目标根目录直接执行 `weft setup`（无命令行参数），自动初始化 `models/`、`agents/`、`skills/` 目录（全空时填充示例 Agent 与示例 Skill，`models/` 保持为空）。
   - 启动后展示统一的模型选择界面：`default: true` 模型始终排在最前面，且底部始终提供基于 `models.dev` 实时目录的「新增模型配置向导」入口，随时可按步骤新增模型并配置 `.env` 密钥。
   - 进入 Setup REPL 前自动扫描并打印配置检查问题（如 Agent 未指定模型且无默认模型、引用的 Skill/Tool 不存在、硬编码密钥等），支持使用 `/fix` 将发现的问题直接注入对话上下文辅助快速修复。
   - Setup REPL 直接在 `weft` 根目录工作，仅加载内置 `weft-setup-guide` 规范 Skill 与 `search_models_dev` 检索工具，便于交互式编排与校验整个 `weft` 目录。
@@ -40,7 +39,6 @@
 ```text
 <weft-root>/                      # 启动目录（容器内如 WORKDIR /weft）
 ├── .env                          # 可选本地密钥（容器部署直接使用环境变量）
-├── AGENTS.md                     # 全局指令
 ├── models/                       # 模型定义（用 default: true 指定默认模型）
 │   ├── claude-sonnet.md
 │   ├── gpt-5.md
@@ -169,7 +167,7 @@ weft sessions --all-users
 - `/thinking [effort]` — 动态调整思考强度
 - `/skills` / `/skill <name> [prompt]` — 列出或主动加载 Skill
 - `/image <path> [prompt]` — 附加本地图片
-- `/reload` — 从启动根目录热重载 `AGENTS.md`、`models/`、`agents/`、`skills/` 与 `.env`
+- `/reload` — 从启动根目录热重载 `models/`、`agents/`、`skills/` 与 `.env`
 - `/user` — 查看当前根目录、用户、工作区与会话资产统计
 - `/sessions` / `/resume <id|last>` / `/new` — 会话管理
 - `/usage` / `/prompt` / `/exit`

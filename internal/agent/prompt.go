@@ -11,11 +11,10 @@ import (
 
 // ComposeSystemPrompt builds the complete system prompt in deterministic order:
 // 1. Runtime environment metadata
-// 2. Root AGENTS.md (if present)
-// 3. Active agent's Markdown body (./agents/<name>.md)
-// 4. Active model's Markdown body (./models/<name>.md, if non-empty)
-// 5. <available_skills> catalog (progressive disclosure)
-// 6. <available_agents> catalog (if subagents are permitted)
+// 2. Active agent's Markdown body (./agents/<name>.md)
+// 3. Active model's Markdown body (./models/<name>.md, if non-empty)
+// 4. <available_skills> catalog (progressive disclosure)
+// 5. <available_agents> catalog (if subagents are permitted)
 func ComposeSystemPrompt(reg *config.Registry, ag *config.AgentConfig, model *config.ModelConfig, workDir, user string) string {
 	var sections []string
 
@@ -39,22 +38,17 @@ func ComposeSystemPrompt(reg *config.Registry, ag *config.AgentConfig, model *co
 	env.WriteString("</runtime_context>")
 	sections = append(sections, env.String())
 
-	// 2. Root AGENTS.md
-	if reg != nil && strings.TrimSpace(reg.AgentsMD) != "" {
-		sections = append(sections, strings.TrimSpace(reg.AgentsMD))
-	}
-
-	// 3. Active agent prompt body
+	// 2. Active agent prompt body
 	if ag != nil && strings.TrimSpace(ag.SystemPrompt) != "" {
 		sections = append(sections, strings.TrimSpace(ag.SystemPrompt))
 	}
 
-	// 4. Active model prompt body (optional per-model addendum)
+	// 3. Active model prompt body (optional per-model addendum)
 	if model != nil && strings.TrimSpace(model.SystemPrompt) != "" {
 		sections = append(sections, strings.TrimSpace(model.SystemPrompt))
 	}
 
-	// 5. Permitted skills catalog
+	// 4. Permitted skills catalog
 	if reg != nil {
 		skills := PermittedSkills(reg, ag)
 		if len(skills) > 0 {
@@ -73,7 +67,7 @@ func ComposeSystemPrompt(reg *config.Registry, ag *config.AgentConfig, model *co
 		}
 	}
 
-	// 6. Permitted subagents catalog
+	// 5. Permitted subagents catalog
 	if reg != nil {
 		subs := PermittedSubagents(reg, ag)
 		if len(subs) > 0 {

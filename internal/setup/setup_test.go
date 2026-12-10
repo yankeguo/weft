@@ -36,7 +36,7 @@ func TestBootstrapRoot(t *testing.T) {
 		if len(entries) != 0 {
 			t.Fatalf("expected models/ to stay empty, got %d entries", len(entries))
 		}
-		for _, rel := range []string{"AGENTS.md", ".gitignore", ".env.example", "agents/default.md", "skills/code-review/SKILL.md"} {
+		for _, rel := range []string{".gitignore", ".env.example", "agents/default.md", "skills/code-review/SKILL.md"} {
 			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
 				t.Fatalf("expected %s to exist: %v", rel, err)
 			}
@@ -45,7 +45,8 @@ func TestBootstrapRoot(t *testing.T) {
 
 	t.Run("non-empty dir does not populate placeholders", func(t *testing.T) {
 		root := t.TempDir()
-		if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("Custom agents"), 0o644); err != nil {
+		_ = os.MkdirAll(filepath.Join(root, "agents"), 0o755)
+		if err := os.WriteFile(filepath.Join(root, "agents", "custom.md"), []byte("---\ndescription: Custom\n---\nHi\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		res, err := BootstrapRoot(root)

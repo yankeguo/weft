@@ -198,7 +198,7 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
   /skills                    List available skills for the active agent
   /skill <name> [prompt]     Load a skill and optionally send a prompt immediately
   /image <path> [prompt]     Attach a local image (immediately if prompt given, else queued for next message)
-  /reload                    Hot-reload ./models, ./agents, ./skills, ./AGENTS.md, ./.env from root
+  /reload                    Hot-reload ./models, ./agents, ./skills, ./.env from root
   /user                      Show active user, workspace, session directory, and asset count
   /sessions                  List sessions for the current user
   /resume <id|last>          Switch to an existing session
@@ -500,7 +500,7 @@ var chatSlashCommands = []tui.SlashCommand{
 	{Name: "/skills", Description: "List available skills for the active agent"},
 	{Name: "/skill", ArgsHint: "<name> [prompt]", Description: "Load a skill and optionally run a prompt"},
 	{Name: "/image", ArgsHint: "<path> [prompt]", Description: "Attach a local image to the next or current turn"},
-	{Name: "/reload", Description: "Hot-reload AGENTS.md, models/, agents/, skills/, .env from root"},
+	{Name: "/reload", Description: "Hot-reload models/, agents/, skills/, .env from root"},
 	{Name: "/user", Description: "Show active user, workspace, session path, and asset count"},
 	{Name: "/sessions", Description: "List saved sessions for the current user"},
 	{Name: "/resume", ArgsHint: "<id|last>", Description: "Switch to an existing saved session"},

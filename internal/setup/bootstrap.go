@@ -46,16 +46,6 @@ type placeholderFile struct {
 // intentionally omitting ./models/ so the interactive models.dev wizard configures the first default model.
 var placeholderTemplates = []placeholderFile{
 	{
-		relPath: "AGENTS.md",
-		content: `You are weft, an AI assistant configured via the local filesystem.
-
-Guidelines:
-- Prefer reading existing files and verifying facts before making claims.
-- Keep edits minimal, clean, and well-tested.
-- When a relevant skill is listed in <available_skills>, call load_skill before applying it.
-`,
-	},
-	{
 		relPath: ".env.example",
 		content: `# Copy to .env for local testing (or pass as container environment variables).
 `,
@@ -80,7 +70,13 @@ subagents:
   - reviewer
 max_turns: 50
 ---
-You are the default general-purpose assistant. Use local tools thoughtfully and delegate focused code reviews to the reviewer subagent when helpful.
+You are the default general-purpose assistant.
+
+Guidelines:
+- Prefer reading existing files and verifying facts before making claims.
+- Keep edits minimal, clean, and well-tested.
+- When a relevant skill is listed in <available_skills>, call load_skill before applying it.
+- Delegate focused code reviews to the reviewer subagent when helpful.
 `,
 	},
 	{
@@ -130,7 +126,7 @@ type BootstrapResult struct {
 }
 
 // BootstrapRoot ensures models/, agents/, and skills/ directories exist in rootDir.
-// If all config directories and AGENTS.md are empty, it populates starter placeholders
+// If all config directories are empty, it populates starter placeholders
 // everywhere EXCEPT ./models/ (which stays empty for the models.dev setup wizard).
 func BootstrapRoot(rootDir string) (*BootstrapResult, error) {
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
@@ -171,9 +167,6 @@ func BootstrapRoot(rootDir string) (*BootstrapResult, error) {
 }
 
 func isAllEmpty(rootDir string) bool {
-	if info, err := os.Stat(filepath.Join(rootDir, "AGENTS.md")); err == nil && !info.IsDir() {
-		return false
-	}
 	for _, d := range []string{"models", "agents", "skills"} {
 		if !isDirEmpty(filepath.Join(rootDir, d)) {
 			return false

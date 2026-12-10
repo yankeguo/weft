@@ -352,13 +352,11 @@ func (d Diagnostic) String() string {
 
 // Registry contains all configurations loaded from the weft root directory.
 type Registry struct {
-	RootDir      string
-	AgentsMD     string
-	AgentsMDPath string
-	Models       map[string]*ModelConfig
-	Agents       map[string]*AgentConfig
-	Skills       map[string]*SkillConfig
-	Diagnostics  []Diagnostic
+	RootDir     string
+	Models      map[string]*ModelConfig
+	Agents      map[string]*AgentConfig
+	Skills      map[string]*SkillConfig
+	Diagnostics []Diagnostic
 }
 
 // ModelNames returns all discovered model names sorted lexicographically.

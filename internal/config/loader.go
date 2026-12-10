@@ -15,17 +15,11 @@ import (
 )
 
 // IsWeftRoot reports whether dir looks like a weft root directory
-// (containing at least one of ./models, ./agents, ./skills, or ./AGENTS.md).
+// (containing at least one of ./models, ./agents, or ./skills).
 func IsWeftRoot(dir string) bool {
-	if dirExists(filepath.Join(dir, "models")) ||
+	return dirExists(filepath.Join(dir, "models")) ||
 		dirExists(filepath.Join(dir, "agents")) ||
-		dirExists(filepath.Join(dir, "skills")) {
-		return true
-	}
-	if info, err := os.Stat(filepath.Join(dir, "AGENTS.md")); err == nil && !info.IsDir() {
-		return true
-	}
-	return false
+		dirExists(filepath.Join(dir, "skills"))
 }
 
 // Load discovers and parses all filesystem configurations from rootDir (defaulting to os.Getwd()).
@@ -60,13 +54,6 @@ func Load(rootDir string) (*Registry, error) {
 		envMap = map[string]string{}
 	}
 	lookup := dotenv.Lookup(envMap)
-
-	// Load optional AGENTS.md from rootDir.
-	agentsMDPath := filepath.Join(absRoot, "AGENTS.md")
-	if content, ok := readOptionalText(agentsMDPath); ok && strings.TrimSpace(content) != "" {
-		reg.AgentsMD = strings.TrimSpace(content)
-		reg.AgentsMDPath = agentsMDPath
-	}
 
 	loadModelsDir(reg, filepath.Join(absRoot, "models"), lookup)
 	loadAgentsDir(reg, filepath.Join(absRoot, "agents"))
@@ -402,14 +389,6 @@ func listCompanionFiles(skillDir string) []string {
 	})
 	slices.Sort(files)
 	return files
-}
-
-func readOptionalText(path string) (string, bool) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", false
-	}
-	return string(b), true
 }
 
 func dirExists(path string) bool {

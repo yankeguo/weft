@@ -108,7 +108,7 @@ func (a *App) loadRootConfig() (*config.Registry, error) {
 		return nil, err
 	}
 	if !config.IsWeftRoot(rootDir) {
-		return nil, fmt.Errorf("current directory %s is not a weft root (expected ./models, ./agents, ./skills, or ./AGENTS.md); run from your weft root directory or run `weft setup`", rootDir)
+		return nil, fmt.Errorf("current directory %s is not a weft root (expected ./models, ./agents, or ./skills); run from your weft root directory or run `weft setup`", rootDir)
 	}
 	return config.Load(rootDir)
 }
@@ -223,7 +223,7 @@ func (a *App) version() string {
 func (a *App) printUsage() {
 	fmt.Fprintf(a.Stdout, `weft %s — filesystem-configured AI agent in Go
 
-Must be invoked from a weft root directory containing ./models, ./agents, ./skills, or ./AGENTS.md.
+Must be invoked from a weft root directory containing ./models, ./agents, or ./skills.
 At startup, working directory automatically switches to ./data/users/<user>/workspace/.
 
 Usage:

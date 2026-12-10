@@ -70,8 +70,7 @@ func TestRunnerToolLoopApprovalAndSubagent(t *testing.T) {
 	}
 
 	reg := &config.Registry{
-		RootDir:  rootDir,
-		AgentsMD: "Root AGENTS instructions.",
+		RootDir: rootDir,
 		Models: map[string]*config.ModelConfig{
 			"mock-vision": model,
 			"mock-text":   nonVisionModel,
@@ -97,9 +96,9 @@ func TestRunnerToolLoopApprovalAndSubagent(t *testing.T) {
 		t.Fatalf("Create session: %v", err)
 	}
 
-	// Verify prompt composition includes AGENTS.md, agent prompt, model body, skills, subagents
+	// Verify prompt composition includes agent prompt, model body, skills, subagents
 	prompt := ComposeSystemPrompt(reg, mainAgent, model, uctx.WorkDir, "cli")
-	for _, want := range []string{"Root AGENTS instructions.", "Agent prompt.", "Model specific hint.", "<available_skills>", "<available_agents>"} {
+	for _, want := range []string{"Agent prompt.", "Model specific hint.", "<available_skills>", "<available_agents>"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}

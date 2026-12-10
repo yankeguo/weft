@@ -16,7 +16,6 @@ func TestLoadRootAndValidate(t *testing.T) {
 	}
 
 	writeFile(t, filepath.Join(root, ".env"), "SHARED_KEY=from-dotenv\n")
-	writeFile(t, filepath.Join(root, "AGENTS.md"), "Root AGENTS instructions")
 	writeFile(t, filepath.Join(root, "models", "claude.md"), `---
 provider: anthropic
 model: claude-sonnet-4-6
@@ -105,11 +104,6 @@ Follow these steps.
 	}
 	if !nested.Thinking.Enabled || nested.Thinking.Effort != EffortXHigh {
 		t.Fatalf("nested thinking = %+v", nested.Thinking)
-	}
-
-	// Verify AGENTS.md
-	if reg.AgentsMD != "Root AGENTS instructions" {
-		t.Fatalf("unexpected AGENTS.md: %q", reg.AgentsMD)
 	}
 
 	// Verify default agent resolved from front matter `default: true` (even though named "coder")
