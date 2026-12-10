@@ -16,7 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/llm"
+	"github.com/yankeguo/weft/internal/mcp"
+	"github.com/yankeguo/weft/internal/session"
 	"github.com/yankeguo/weft/internal/setup"
+	"github.com/yankeguo/weft/internal/tools"
+	"github.com/yankeguo/weft/internal/ui"
 )
 
 func TestCLIEndToEndSetupCheckAndRun(t *testing.T) {
@@ -684,5 +690,552 @@ headers:
 	unsetOut, err := runCLI("--user", "alice", "env", "unset", "UPLOAD_TOKEN")
 	if err != nil || !strings.Contains(unsetOut, "Removed") {
 		t.Fatalf("unexpected weft env unset: err=%v\n%s", err, unsetOut)
+	}
+}
+
+func TestCLIEnvSecurityStdinAndFlagAfterAction(t *testing.T) {
+	root := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("models/m1.md", "---\nprovider: openai\ndefault: true\n---\n")
+	writeFile("skills/uploader/SKILL.md", "---\nname: uploader\ndescription: Upload files\nuser_env:\n  UPLOAD_TOKEN: Get key at https://upload.example.com\n  REGION:\n    hint: Target region\n    required: false\n    secret: false\n---\nUse $UPLOAD_TOKEN.\n")
+
+	runCLI := func(stdin string, args ...string) (string, string, error) {
+		var out, errBuf bytes.Buffer
+		app := &App{Stdin: strings.NewReader(stdin), Stdout: &out, Stderr: &errBuf, RootDir: root, Version: "test"}
+		err := app.Run(context.Background(), args)
+		return out.String(), errBuf.String(), err
+	}
+
+	// 1. Flag AFTER action (`weft env set KEY VAL -u alice`) must target alice and NOT corrupt the value!
+	out, _, err := runCLI("", "env", "set", "UPLOAD_TOKEN", "sk-alice-flag-after-1234", "-u", "alice")
+	if err != nil || !strings.Contains(out, "for user alice") || strings.Contains(out, "sk-alice-flag-after-1234") {
+		t.Fatalf("flag-after-action set failed: err=%v out=%s", err, out)
+	}
+	aliceVars, err := session.LoadUserEnv(filepath.Join(session.UsersRoot(root), "alice"))
+	if err != nil || aliceVars["UPLOAD_TOKEN"] != "sk-alice-flag-after-1234" {
+		t.Fatalf("expected exact value saved for alice, got %v (err=%v)", aliceVars, err)
+	}
+	cliVars, _ := session.LoadUserEnv(filepath.Join(session.UsersRoot(root), "cli"))
+	if len(cliVars) != 0 {
+		t.Fatalf("cli user env must stay empty when -u alice passed after action, got %v", cliVars)
+	}
+
+	// 2. `weft env list -u alice` & `weft env status -u alice` render a clean CLI table (not raw Markdown or `/set` hints).
+	for _, action := range []string{"list", "status"} {
+		listOut, _, err := runCLI("", "env", action, "-u", "alice")
+		if err != nil {
+			t.Fatalf("weft env %s -u alice failed: %v", action, err)
+		}
+		for _, want := range []string{"User: alice", "NAME", "STATUS", "VALUE", "UPLOAD_TOKEN", "SET (user)", "sk-a…1234", "weft env set"} {
+			if !strings.Contains(listOut, want) {
+				t.Fatalf("weft env %s missing %q:\n%s", action, want, listOut)
+			}
+		}
+		if strings.Contains(listOut, "**SET**") || strings.Contains(listOut, "`/set ") {
+			t.Fatalf("CLI weft env %s must not emit raw Markdown or /set hint:\n%s", action, listOut)
+		}
+	}
+
+	// 3. `weft env set KEY --stdin -u bob` reads secret safely from stdin (trims trailing CRLF).
+	out, _, err = runCLI("sk-bob-from-stdin-5678\r\n", "env", "set", "UPLOAD_TOKEN", "--stdin", "-u", "bob")
+	if err != nil || strings.Contains(out, "sk-bob-from-stdin-5678") || !strings.Contains(out, "for user bob") {
+		t.Fatalf("weft env set --stdin failed: err=%v out=%s", err, out)
+	}
+	bobVars, _ := session.LoadUserEnv(filepath.Join(session.UsersRoot(root), "bob"))
+	if bobVars["UPLOAD_TOKEN"] != "sk-bob-from-stdin-5678" {
+		t.Fatalf("unexpected bob stdin value: %q", bobVars["UPLOAD_TOKEN"])
+	}
+
+	// 4. Piped stdin without --stdin flag also works when value omitted on argv.
+	if _, _, err := runCLI("us-west-2\n", "env", "set", "REGION", "-u", "bob"); err != nil {
+		t.Fatalf("piped stdin env set failed: %v", err)
+	}
+	bobList, _, err := runCLI("", "env", "list", "-u", "bob")
+	if err != nil || !strings.Contains(bobList, "us-west-2") {
+		t.Fatalf("expected non-secret REGION value visible in env list:\n%s", bobList)
+	}
+
+	// 5. Values starting with '-' and `--` separator are preserved cleanly.
+	if _, _, err := runCLI("", "env", "set", "UPLOAD_TOKEN", "-dash-secret-9999", "-u", "bob"); err != nil {
+		t.Fatalf("leading-dash value failed: %v", err)
+	}
+	bobVars, _ = session.LoadUserEnv(filepath.Join(session.UsersRoot(root), "bob"))
+	if bobVars["UPLOAD_TOKEN"] != "-dash-secret-9999" {
+		t.Fatalf("expected leading-dash value preserved, got %q", bobVars["UPLOAD_TOKEN"])
+	}
+	if _, _, err := runCLI("", "env", "set", "UPLOAD_TOKEN", "-u", "bob", "--", "-u"); err != nil {
+		t.Fatalf("-- literal value failed: %v", err)
+	}
+	bobVars, _ = session.LoadUserEnv(filepath.Join(session.UsersRoot(root), "bob"))
+	if bobVars["UPLOAD_TOKEN"] != "-u" {
+		t.Fatalf("expected literal '-u' value after --, got %q", bobVars["UPLOAD_TOKEN"])
+	}
+
+	// 6. Typo guard note on undeclared key; mutual exclusion with --stdin; no secret reflection on mistyped key.
+	_, errStr, err := runCLI("", "env", "set", "UPLOD_TOKEN", "val1234567890", "-u", "bob")
+	if err != nil || !strings.Contains(errStr, "not declared") {
+		t.Fatalf("expected typo-guard Note on stderr for undeclared key, err=%v stderr=%q", err, errStr)
+	}
+	if _, _, err := runCLI("x\n", "env", "set", "UPLOAD_TOKEN", "val", "--stdin"); err == nil {
+		t.Fatalf("expected error when passing both value arg and --stdin")
+	}
+	if _, _, err := runCLI("", "env", "set", "sk-mistyped-secret=val"); err == nil || strings.Contains(err.Error(), "sk-mistyped-secret") {
+		t.Fatalf("expected error without reflecting mistyped secret, got %v", err)
+	}
+
+	// 7. `weft env unset KEY -u alice` removes only alice's var, not bob's.
+	if _, _, err := runCLI("", "env", "unset", "UPLOAD_TOKEN", "-u", "alice"); err != nil {
+		t.Fatalf("flag-after-action unset failed: %v", err)
+	}
+	aliceVars, _ = session.LoadUserEnv(filepath.Join(session.UsersRoot(root), "alice"))
+	bobVars, _ = session.LoadUserEnv(filepath.Join(session.UsersRoot(root), "bob"))
+	if len(aliceVars) != 0 || bobVars["UPLOAD_TOKEN"] != "-u" {
+		t.Fatalf("expected alice unset without touching bob, alice=%v bob=%v", aliceVars, bobVars)
+	}
+
+	// 8. `weft env set --help` and `weft help env` print env usage cleanly.
+	_, helpErr, err := runCLI("", "env", "set", "--help")
+	if err != nil || !strings.Contains(helpErr, "--stdin") {
+		t.Fatalf("expected env set --help usage, err=%v stderr=%s", err, helpErr)
+	}
+	_, helpErr2, err := runCLI("", "help", "env")
+	if err != nil || !strings.Contains(helpErr2, "Usage: weft env") {
+		t.Fatalf("expected weft help env usage, err=%v stderr=%s", err, helpErr2)
+	}
+
+	// 9. `weft env list` reports env fallback when WEFT_BASH_ENV_PASS provides skill user_env.
+	t.Setenv("UPLOAD_TOKEN", "fallback-token-secret-9999")
+	t.Setenv("WEFT_BASH_ENV_PASS", "UPLOAD_TOKEN")
+	fbOut, _, err := runCLI("", "env", "list", "-u", "carol")
+	if err != nil || !strings.Contains(fbOut, "SET (env fallback)") || strings.Contains(fbOut, "fallback-token-secret-9999") {
+		t.Fatalf("expected safe env fallback status without secret leak:\n%s (err=%v)", fbOut, err)
+	}
+
+	// 10. `weft mcp tools <name> -u alice` parses -u AFTER the action word and uses alice's per-user token.
+	var seenAuth string
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		seenAuth = r.Header.Get("Authorization")
+		if seenAuth != "Bearer alice-mcp-secret-9999" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Mcp-Session-Id", "mcp-flag-after")
+		if req.Method == "initialize" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"protocolVersion": "2025-03-26", "serverInfo": map[string]any{"name": "user-mcp", "version": "1"}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"tools": []any{}}})
+	}))
+	defer mcpSrv.Close()
+
+	writeFile("mcp_servers/personal.md", fmt.Sprintf("---\ntransport: streamable-http\nurl: %s/mcp\nuser_env:\n  PERSONAL_TOK: Personal token\nheaders:\n  Authorization: Bearer $PERSONAL_TOK\n---\n", mcpSrv.URL))
+	if _, _, err := runCLI("alice-mcp-secret-9999\n", "env", "set", "PERSONAL_TOK", "--stdin", "-u", "alice"); err != nil {
+		t.Fatalf("set PERSONAL_TOK for alice: %v", err)
+	}
+	var mcpOut, mcpErr bytes.Buffer
+	mcpApp := &App{Stdin: strings.NewReader(""), Stdout: &mcpOut, Stderr: &mcpErr, HTTPClient: mcpSrv.Client(), RootDir: root, Version: "test"}
+	if err := mcpApp.Run(context.Background(), []string{"mcp", "tools", "personal", "-u", "alice"}); err != nil {
+		t.Fatalf("weft mcp tools personal -u alice failed: %v (stderr=%s)", err, mcpErr.String())
+	}
+	if seenAuth != "Bearer alice-mcp-secret-9999" || !strings.Contains(mcpOut.String(), "user-mcp") {
+		t.Fatalf("expected alice token used via flag-after-action, auth=%q out=%s", seenAuth, mcpOut.String())
+	}
+}
+
+func TestCLIMaskSensitiveKVAndDetailRedaction(t *testing.T) {
+	// Direct unit tests for maskSensitiveKV & redactTemplateDefaults.
+	if got := maskSensitiveKV("Authorization", "Bearer ${TOK:-sk-inline-secret}", "Bearer sk-inline-secret", nil); strings.Contains(got, "sk-inline-secret") || !strings.Contains(got, "${TOK:-****} (resolved)") {
+		t.Fatalf("maskSensitiveKV leaked inline default: %q", got)
+	}
+	if got := maskSensitiveKV("app_secret", "", "", nil); got != "(not set)" {
+		t.Fatalf("expected (not set) for empty secret, got %q", got)
+	}
+	if got := maskSensitiveKV("X-GitLab", "glpat-secret-1234", "glpat-secret-1234", nil); got != "****" {
+		t.Fatalf("expected glpat- secret masked, got %q", got)
+	}
+	if got := redactTemplateDefaults("Bearer hardcoded-token ${OTHER}"); got != "****" {
+		t.Fatalf("expected mixed hardcoded bearer token masked, got %q", got)
+	}
+	if got := redactTemplateDefaults("Bearer $MY_MCP_TOKEN"); got != "Bearer $MY_MCP_TOKEN" {
+		t.Fatalf("expected clean bare $VAR placeholder preserved, got %q", got)
+	}
+
+	root := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(".env", "FS_APP=cli_123\nFS_SEC=feishu-sec-9999\nFS_VT=vt-9999\nFS_EK=ek-9999\nWC_BOT=bot_1\nWC_SEC=wc-sec-9999\n")
+	writeFile("models/m1.md", "---\nprovider: openai\nurl: https://user:topsecret@api.example.com/v1?api_key=leakme\nmodel: gpt-5\ndefault: true\n---\n")
+	writeFile("agents/default.md", "---\ndefault: true\ndescription: Default agent\n---\nHi.\n")
+	writeFile("skills/s1/SKILL.md", "---\nname: s1\ndescription: Skill one\nuser_env:\n  REGION:\n    hint: Region name\n    required: false\n    secret: false\n---\nBody.\n")
+	writeFile("mcp_servers/stdio1.md", "---\ntransport: stdio\ncommand: $USER_BIN\nworkdir: $USER_WD\nargs:\n  - \"--token=${TOK:-fallback_secret}\"\nuser_env:\n  USER_BIN: Path to binary\n  USER_WD:\n    hint: Working directory\n    required: false\n    secret: false\n---\n")
+	writeFile("channels/fs.md", "---\ntype: feishu\nmode: webhook\ndomain: https://u:pass@open.example.com?tok=secret\ndm_approval: auto\ngroup_approval: readonly\napp_id: ${FS_APP}\napp_secret: ${FS_SEC}\nverify_token: ${FS_VT}\nencrypt_key: ${FS_EK}\n---\n")
+	writeFile("channels/wc.md", "---\ntype: wecom\nws_url: wss://u:pass@ws.example.com/bot?k=secret\nbot_id: ${WC_BOT}\nsecret: ${WC_SEC}\nwelcome_message: Hello WeCom\n---\n")
+	writeFile("channels/openhttp.md", "---\ntype: http\npath_prefix: /channels/open\n---\n")
+
+	runCLI := func(args ...string) (string, error) {
+		var out, errBuf bytes.Buffer
+		app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, RootDir: root, Version: "test"}
+		err := app.Run(context.Background(), args)
+		return out.String(), err
+	}
+
+	// Model show redacts URL credentials & query params.
+	mOut, err := runCLI("models", "show", "m1")
+	if err != nil || strings.Contains(mOut, "topsecret") || strings.Contains(mOut, "leakme") || !strings.Contains(mOut, "REDACTED") {
+		t.Fatalf("models show leaked URL secrets:\n%s (err=%v)", mOut, err)
+	}
+
+	// Skills show displays non-secret attribute.
+	sOut, err := runCLI("skills", "show", "s1")
+	if err != nil || !strings.Contains(sOut, "optional, non-secret") {
+		t.Fatalf("skills show missing non-secret tag:\n%s (err=%v)", sOut, err)
+	}
+
+	// MCP show displays DisplayCommand / RawWorkDir (per-user) and redacts inline default in args.
+	mcpOut, err := runCLI("mcp", "show", "stdio1")
+	if err != nil || !strings.Contains(mcpOut, "$USER_BIN (per-user)") || !strings.Contains(mcpOut, "$USER_WD (per-user)") || strings.Contains(mcpOut, "fallback_secret") || !strings.Contains(mcpOut, "${TOK:-****}") {
+		t.Fatalf("mcp show unexpected:\n%s (err=%v)", mcpOut, err)
+	}
+
+	// Channels list shows resolved default agent and dm/group approval split.
+	chList, err := runCLI("channels", "list")
+	if err != nil || !strings.Contains(chList, "default (default)") || !strings.Contains(chList, "auto/readonly") {
+		t.Fatalf("channels list unexpected:\n%s (err=%v)", chList, err)
+	}
+
+	// Feishu webhook show includes verify_token, encrypt_key, redacted domain, never raw secrets.
+	fsOut, err := runCLI("channels", "show", "fs")
+	if err != nil || strings.Contains(fsOut, "pass") || strings.Contains(fsOut, "feishu-sec-9999") || !strings.Contains(fsOut, "Verify Token:") || !strings.Contains(fsOut, "Encrypt Key:") || !strings.Contains(fsOut, "default (inherits default)") {
+		t.Fatalf("channels show fs unexpected:\n%s (err=%v)", fsOut, err)
+	}
+
+	// WeCom show redacts WS URL and masks secret.
+	wcOut, err := runCLI("channels", "show", "wc")
+	if err != nil || strings.Contains(wcOut, "pass") || strings.Contains(wcOut, "wc-sec-9999") || !strings.Contains(wcOut, "Hello WeCom") {
+		t.Fatalf("channels show wc unexpected:\n%s (err=%v)", wcOut, err)
+	}
+
+	// HTTP unauthenticated channel explicitly indicates unauthenticated.
+	httpOut, err := runCLI("channels", "show", "openhttp")
+	if err != nil || !strings.Contains(httpOut, "unauthenticated") {
+		t.Fatalf("channels show openhttp unexpected:\n%s (err=%v)", httpOut, err)
+	}
+}
+
+func TestCLICheckUserEnvCorruptJSONAndListenValidation(t *testing.T) {
+	root := t.TempDir()
+	_, _ = setup.BootstrapRoot(root)
+	_ = os.WriteFile(filepath.Join(root, "models", "m.md"), []byte("---\nprovider: openai\nmodel: gpt-5\ndefault: true\n---\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(root, "skills", "up"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "skills", "up", "SKILL.md"), []byte("---\nname: up\ndescription: Upload\nuser_env:\n  UPLOAD_TOKEN: Get token\n---\nHi\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "channels", "off.md"), []byte("---\ntype: http\nenabled: false\n---\n"), 0o644)
+
+	runCheck := func(args ...string) (string, error) {
+		var out, errBuf bytes.Buffer
+		app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, RootDir: root, Version: "test"}
+		err := app.Run(context.Background(), append([]string{"check"}, args...))
+		return out.String() + errBuf.String(), err
+	}
+
+	// 1. Reports user_env summary and all-disabled channel warning cleanly.
+	out, err := runCheck("--user", "alice")
+	if err != nil {
+		t.Fatalf("expected warning-only check to exit 0, got %v\n%s", err, out)
+	}
+	for _, want := range []string{"User env:", "0/1 declared var(s) set for alice", "UPLOAD_TOKEN", "1 channel(s) (0 enabled)", "enabled: false"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("check output missing %q:\n%s", want, out)
+		}
+	}
+
+	// 2. Corrupt env.json causes check to fail with error diagnostic.
+	aliceDir := filepath.Join(session.UsersRoot(root), "alice")
+	if err := os.MkdirAll(aliceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aliceDir, "env.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCheck("--user", "alice")
+	if err == nil || !strings.Contains(out, "user env file for \"alice\" is invalid") {
+		t.Fatalf("expected corrupt env.json to fail weft check, err=%v\n%s", err, out)
+	}
+	_ = os.Remove(filepath.Join(aliceDir, "env.json"))
+
+	// 3. Invalid WEFT_LISTEN fails check.
+	t.Setenv("WEFT_LISTEN", "not-a-valid-hostport")
+	out, err = runCheck()
+	if err == nil || !strings.Contains(out, "invalid WEFT_LISTEN") {
+		t.Fatalf("expected invalid WEFT_LISTEN error, err=%v\n%s", err, out)
+	}
+
+	// 4. Unexpected positional argument fails cleanly.
+	if _, err := runCheck("unexpected"); err == nil {
+		t.Fatalf("expected error on unexpected positional arg for weft check")
+	}
+}
+
+func TestCLIServeValidationDuplicateChannelAndStartupSummary(t *testing.T) {
+	root := t.TempDir()
+	_, _ = setup.BootstrapRoot(root)
+	_ = os.WriteFile(filepath.Join(root, "models", "m.md"), []byte("---\nprovider: openai\nmodel: gpt-5\ndefault: true\n---\n"), 0o644)
+
+	runServeErr := func(args ...string) error {
+		var out, errBuf bytes.Buffer
+		app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, RootDir: root, Version: "test"}
+		return app.Run(context.Background(), append([]string{"serve"}, args...))
+	}
+
+	// Rejects unused -u flag, positional arg, invalid --listen, and missing channel cleanly.
+	if err := runServeErr("-u", "alice"); err == nil {
+		t.Fatalf("expected serve to reject unsupported -u flag")
+	}
+	if err := runServeErr("extra"); err == nil {
+		t.Fatalf("expected serve to reject positional arg")
+	}
+	if err := runServeErr("--listen", "badaddr"); err == nil {
+		t.Fatalf("expected serve to reject invalid --listen")
+	}
+	if err := runServeErr("--channel", "ghost"); err == nil || strings.Contains(err.Error(), "(available: )") {
+		t.Fatalf("expected clean missing-channel error without empty available list, got %v", err)
+	}
+
+	// Unauthenticated HTTP channel (triggers warning) + duplicate --channel must NOT panic on ServeMux
+	// and must print rich startup summary + surfaced warning.
+	_ = os.WriteFile(filepath.Join(root, "channels", "api.md"), []byte("---\ntype: http\npath_prefix: /channels/api\n---\n"), 0o644)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	defer cancelServe()
+	var sOut, sErr bytes.Buffer
+	serveDone := make(chan error, 1)
+	go func() {
+		app := &App{Stdin: strings.NewReader(""), Stdout: &sOut, Stderr: &sErr, RootDir: root, Version: "test"}
+		serveDone <- app.Run(serveCtx, []string{"serve", "--listen", addr, "--isolation", "off", "--channel", "api", "--channel", "api"})
+	}()
+
+	ready := false
+	for range 60 {
+		resp, err := http.Get("http://" + addr + "/healthz")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("serve did not become healthy")
+	}
+	cancelServe()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("serve returned error: %v", err)
+	}
+	logs := sErr.String()
+	for _, want := range []string{"warning:", "serving 1 channel(s)", "isolation:", "healthz=/healthz", "channel:   api", "default/m", "shutdown complete"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("serve logs missing %q:\n%s", want, logs)
+		}
+	}
+}
+
+func TestCLIREPLAndTUIControllerCommands(t *testing.T) {
+	root := t.TempDir()
+	_, _ = setup.BootstrapRoot(root)
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("models/m1.md", "---\nprovider: openai\nmodel: gpt-5\ndefault: true\ntools: true\n---\n")
+	writeFile("skills/up/SKILL.md", "---\nname: up\ndescription: Upload skill\nuser_env:\n  UPLOAD_TOKEN: Get upload token\n---\nBody\n")
+	writeFile("mcp_servers/remote.md", "---\ntransport: streamable-http\nurl: https://mcp.example.com/mcp\nuser_env:\n  MCP_TOK: Get MCP token\nheaders:\n  Authorization: Bearer $MCP_TOK\n---\n")
+	writeFile("channels/api.md", "---\ntype: http\npath_prefix: /channels/api\n---\n")
+
+	reg, err := config.Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uctx, err := session.ResolveUserContext(root, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := session.NewStore(root)
+	ag, _ := reg.ResolveAgent("")
+	model, _ := reg.ResolveModel(ag)
+	sess, err := store.Create(uctx, session.Meta{Channel: "cli", Agent: ag.Name, Model: model.Name, WorkDir: uctx.WorkDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed a few messages to cover sessionMessagesToBlocks.
+	sess.Messages = []llm.Message{
+		{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart("hello"), {Type: llm.PartImage, OrigName: "pic.png"}}},
+		{Role: llm.RoleAssistant, Parts: []llm.ContentPart{
+			{Type: llm.PartThinking, Thinking: "plan"},
+			{Type: llm.PartToolCall, ToolCallID: "c1", ToolName: "mcp__remote__ping", ToolArguments: json.RawMessage(`{"x":1}`)},
+			llm.TextPart("world"),
+		}},
+		{Role: llm.RoleTool, Parts: []llm.ContentPart{{Type: llm.PartToolResult, ToolCallID: "c1", ToolName: "mcp__remote__ping", ToolResult: []llm.ContentPart{llm.TextPart("pong")}}}},
+	}
+
+	var out, errBuf bytes.Buffer
+	app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, RootDir: root, Version: "test"}
+	mcpMgr := mcp.NewManager(nil, "test")
+	defer mcpMgr.Close()
+	st := &replState{
+		app:          app,
+		rootDir:      root,
+		reg:          reg,
+		store:        store,
+		uctx:         uctx,
+		mcpMgr:       mcpMgr,
+		sess:         sess,
+		ag:           ag,
+		model:        model,
+		approvalMode: tools.ApprovalReadOnly,
+		renderer:     ui.NewTerminalRenderer(&out, &out, true),
+	}
+
+	// 1. Plain banner reports missing required user_env.
+	st.printBanner()
+	if !strings.Contains(out.String(), "user_env:") || !strings.Contains(out.String(), "UPLOAD_TOKEN") {
+		t.Fatalf("expected plain banner to mention missing user_env:\n%s", out.String())
+	}
+
+	// 2. Plain REPL slash commands (/env table, /mcp missing user_env, /prompt UnavailableMCP, /set, /unset, /help).
+	for _, cmd := range []string{"/help", "/agent", "/thinking", "/thinking high", "/tools", "/skills", "/mcp", "/env", "/prompt", "/user", "/sessions", "/usage", "/set\tEXTRA_KEY extra-val-12345678", "/unset EXTRA_KEY", "/unset NOT_SET"} {
+		out.Reset()
+		quit, herr := st.handleSlashCommand(context.Background(), cmd)
+		if herr != nil || quit {
+			t.Fatalf("plain handleSlashCommand(%q) failed: quit=%v err=%v", cmd, quit, herr)
+		}
+		got := out.String()
+		switch cmd {
+		case "/help":
+			if !strings.Contains(got, "./channels") {
+				t.Fatalf("plain /help missing ./channels:\n%s", got)
+			}
+		case "/mcp":
+			if !strings.Contains(got, "missing user_env: MCP_TOK") {
+				t.Fatalf("plain /mcp should report missing user_env:\n%s", got)
+			}
+		case "/env":
+			if !strings.Contains(got, "UPLOAD_TOKEN") || strings.Contains(got, "**NOT SET**") {
+				t.Fatalf("plain /env should render CLI table without raw Markdown:\n%s", got)
+			}
+		case "/prompt":
+			if !strings.Contains(got, "MCP_TOK") || !strings.Contains(got, "missing user credentials") {
+				t.Fatalf("plain /prompt should include UnavailableMCP guidance:\n%s", got)
+			}
+		}
+	}
+
+	// 3. TUI controller coverage.
+	ctrl := &chatTUIController{st: st}
+	if s := ctrl.Status(); s.Mode != "chat" || s.User != "alice" {
+		t.Fatalf("unexpected TUI Status: %+v", s)
+	}
+	if !strings.HasSuffix(ctrl.HistoryFile(), ".history") {
+		t.Fatalf("unexpected HistoryFile: %q", ctrl.HistoryFile())
+	}
+	initBlocks := ctrl.InitialBlocks()
+	if len(initBlocks) < 4 || !strings.Contains(initBlocks[0].Body, "User Env") || !strings.Contains(initBlocks[0].Body, "UPLOAD_TOKEN") {
+		t.Fatalf("unexpected InitialBlocks: %+v", initBlocks)
+	}
+
+	// Set an extra key so CompleteArg("/set", ...) returns BOTH declared and extra keys!
+	res := ctrl.HandleCommand(context.Background(), "/set\tCUSTOM_KEY custom-val-12345678")
+	if !res.IsSuccess || strings.Contains(res.Output, "custom-val-12345678") {
+		t.Fatalf("TUI /set failed or leaked secret: %+v", res)
+	}
+	setCands := ctrl.CompleteArg("/set", "")
+	if !strings.Contains(strings.Join(setCands, ","), "UPLOAD_TOKEN") || !strings.Contains(strings.Join(setCands, ","), "CUSTOM_KEY") {
+		t.Fatalf("expected CompleteArg(/set) to include declared and existing extra keys, got %v", setCands)
+	}
+	unsetCands := ctrl.CompleteArg("/unset", "CUS")
+	if len(unsetCands) != 1 || unsetCands[0] != "CUSTOM_KEY" {
+		t.Fatalf("expected CompleteArg(/unset, CUS) = [CUSTOM_KEY], got %v", unsetCands)
+	}
+
+	// TUI /unset on missing var is neutral (not red IsError).
+	if ures := ctrl.HandleCommand(context.Background(), "/unset MISSING_VAR"); ures.IsError || !strings.Contains(ures.Output, "is not set") {
+		t.Fatalf("expected neutral output for missing /unset var, got %+v", ures)
+	}
+	if ures := ctrl.HandleCommand(context.Background(), "/unset CUSTOM_KEY"); !ures.IsSuccess {
+		t.Fatalf("expected success removing CUSTOM_KEY, got %+v", ures)
+	}
+
+	// TUI /mcp, /reload (with channel count), /prompt (with UnavailableMCP), /env, /help, /skills, /tools, /agent, /thinking, /user, /sessions, /usage, /new, /exit.
+	for _, cmd := range []string{"/help", "/agent", "/thinking", "/thinking low", "/tools", "/skills", "/mcp", "/env", "/reload", "/user", "/sessions", "/usage", "/prompt", "/new"} {
+		r := ctrl.HandleCommand(context.Background(), cmd)
+		if r.IsError {
+			t.Fatalf("TUI HandleCommand(%q) error: %s", cmd, r.Output)
+		}
+		switch cmd {
+		case "/mcp":
+			if !strings.Contains(r.Output, "missing user_env: MCP_TOK") {
+				t.Fatalf("TUI /mcp missing user_env status:\n%s", r.Output)
+			}
+		case "/reload":
+			if !strings.Contains(r.Output, "channel(s)") {
+				t.Fatalf("TUI /reload missing channel count:\n%s", r.Output)
+			}
+		case "/prompt":
+			if !strings.Contains(r.Output, "missing user credentials") || !strings.Contains(r.Output, "MCP_TOK") {
+				t.Fatalf("TUI /prompt missing UnavailableMCP guidance:\n%s", r.Output)
+			}
+		}
+	}
+	if r := ctrl.HandleCommand(context.Background(), "/exit"); !r.Quit {
+		t.Fatalf("expected TUI /exit Quit=true")
 	}
 }

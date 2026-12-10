@@ -14,8 +14,9 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"text/tabwriter"
 	"time"
+
+	"charm.land/lipgloss/v2"
 
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/config"
@@ -61,7 +62,7 @@ type setupState struct {
 }
 
 // Run executes the complete `weft setup` lifecycle in opts.RootDir:
-//  1. Ensure models/, agents/, skills/, mcp_servers/ exist; populate starter placeholders (excluding models/) if all are empty.
+//  1. Ensure models/, agents/, skills/, mcp_servers/, channels/ exist; populate starter placeholders (excluding models/) if all are empty.
 //  2. Always show the unified model selector (default models pinned first, plus "+ Configure a new model (models.dev wizard)").
 //  3. Validate the weft directory and display all discovered issues before entering the Setup TUI/REPL.
 //  4. Enter Setup TUI (full-screen Bubble Tea + Glamour on TTY; clean scanner REPL on non-TTY) directly on RootDir
@@ -189,22 +190,18 @@ func Run(ctx context.Context, opts Options) error {
 		}
 	}
 	var approver tools.Approver = tools.StaticApprover{Allow: approvalMode == tools.ApprovalAuto}
-	if approvalMode == tools.ApprovalAsk && opts.IsTTY {
-		approver = ui.NewTerminalApprover(opts.Stdin, opts.Stdout)
-	}
 
-	useColor := opts.IsTTY && os.Getenv("NO_COLOR") == "" && !strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb")
 	st := &setupState{
-		opts:         opts,
-		rootDir:      rootDir,
-		model:        activeModel,
-		setupAgent:   setupAgent,
-		setupReg:     setupReg,
-		setupTools:   setupTools,
-		setupSkill:   setupSkill,
-		systemPrompt: composeSetupSystemPrompt(rootDir, activeModel, setupSkill),
-		approver:     approver,
-		renderer:     ui.NewTerminalRenderer(opts.Stdout, opts.Stdout, useColor),
+		opts:             opts,
+		rootDir:          rootDir,
+		model:            activeModel,
+		setupAgent:       setupAgent,
+		setupReg:         setupReg,
+		setupTools:       setupTools,
+		setupSkill:       setupSkill,
+		systemPrompt:     composeSetupSystemPrompt(rootDir, activeModel, setupSkill),
+		approver:         approver,
+		renderer:         ui.NewTerminalRenderer(opts.Stdout, opts.Stdout, true),
 		bootResult:       boot,
 		savedModel:       savedModel,
 		savedEnvNote:     savedEnvNote,
@@ -367,10 +364,61 @@ func (st *setupState) handleLine(ctx context.Context, raw string) (bool, error) 
 	return false, st.executeTurn(ctx, line)
 }
 
+func splitSetupSlashCommand(line string) (cmd, rest string) {
+	trimmed := strings.TrimSpace(line)
+	idx := strings.IndexAny(trimmed, " \t\r\n")
+	if idx < 0 {
+		return strings.ToLower(trimmed), ""
+	}
+	return strings.ToLower(trimmed[:idx]), strings.TrimSpace(trimmed[idx+1:])
+}
+
+func renderSetupTable(w io.Writer, headers []string, rows [][]string) {
+	widths := make([]int, len(headers))
+	for i, h := range headers {
+		widths[i] = lipgloss.Width(h)
+	}
+	for _, row := range rows {
+		for i := 0; i < len(row) && i < len(widths); i++ {
+			if cw := lipgloss.Width(row[i]); cw > widths[i] {
+				widths[i] = cw
+			}
+		}
+	}
+	writeRow := func(cells []string) {
+		var sb strings.Builder
+		for i := 0; i < len(headers); i++ {
+			val := ""
+			if i < len(cells) {
+				val = cells[i]
+			}
+			sb.WriteString(val)
+			if i+1 < len(headers) {
+				if pad := widths[i] - lipgloss.Width(val); pad > 0 {
+					sb.WriteString(strings.Repeat(" ", pad))
+				}
+				sb.WriteString("  ")
+			}
+		}
+		fmt.Fprintln(w, sb.String())
+	}
+	writeRow(headers)
+	for _, row := range rows {
+		writeRow(row)
+	}
+}
+
+func formatSetupChannelApproval(ch *config.ChannelConfig) string {
+	dm := ch.EffectiveApproval(false)
+	grp := ch.EffectiveApproval(true)
+	if dm == grp {
+		return dm
+	}
+	return dm + "/" + grp
+}
+
 func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool, error) {
-	cmd, rest, _ := strings.Cut(line, " ")
-	cmd = strings.ToLower(strings.TrimSpace(cmd))
-	rest = strings.TrimSpace(rest)
+	cmd, rest := splitSetupSlashCommand(line)
 
 	switch cmd {
 	case "/exit", "/quit", "/q":
@@ -378,11 +426,12 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 	case "/help", "/h":
 		fmt.Fprint(st.opts.Stdout, `Setup Commands:
   /fix [note]  Inject current config check issues into conversation and ask assistant to help fix them
-  /check       Validate all ./models, ./agents, ./skills, ./mcp_servers, and env references
+  /check       Validate all ./models, ./agents, ./skills, ./mcp_servers, ./channels, and env references
   /models      List current models in ./models/
   /agents      List current agents in ./agents/
   /skills      List current skills in ./skills/
   /mcp         List current MCP servers in ./mcp_servers/
+  /channels    List current channels in ./channels/
   /clear       Clear current setup conversation history
   /usage       Show cumulative token usage for this setup session
   /exit        Exit setup mode
@@ -406,8 +455,8 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 			return false, err
 		}
 		fmt.Fprintf(st.opts.Stdout, "Root dir:   %s\n", reg.RootDir)
-		fmt.Fprintf(st.opts.Stdout, "Discovered: %d model(s), %d agent(s), %d skill(s), %d mcp server(s)\n",
-			len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers))
+		fmt.Fprintf(st.opts.Stdout, "Discovered: %d model(s), %d agent(s), %d skill(s), %d mcp server(s), %d channel(s)\n",
+			len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers), len(reg.Channels))
 		diags := st.collectDiagnostics(reg)
 		if len(diags) == 0 {
 			fmt.Fprintln(st.opts.Stdout, "Status: OK (no errors or warnings)")
@@ -428,16 +477,16 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 			fmt.Fprintln(st.opts.Stdout, "No models in ./models/.")
 			return false, nil
 		}
-		tw := tabwriter.NewWriter(st.opts.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tPROVIDER\tMODEL ID\tVISION\tAPI KEY")
+		rows := make([][]string, 0, len(ordered))
 		for _, m := range ordered {
 			label := m.Name
 			if m.Default {
 				label += "*"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\n", label, m.Provider, m.EffectiveModelID(), m.Vision, m.MaskedAPIKey())
+			rows = append(rows, []string{label, m.Provider, m.EffectiveModelID(), fmt.Sprintf("%v", m.Vision), m.MaskedAPIKey()})
 		}
-		return false, tw.Flush()
+		renderSetupTable(st.opts.Stdout, []string{"NAME", "PROVIDER", "MODEL ID", "VISION", "API KEY"}, rows)
+		return false, nil
 	case "/agents":
 		reg, err := config.Load(st.rootDir)
 		if err != nil {
@@ -450,8 +499,7 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 		}
 		defName := reg.DefaultAgentName()
 		defModel, hasDefModel := reg.ExplicitDefaultModel()
-		tw := tabwriter.NewWriter(st.opts.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tMODEL\tDESCRIPTION")
+		rows := make([][]string, 0, len(names))
 		for _, n := range names {
 			ag := reg.Agents[n]
 			label := ag.Name
@@ -466,9 +514,10 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 					ms = "(missing default model)"
 				}
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\n", label, ms, ag.Description)
+			rows = append(rows, []string{label, ms, ag.Description})
 		}
-		return false, tw.Flush()
+		renderSetupTable(st.opts.Stdout, []string{"NAME", "MODEL", "DESCRIPTION"}, rows)
+		return false, nil
 	case "/skills":
 		reg, err := config.Load(st.rootDir)
 		if err != nil {
@@ -479,13 +528,13 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 			fmt.Fprintln(st.opts.Stdout, "No skills in ./skills/.")
 			return false, nil
 		}
-		tw := tabwriter.NewWriter(st.opts.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tFILES\tDESCRIPTION")
+		rows := make([][]string, 0, len(names))
 		for _, n := range names {
 			sk := reg.Skills[n]
-			fmt.Fprintf(tw, "%s\t%d\t%s\n", sk.Name, len(sk.Files), sk.Description)
+			rows = append(rows, []string{sk.Name, fmt.Sprintf("%d", len(sk.Files)), sk.Description})
 		}
-		return false, tw.Flush()
+		renderSetupTable(st.opts.Stdout, []string{"NAME", "FILES", "DESCRIPTION"}, rows)
+		return false, nil
 	case "/mcp":
 		reg, err := config.Load(st.rootDir)
 		if err != nil {
@@ -496,13 +545,39 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 			fmt.Fprintln(st.opts.Stdout, "No MCP servers in ./mcp_servers/.")
 			return false, nil
 		}
-		tw := tabwriter.NewWriter(st.opts.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tTRANSPORT\tSCOPE\tENABLED\tAPPROVAL\tTARGET")
+		rows := make([][]string, 0, len(names))
 		for _, n := range names {
 			srv := reg.MCPServers[n]
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\t%s\n", srv.Name, srv.Transport, srv.EffectiveScope(), srv.Enabled, srv.EffectiveApproval(), srv.TargetSummary())
+			rows = append(rows, []string{srv.Name, srv.Transport, srv.EffectiveScope(), fmt.Sprintf("%v", srv.Enabled), srv.EffectiveApproval(), srv.TargetSummary()})
 		}
-		return false, tw.Flush()
+		renderSetupTable(st.opts.Stdout, []string{"NAME", "TRANSPORT", "SCOPE", "ENABLED", "APPROVAL", "TARGET"}, rows)
+		return false, nil
+	case "/channels":
+		reg, err := config.Load(st.rootDir)
+		if err != nil {
+			return false, err
+		}
+		names := reg.ChannelNames()
+		if len(names) == 0 {
+			fmt.Fprintln(st.opts.Stdout, "No channels in ./channels/.")
+			return false, nil
+		}
+		defAgent := reg.DefaultAgentName()
+		rows := make([][]string, 0, len(names))
+		for _, n := range names {
+			ch := reg.Channels[n]
+			agLabel := ch.EffectiveAgent()
+			if agLabel == "" {
+				if defAgent != "" {
+					agLabel = defAgent + " (default)"
+				} else {
+					agLabel = "(default)"
+				}
+			}
+			rows = append(rows, []string{ch.Name, ch.Type, fmt.Sprintf("%v", ch.Enabled), agLabel, formatSetupChannelApproval(ch), ch.TargetSummary()})
+		}
+		renderSetupTable(st.opts.Stdout, []string{"NAME", "TYPE", "ENABLED", "AGENT", "APPROVAL", "TARGET"}, rows)
+		return false, nil
 	case "/clear":
 		st.history = nil
 		fmt.Fprintln(st.opts.Stdout, "Cleared setup conversation history.")
@@ -582,11 +657,12 @@ type setupTUIController struct {
 
 var setupSlashCommands = []tui.SlashCommand{
 	{Name: "/fix", ArgsHint: "[note]", Description: "Send current config check issues to assistant to fix"},
-	{Name: "/check", Description: "Validate ./models, ./agents, ./skills, ./mcp_servers, and env vars"},
+	{Name: "/check", Description: "Validate ./models, ./agents, ./skills, ./mcp_servers, ./channels, and env vars"},
 	{Name: "/models", Description: "List configured models in ./models/"},
 	{Name: "/agents", Description: "List configured agents in ./agents/"},
 	{Name: "/skills", Description: "List configured skills in ./skills/"},
 	{Name: "/mcp", Description: "List configured MCP servers in ./mcp_servers/"},
+	{Name: "/channels", Description: "List configured channels in ./channels/"},
 	{Name: "/clear", Description: "Clear current setup conversation history"},
 	{Name: "/usage", Description: "Show cumulative token usage for this setup session"},
 	{Name: "/help", Description: "Show setup commands and keyboard shortcuts"},
@@ -707,9 +783,7 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 	c.st.mu.Lock()
 	defer c.st.mu.Unlock()
 
-	cmd, rest, _ := strings.Cut(line, " ")
-	cmd = strings.ToLower(strings.TrimSpace(cmd))
-	rest = strings.TrimSpace(rest)
+	cmd, rest := splitSetupSlashCommand(line)
 
 	switch cmd {
 	case "/exit", "/quit", "/q":
@@ -751,8 +825,8 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 			return tui.CommandResult{Output: err.Error(), IsError: true}
 		}
 		diags := c.st.collectDiagnostics(reg)
-		summary := fmt.Sprintf("Discovered %d model(s), %d agent(s), %d skill(s), %d mcp server(s).",
-			len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers))
+		summary := fmt.Sprintf("Discovered %d model(s), %d agent(s), %d skill(s), %d mcp server(s), %d channel(s).",
+			len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers), len(reg.Channels))
 		if len(diags) == 0 {
 			return tui.CommandResult{
 				Output:    summary + " Config check: OK (no errors or warnings).",
@@ -760,6 +834,7 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 			}
 		}
 		return tui.CommandResult{
+			Output: summary,
 			Blocks: []tui.Block{buildDiagBlock(c.st.rootDir, diags)},
 		}
 
@@ -847,6 +922,33 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 			srv := reg.MCPServers[n]
 			fmt.Fprintf(&sb, "| %s | `%s` | `%s` | `%v` | `%s` | %s |\n",
 				escapeSetupMDCodeCell(srv.Name), srv.Transport, srv.EffectiveScope(), srv.Enabled, srv.EffectiveApproval(), escapeSetupMDCodeCell(srv.TargetSummary()))
+		}
+		return tui.CommandResult{Output: sb.String()}
+
+	case "/channels":
+		reg, err := config.Load(c.st.rootDir)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		names := reg.ChannelNames()
+		if len(names) == 0 {
+			return tui.CommandResult{Output: "No channels in `./channels/`."}
+		}
+		defAgent := reg.DefaultAgentName()
+		var sb strings.Builder
+		sb.WriteString("| Name | Type | Enabled | Agent | Approval | Target |\n| --- | --- | --- | --- | --- | --- |\n")
+		for _, n := range names {
+			ch := reg.Channels[n]
+			agLabel := ch.EffectiveAgent()
+			if agLabel == "" {
+				if defAgent != "" {
+					agLabel = defAgent + " (default)"
+				} else {
+					agLabel = "(default)"
+				}
+			}
+			fmt.Fprintf(&sb, "| %s | `%s` | `%v` | %s | `%s` | %s |\n",
+				escapeSetupMDCodeCell(ch.Name), ch.Type, ch.Enabled, escapeSetupMDCodeCell(agLabel), formatSetupChannelApproval(ch), escapeSetupMDCodeCell(ch.TargetSummary()))
 		}
 		return tui.CommandResult{Output: sb.String()}
 

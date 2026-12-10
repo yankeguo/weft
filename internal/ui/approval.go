@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/yankeguo/weft/internal/tools"
 )
@@ -55,7 +56,7 @@ func (a *TerminalApprover) Approve(ctx context.Context, req tools.ApprovalReques
 	}
 	fmt.Fprintf(a.Out, "Allow %s? [y]es / [n]o / [a]lways for session: ", req.ToolName)
 
-	line, err := ReadLineUnbuffered(a.In)
+	line, err := ReadLineUnbufferedContext(ctx, a.In)
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
@@ -72,6 +73,34 @@ func (a *TerminalApprover) Approve(ctx context.Context, req tools.ApprovalReques
 	default:
 		return false, nil
 	}
+}
+
+type readDeadliner interface {
+	SetReadDeadline(time.Time) error
+}
+
+// ReadLineUnbufferedContext reads one line byte-by-byte without read-ahead buffering
+// while interrupting pollable readers (such as OS pipes) cleanly when ctx is canceled.
+func ReadLineUnbufferedContext(ctx context.Context, r io.Reader) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if d, ok := r.(readDeadliner); ok {
+			stop := context.AfterFunc(ctx, func() {
+				_ = d.SetReadDeadline(time.Now())
+			})
+			defer func() {
+				stop()
+				_ = d.SetReadDeadline(time.Time{})
+			}()
+		}
+	}
+	line, err := ReadLineUnbuffered(r)
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	return line, err
 }
 
 // ReadLineUnbuffered reads one line byte-by-byte without read-ahead buffering

@@ -16,6 +16,7 @@ import (
 
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/dotenv"
 	"github.com/yankeguo/weft/internal/llm"
 	"github.com/yankeguo/weft/internal/mcp"
 	"github.com/yankeguo/weft/internal/sandbox"
@@ -190,6 +191,12 @@ func (st *replState) printBanner() {
 		}
 		fmt.Fprintf(st.app.Stdout, "  mcp:       %s\n", strings.Join(names, ", "))
 	}
+	if userEnv, err := session.LoadUserEnv(st.uctx.UserDir); err == nil {
+		if sum := summarizeUserEnv(st.reg, st.ag, userEnv); len(sum.missingRequired) > 0 {
+			fmt.Fprintf(st.app.Stdout, "  user_env:  %d required var(s) unset (%s; run /env or /set <KEY> <VALUE>)\n",
+				len(sum.missingRequired), strings.Join(sum.missingRequired, ", "))
+		}
+	}
 	fmt.Fprintf(st.app.Stdout, "  session:   %s (%d msgs, %d assets)\n",
 		st.sess.Meta.ID, len(st.sess.Messages), st.sess.AssetCount())
 	fmt.Fprintln(st.app.Stdout, "Type /help for commands, Ctrl+C to interrupt a turn, Ctrl+D or /exit to quit.")
@@ -208,7 +215,7 @@ func (st *replState) runScannerLoop(ctx context.Context) error {
 				return nil
 			}
 			fmt.Fprint(st.app.Stdout, "❯ ")
-			line, err := ui.ReadLineUnbuffered(st.app.Stdin)
+			line, err := ui.ReadLineUnbufferedContext(loopCtx, st.app.Stdin)
 			if err != nil {
 				if loopCtx.Err() != nil {
 					fmt.Fprintln(st.app.Stdout)
@@ -253,10 +260,17 @@ func (st *replState) handleLine(ctx context.Context, raw string) (quit bool, err
 	return false, st.executeTurn(ctx, line, nil)
 }
 
+func splitSlashCommand(line string) (cmd, rest string) {
+	trimmed := strings.TrimSpace(line)
+	idx := strings.IndexAny(trimmed, " \t\r\n")
+	if idx < 0 {
+		return strings.ToLower(trimmed), ""
+	}
+	return strings.ToLower(trimmed[:idx]), strings.TrimSpace(trimmed[idx+1:])
+}
+
 func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool, error) {
-	cmd, rest, _ := strings.Cut(line, " ")
-	cmd = strings.ToLower(strings.TrimSpace(cmd))
-	rest = strings.TrimSpace(rest)
+	cmd, rest := splitSlashCommand(line)
 
 	switch cmd {
 	case "/exit", "/quit", "/q":
@@ -270,10 +284,10 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
   /skill <name> [prompt]     Load a skill and optionally send a prompt immediately
   /mcp                       List configured MCP servers and live connection status
   /env                       List declared and configured per-user environment variables
-  /set <KEY> <VALUE>         Save a per-user environment variable (for skills & MCP)
+  /set <KEY> [VALUE]         Save a per-user environment variable (for skills & MCP)
   /unset <KEY>               Remove a saved per-user environment variable
   /image <path> [prompt]     Attach a local image (or '/image clear' to unstage pending images)
-  /reload                    Hot-reload ./models, ./agents, ./skills, ./mcp_servers, ./.env from root
+  /reload                    Hot-reload ./models, ./agents, ./skills, ./mcp_servers, ./channels, ./.env
   /user                      Show active user, workspace, session directory, and asset count
   /sessions                  List sessions for the current user
   /resume <id|last>          Switch to an existing session
@@ -379,10 +393,11 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 			fmt.Fprintln(st.app.Stdout, "No MCP servers configured in ./mcp_servers/.")
 			return false, nil
 		}
+		userEnv, _ := session.LoadUserEnv(st.uctx.UserDir)
 		snap := st.mcpMgr.Snapshot(st.uctx.User, st.sess.Meta.ID)
 		for _, n := range names {
 			srv := st.reg.MCPServers[n]
-			status := st.mcpServerStatusLabel(srv, snap)
+			status := st.mcpServerStatusLabel(srv, snap, userEnv)
 			fmt.Fprintf(st.app.Stdout, "  - %-18s %-15s scope=%-7s (%s)  %s\n", srv.Name, srv.Transport, srv.EffectiveScope(), status, srv.TargetSummary())
 		}
 		return false, nil
@@ -497,7 +512,11 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		return false, nil
 
 	case "/prompt":
-		fmt.Fprintln(st.app.Stdout, agent.ComposeSystemPromptWithMCP(st.reg, st.ag, st.model, st.uctx.WorkDir, st.uctx.User, st.liveMCPInstructions()))
+		userEnv, _ := session.LoadUserEnv(st.uctx.UserDir)
+		fmt.Fprintln(st.app.Stdout, agent.ComposeSystemPromptWithOptions(st.reg, st.ag, st.model, st.uctx.WorkDir, st.uctx.User, agent.PromptOptions{
+			ServerInstructions: st.liveMCPInstructions(),
+			UnavailableMCP:     st.unavailableMCPMap(userEnv),
+		}))
 		return false, nil
 
 	case "/env":
@@ -505,13 +524,28 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		if err != nil {
 			return false, err
 		}
-		fmt.Fprintln(st.app.Stdout, agent.FormatUserEnvReport(st.reg, st.ag, userEnv, st.uctx.User))
+		st.app.renderUserEnvTable(st.reg, st.ag, userEnv, st.uctx.User, false)
 		return false, nil
 
 	case "/set":
-		key, val, err := session.ParseSetArgs(rest)
-		if err != nil {
-			return false, err
+		var (
+			key, val string
+			err      error
+		)
+		if rest != "" && !strings.ContainsAny(rest, " \t\r\n=") && st.app.isStdinTTY() {
+			if verr := dotenv.ValidateUserEnvKey(rest); verr != nil {
+				return false, verr
+			}
+			key = rest
+			val, err = st.app.readSecretInteractive(fmt.Sprintf("Enter value for %s (input hidden): ", key))
+			if err != nil {
+				return false, err
+			}
+		} else {
+			key, val, err = session.ParseSetArgs(rest)
+			if err != nil {
+				return false, err
+			}
 		}
 		if err := session.SetUserEnv(st.uctx.UserDir, key, val); err != nil {
 			return false, err
@@ -685,7 +719,7 @@ type chatTUIController struct {
 	st *replState
 }
 
-func (st *replState) mcpServerStatusLabel(srv *config.MCPServerConfig, snap map[string]mcp.ServerStatus) string {
+func (st *replState) mcpServerStatusLabel(srv *config.MCPServerConfig, snap map[string]mcp.ServerStatus, userEnv map[string]string) string {
 	if !srv.Enabled {
 		return "disabled"
 	}
@@ -701,7 +735,32 @@ func (st *replState) mcpServerStatusLabel(srv *config.MCPServerConfig, snap map[
 		}
 		return "disconnected"
 	}
+	if _, missing := srv.ResolveForUser(userEnv, st.reg.EnvLookup()); len(missing) > 0 {
+		names := make([]string, 0, len(missing))
+		for _, sp := range missing {
+			names = append(names, sp.Name)
+		}
+		return fmt.Sprintf("missing user_env: %s", strings.Join(names, ", "))
+	}
 	return "idle"
+}
+
+func (st *replState) unavailableMCPMap(userEnv map[string]string) map[string][]config.UserEnvSpec {
+	srvs := agent.PermittedMCPServers(st.reg, st.ag)
+	if len(srvs) == 0 {
+		return nil
+	}
+	sysLookup := st.reg.EnvLookup()
+	var out map[string][]config.UserEnvSpec
+	for _, srv := range srvs {
+		if _, missing := srv.ResolveForUser(userEnv, sysLookup); len(missing) > 0 {
+			if out == nil {
+				out = make(map[string][]config.UserEnvSpec)
+			}
+			out[srv.Name] = missing
+		}
+	}
+	return out
 }
 
 func (st *replState) liveMCPInstructions() map[string]string {
@@ -752,7 +811,7 @@ var chatSlashCommands = []tui.SlashCommand{
 	{Name: "/set", ArgsHint: "<KEY> <VALUE>", Description: "Save a per-user environment variable (for skills & MCP)"},
 	{Name: "/unset", ArgsHint: "<KEY>", Description: "Remove a saved per-user environment variable"},
 	{Name: "/image", ArgsHint: "<path|clear> [prompt]", Description: "Attach a local image or clear staged images"},
-	{Name: "/reload", Description: "Hot-reload models/, agents/, skills/, mcp_servers/, .env from root"},
+	{Name: "/reload", Description: "Hot-reload models/, agents/, skills/, mcp_servers/, channels/, .env from root"},
 	{Name: "/user", Description: "Show active user, workspace, session path, and asset count"},
 	{Name: "/sessions", Description: "List saved sessions for the current user"},
 	{Name: "/resume", ArgsHint: "<id|last>", Description: "Switch to an existing saved session"},
@@ -811,8 +870,22 @@ func (c *chatTUIController) CompleteArg(cmd, prefix string) []string {
 			candidates = append(candidates, sk.Name)
 		}
 	case "/set":
+		seen := make(map[string]bool)
 		for _, d := range agent.CollectDeclaredUserEnv(c.st.reg, c.st.ag) {
-			candidates = append(candidates, d.Spec.Name)
+			if !seen[d.Spec.Name] {
+				candidates = append(candidates, d.Spec.Name)
+				seen[d.Spec.Name] = true
+			}
+		}
+		if vars, err := session.LoadUserEnv(c.st.uctx.UserDir); err == nil {
+			var extra []string
+			for k := range vars {
+				if !seen[k] {
+					extra = append(extra, k)
+				}
+			}
+			slices.Sort(extra)
+			candidates = append(candidates, extra...)
 		}
 	case "/unset":
 		if vars, err := session.LoadUserEnv(c.st.uctx.UserDir); err == nil {
@@ -867,6 +940,15 @@ func (c *chatTUIController) InitialBlocks() []tui.Block {
 			names = append(names, "`"+srv.Name+"`")
 		}
 		readyBody += "\n- **MCP Servers**: " + strings.Join(names, ", ")
+	}
+	if userEnv, err := session.LoadUserEnv(c.st.uctx.UserDir); err == nil {
+		if sum := summarizeUserEnv(c.st.reg, c.st.ag, userEnv); len(sum.missingRequired) > 0 {
+			vars := make([]string, 0, len(sum.missingRequired))
+			for _, name := range sum.missingRequired {
+				vars = append(vars, "`"+name+"`")
+			}
+			readyBody += fmt.Sprintf("\n- **User Env**: %d required var(s) unset (%s — run `/env`)", len(sum.missingRequired), strings.Join(vars, ", "))
+		}
 	}
 	blocks := []tui.Block{
 		{
@@ -974,9 +1056,7 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 	c.st.mu.Lock()
 	defer c.st.mu.Unlock()
 
-	cmd, rest, _ := strings.Cut(line, " ")
-	cmd = strings.ToLower(strings.TrimSpace(cmd))
-	rest = strings.TrimSpace(rest)
+	cmd, rest := splitSlashCommand(line)
 
 	switch cmd {
 	case "/exit", "/quit", "/q":
@@ -1103,14 +1183,15 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 		if len(names) == 0 {
 			return tui.CommandResult{Output: "No MCP servers configured in `./mcp_servers/`."}
 		}
+		userEnv, _ := session.LoadUserEnv(c.st.uctx.UserDir)
 		snap := c.st.mcpMgr.Snapshot(c.st.uctx.User, c.st.sess.Meta.ID)
 		var sb strings.Builder
 		sb.WriteString("| Server | Transport | Scope | Status | Approval | Target |\n| --- | --- | --- | --- | --- | --- |\n")
 		for _, n := range names {
 			srv := c.st.reg.MCPServers[n]
-			status := c.st.mcpServerStatusLabel(srv, snap)
+			status := c.st.mcpServerStatusLabel(srv, snap, userEnv)
 			fmt.Fprintf(&sb, "| %s | `%s` | `%s` | %s | `%s` | %s |\n",
-				escapeMDCodeCell(srv.Name), srv.Transport, srv.EffectiveScope(), status, srv.EffectiveApproval(), escapeMDCodeCell(srv.TargetSummary()))
+				escapeMDCodeCell(srv.Name), srv.Transport, srv.EffectiveScope(), escapeMDCell(status), srv.EffectiveApproval(), escapeMDCodeCell(srv.TargetSummary()))
 		}
 		return tui.CommandResult{Output: sb.String()}
 
@@ -1169,8 +1250,8 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 		} else {
 			notes = append(notes, fmt.Sprintf("- **Warning**: bound model could not be resolved: %v", err))
 		}
-		summary := fmt.Sprintf("Reloaded configs from `%s`: **%d** model(s), **%d** agent(s), **%d** skill(s), **%d** mcp server(s).",
-			c.st.rootDir, len(newReg.Models), len(newReg.Agents), len(newReg.Skills), len(newReg.MCPServers))
+		summary := fmt.Sprintf("Reloaded configs from `%s`: **%d** model(s), **%d** agent(s), **%d** skill(s), **%d** mcp server(s), **%d** channel(s).",
+			c.st.rootDir, len(newReg.Models), len(newReg.Agents), len(newReg.Skills), len(newReg.MCPServers), len(newReg.Channels))
 		if diags := newReg.Validate(); len(diags) > 0 {
 			notes = append(notes, fmt.Sprintf("- **Config check**: %d issue(s) found (run `weft check` for details)", len(diags)))
 		}
@@ -1178,7 +1259,7 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 			return tui.CommandResult{Output: summary + "\n\n" + strings.Join(notes, "\n")}
 		}
 		return tui.CommandResult{
-			Output:    fmt.Sprintf("Reloaded configs: %d model(s), %d agent(s), %d skill(s), %d mcp server(s).", len(newReg.Models), len(newReg.Agents), len(newReg.Skills), len(newReg.MCPServers)),
+			Output:    fmt.Sprintf("Reloaded configs: %d model(s), %d agent(s), %d skill(s), %d mcp server(s), %d channel(s).", len(newReg.Models), len(newReg.Agents), len(newReg.Skills), len(newReg.MCPServers), len(newReg.Channels)),
 			IsSuccess: true,
 		}
 
@@ -1253,7 +1334,11 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 		}
 
 	case "/prompt":
-		prompt := agent.ComposeSystemPromptWithMCP(c.st.reg, c.st.ag, c.st.model, c.st.uctx.WorkDir, c.st.uctx.User, c.st.liveMCPInstructions())
+		userEnv, _ := session.LoadUserEnv(c.st.uctx.UserDir)
+		prompt := agent.ComposeSystemPromptWithOptions(c.st.reg, c.st.ag, c.st.model, c.st.uctx.WorkDir, c.st.uctx.User, agent.PromptOptions{
+			ServerInstructions: c.st.liveMCPInstructions(),
+			UnavailableMCP:     c.st.unavailableMCPMap(userEnv),
+		})
 		return tui.CommandResult{Output: wrapMarkdownFence(prompt, "markdown")}
 
 	case "/env":
@@ -1292,7 +1377,7 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 			_ = c.st.mcpMgr.CloseUser(c.st.uctx.User)
 		}
 		if !existed {
-			return tui.CommandResult{Output: fmt.Sprintf("User environment variable `%s` is not set.", key), IsError: true}
+			return tui.CommandResult{Output: fmt.Sprintf("User environment variable `%s` is not set.", key)}
 		}
 		return tui.CommandResult{
 			Output:    fmt.Sprintf("Removed user environment variable `%s`.", key),

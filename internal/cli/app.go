@@ -62,10 +62,18 @@ func defaultCommonFlags() commonFlags {
 	}
 }
 
-func (c *commonFlags) bindBase(fs *flag.FlagSet) {
+func (c *commonFlags) bindUser(fs *flag.FlagSet) {
 	fs.StringVar(&c.User, "user", c.User, "User identity for session and workspace isolation (default: cli)")
 	fs.StringVar(&c.User, "u", c.User, "Alias for --user")
+}
+
+func (c *commonFlags) bindIsolation(fs *flag.FlagSet) {
 	fs.StringVar(&c.Isolation, "isolation", c.Isolation, "User isolation mode: auto | strict | off (env: WEFT_ISOLATION)")
+}
+
+func (c *commonFlags) bindBase(fs *flag.FlagSet) {
+	c.bindUser(fs)
+	c.bindIsolation(fs)
 }
 
 func (c *commonFlags) bindRun(fs *flag.FlagSet) {
@@ -167,6 +175,16 @@ func (a *App) Run(ctx context.Context, args []string) error {
 
 	switch sub {
 	case "help":
+		if len(rest) > 0 {
+			target := strings.TrimSpace(rest[0])
+			if target != "" && target != "help" && target != "-h" && target != "--help" {
+				if target == "version" {
+					fmt.Fprintln(a.Stdout, "Usage: weft version\n\nPrint the weft CLI version.")
+					return nil
+				}
+				return a.Run(ctx, []string{target, "--help"})
+			}
+		}
 		a.printUsage()
 		return nil
 	case "version":
@@ -254,18 +272,18 @@ Must be invoked from a weft root directory containing ./models, ./agents, ./skil
 At startup, working directory automatically switches to ./data/users/<user>/workspace/.
 
 Usage:
-  weft [chat] [flags]               Start an interactive terminal session
-  weft run [flags] [prompt]         Run a single turn (supports stdin pipe & --image)
-  weft serve [flags]                Run configured IM/HTTP channels in ./channels/ as a daemon
-  weft setup                        Initialize & interactively configure the current weft directory
-  weft check [flags]                Validate all filesystem configs and env variables
-  weft models [show <name>]         List or inspect models in ./models/
-  weft agents [show <name>]         List or inspect agents in ./agents/
-  weft skills [show <name>]         List or inspect skills in ./skills/
-  weft mcp [list|show|tools]        List, inspect, or test MCP servers in ./mcp_servers/
-  weft channels [list|show <name>]  List or inspect configured channels in ./channels/
-  weft env [list|set|unset]         Manage per-user environment variables (./data/users/<user>/env.json)
-  weft sessions [list|show|delete]  Manage persisted sessions under ./data/users/<user>/sessions/
+  weft [chat] [flags]                  Start an interactive terminal session
+  weft run [flags] [prompt]            Run a single turn (stdin pipe, --image, --output text|json)
+  weft serve [flags]                   Run configured IM/HTTP channels in ./channels/ (--listen, --channel)
+  weft setup                           Initialize & interactively configure the current weft directory
+  weft check [flags]                   Validate all filesystem configs, channels, and env variables
+  weft models [list|show <name>]       List or inspect models in ./models/
+  weft agents [list|show <name>]       List or inspect agents in ./agents/
+  weft skills [list|show <name>]       List or inspect skills in ./skills/
+  weft mcp [list|show|tools]           List, inspect, or test MCP servers in ./mcp_servers/
+  weft channels [list|show <name>]     List or inspect configured channels in ./channels/
+  weft env [list|status|set|unset]     Manage per-user env vars (supports hidden prompt & --stdin)
+  weft sessions [list|show|delete]     Manage persisted sessions (--all-users)
 
 Common Flags:
   -u, --user <name>         User identity for session/workspace isolation (default: cli, env: WEFT_USER)

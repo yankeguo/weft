@@ -367,10 +367,15 @@ func maskSecretValue(v string) string {
 	if k == "" {
 		return ""
 	}
-	if len(k) <= 8 {
+	runes := []rune(k)
+	switch {
+	case len(runes) <= 8:
 		return "****"
+	case len(runes) < 16:
+		return string(runes[:2]) + "…" + string(runes[len(runes)-2:])
+	default:
+		return string(runes[:4]) + "…" + string(runes[len(runes)-4:])
 	}
-	return k[:4] + "..." + k[len(k)-4:]
 }
 
 func (m *modelWizard) showAPIKeyInput() bool {
@@ -1082,6 +1087,10 @@ func (m *modelWizard) updateCredentials(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 	case "enter":
 		switch m.credFocus {
 		case 0:
+			if ev := strings.TrimSpace(m.envVarInput.Value()); ev != "" && !isValidEnvVarName(ev) {
+				m.errMsg = "Environment variable name must match [A-Za-z_][A-Za-z0-9_]* (e.g. OPENAI_API_KEY)."
+				return m, m.focusCredField()
+			}
 			if m.showAPIKeyInput() {
 				m.credFocus = 1
 			} else {
@@ -1092,7 +1101,13 @@ func (m *modelWizard) updateCredentials(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 			m.credFocus = 2
 			return m, m.focusCredField()
 		default:
-			if strings.TrimSpace(m.apiKeyInput.Value()) != "" && strings.TrimSpace(m.envVarInput.Value()) == "" {
+			ev := strings.TrimSpace(m.envVarInput.Value())
+			if ev != "" && !isValidEnvVarName(ev) {
+				m.errMsg = "Environment variable name must match [A-Za-z_][A-Za-z0-9_]* (e.g. OPENAI_API_KEY)."
+				m.credFocus = 0
+				return m, m.focusCredField()
+			}
+			if strings.TrimSpace(m.apiKeyInput.Value()) != "" && ev == "" {
 				m.errMsg = "Provide an environment variable name to store the API key in .env."
 				m.credFocus = 0
 				return m, m.focusCredField()
@@ -1495,6 +1510,11 @@ func (m *modelWizard) viewCredentials() string {
 	switch {
 	case ev == "":
 		envStatus = m.styles.subtitle.Render("leave empty for unauthenticated local model")
+	case !isValidEnvVarName(ev):
+		envStatus = m.styles.badgeWarn.Render(truncateDisplay(
+			"⚠ invalid name — use [A-Za-z_][A-Za-z0-9_]* (e.g. OPENAI_API_KEY)",
+			statusMaxW,
+		))
 	case st.HasValue && st.FromOS && st.InDotEnv:
 		if st.OSValue == st.DotEnvVal {
 			envStatus = m.styles.ok.Render(truncateDisplay(
@@ -1603,7 +1623,10 @@ func (m *modelWizard) viewCredentials() string {
 	}
 
 	sb.WriteString("\n")
-	preview, _ := RenderModelMarkdown(m.draft())
+	preview, previewErr := RenderModelMarkdown(m.draft())
+	if previewErr != nil {
+		preview = "(" + previewErr.Error() + ")"
+	}
 	previewLines := strings.Split(strings.TrimRight(preview, "\n"), "\n")
 	maxPreviewLines := max(3, m.height-18-extraLines)
 	if len(previewLines) > maxPreviewLines {

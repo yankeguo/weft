@@ -642,7 +642,7 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "ctrl+d":
-		if !m.busy && strings.TrimSpace(m.input.Value()) == "" && m.viewport.AtBottom() {
+		if !m.busy && strings.TrimSpace(m.input.Value()) == "" {
 			return m, tea.Quit
 		}
 		m.viewport.HalfPageDown()
@@ -696,16 +696,22 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// 4. Fallback Tab argument completion when popup was dismissed with Esc.
 	if msg.Code == tea.KeyTab {
 		raw := m.input.Value()
-		if strings.HasPrefix(raw, "/") && strings.ContainsRune(raw, ' ') && !strings.ContainsRune(raw, '\n') {
-			cmd, arg, _ := strings.Cut(raw, " ")
-			prefix := strings.TrimLeft(arg, " ")
-			cands := m.ctrl.CompleteArg(strings.ToLower(cmd), prefix)
-			if len(cands) > 0 {
-				m.input.SetValue(cmd + " " + cands[0])
-				m.input.CursorEnd()
-				m.syncInputHeightAndPopup()
+		if strings.HasPrefix(raw, "/") && !strings.ContainsRune(raw, '\n') {
+			if idx := strings.IndexAny(raw, " \t"); idx > 0 {
+				cmd := raw[:idx]
+				prefix := strings.TrimLeft(raw[idx+1:], " \t")
+				cands := m.ctrl.CompleteArg(strings.ToLower(cmd), prefix)
+				if len(cands) > 0 {
+					completed := cmd + " " + cands[0]
+					if acceptsTrailingArg(m.commandArgsHint(cmd)) {
+						completed += " "
+					}
+					m.input.SetValue(completed)
+					m.input.CursorEnd()
+					m.syncInputHeightAndPopup()
+				}
+				return m, nil
 			}
-			return m, nil
 		}
 	}
 
@@ -740,7 +746,7 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// 6. Submit on bare Enter only (Shift+Enter / Alt+Enter / Ctrl+J insert newlines via textarea).
 	if msg.Code == tea.KeyEnter && msg.Mod == 0 {
 		val := strings.TrimSpace(m.input.Value())
-		if len(m.popupMatches) > 0 && strings.HasPrefix(val, "/") && !strings.ContainsRune(val, ' ') {
+		if len(m.popupMatches) > 0 && strings.HasPrefix(val, "/") && !strings.ContainsAny(val, " \t") {
 			chosen := m.popupMatches[m.popupIndex]
 			if val != chosen.Name {
 				if chosen.ArgsHint != "" && !strings.HasPrefix(chosen.ArgsHint, "[") {
@@ -753,6 +759,13 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 		} else if len(m.popupArgs) > 0 && m.popupIndex < len(m.popupArgs) {
 			chosenArg := m.popupArgs[m.popupIndex]
+			if needsMoreArgsAfterFirst(m.commandArgsHint(m.popupArgCmd)) {
+				m.input.SetValue(m.popupArgCmd + " " + chosenArg + " ")
+				m.input.CursorEnd()
+				m.clearPopup()
+				m.syncInputHeightAndPopup()
+				return m, nil
+			}
 			val = m.popupArgCmd + " " + chosenArg
 		}
 		return m.submitInput(val)
@@ -800,11 +813,39 @@ func (m *chatModel) applySelectedPopupCompletion() {
 	}
 	if len(m.popupArgs) > 0 && m.popupIndex < len(m.popupArgs) {
 		chosen := m.popupArgs[m.popupIndex]
-		m.input.SetValue(m.popupArgCmd + " " + chosen)
+		completed := m.popupArgCmd + " " + chosen
+		if acceptsTrailingArg(m.commandArgsHint(m.popupArgCmd)) {
+			completed += " "
+		}
+		m.input.SetValue(completed)
 		m.input.CursorEnd()
 		m.clearPopup()
 		m.relayout(false)
 	}
+}
+
+func (m *chatModel) commandArgsHint(cmd string) string {
+	low := strings.ToLower(strings.TrimSpace(cmd))
+	for _, sc := range m.ctrl.Commands() {
+		if strings.EqualFold(sc.Name, low) {
+			return sc.ArgsHint
+		}
+	}
+	return ""
+}
+
+func needsMoreArgsAfterFirst(argsHint string) bool {
+	fields := strings.Fields(argsHint)
+	return len(fields) >= 2 && strings.HasPrefix(fields[1], "<")
+}
+
+func acceptsTrailingArg(argsHint string) bool {
+	return len(strings.Fields(argsHint)) >= 2
+}
+
+func isSensitiveCommand(text string) bool {
+	fields := strings.Fields(text)
+	return len(fields) > 0 && strings.EqualFold(fields[0], "/set")
 }
 
 func (m *chatModel) resolveApproval(dec approvalDecision) {
@@ -827,7 +868,7 @@ func (m *chatModel) submitInput(raw string) (tea.Model, tea.Cmd) {
 	}
 
 	// Never persist /set commands (which often carry tokens/secrets) to prompt history.
-	if !strings.HasPrefix(strings.ToLower(text), "/set ") && !strings.EqualFold(text, "/set") {
+	if !isSensitiveCommand(text) {
 		m.recordHistory(text)
 	}
 	m.input.Reset()
@@ -855,9 +896,13 @@ func (m *chatModel) submitInput(raw string) (tea.Model, tea.Cmd) {
 					IsSuccess: res.IsSuccess,
 				})
 			} else {
+				title := text
+				if isSensitiveCommand(text) {
+					title = "/set"
+				}
 				m.blocks = append(m.blocks, Block{
 					Kind:  BlockSystem,
-					Title: text,
+					Title: title,
 					Body:  res.Output,
 					Done:  true,
 				})
@@ -998,7 +1043,8 @@ func (m *chatModel) syncInputHeightAndPopup() {
 		argCmd     string
 	)
 	if strings.HasPrefix(val, "/") && !strings.ContainsRune(val, '\n') {
-		if !strings.ContainsRune(val, ' ') {
+		wsIdx := strings.IndexAny(val, " \t")
+		if wsIdx < 0 {
 			q := strings.ToLower(val)
 			for _, c := range m.ctrl.Commands() {
 				if strings.HasPrefix(strings.ToLower(c.Name), q) {
@@ -1015,12 +1061,12 @@ func (m *chatModel) syncInputHeightAndPopup() {
 				}
 			}
 		} else {
-			cmd, rest, _ := strings.Cut(val, " ")
-			// Show argument popup while editing the first argument token (no extra spaces yet).
-			if !strings.ContainsRune(strings.TrimLeft(rest, " "), ' ') {
-				prefix := strings.TrimLeft(rest, " ")
-				cands := m.ctrl.CompleteArg(strings.ToLower(cmd), prefix)
-				if len(cands) > 0 && !(len(cands) == 1 && cands[0] == prefix) {
+			cmd := val[:wsIdx]
+			rest := strings.TrimLeft(val[wsIdx+1:], " \t")
+			// Show argument popup while editing the first argument token (no extra whitespace yet).
+			if !strings.ContainsAny(rest, " \t") {
+				cands := m.ctrl.CompleteArg(strings.ToLower(cmd), rest)
+				if len(cands) > 0 && !(len(cands) == 1 && cands[0] == rest) {
 					argMatches = cands
 					argCmd = cmd
 				}

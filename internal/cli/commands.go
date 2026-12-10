@@ -6,11 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/yankeguo/weft/internal/channel/httpchan"
 	"github.com/yankeguo/weft/internal/channel/wecom"
 	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/dotenv"
 	"github.com/yankeguo/weft/internal/llm"
 	"github.com/yankeguo/weft/internal/mcp"
 	"github.com/yankeguo/weft/internal/sandbox"
@@ -76,6 +79,9 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 		}
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q for `weft check`", fs.Arg(0))
+	}
 	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
@@ -88,6 +94,8 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 		return err
 	}
 	isoStatus := sandbox.InspectStatus(reg.RootDir, base.User, isoMode)
+	userDir := filepath.Join(session.UsersRoot(reg.RootDir), base.User)
+	userEnv, userEnvErr := session.LoadUserEnv(userDir)
 
 	color := a.useStdoutColor()
 	var styles cliPalette
@@ -95,7 +103,7 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 		styles = newCLIPalette(a.hasDarkBackground())
 	}
 	fmt.Fprintf(a.Stdout, "Root dir:    %s\n", reg.RootDir)
-	fmt.Fprintf(a.Stdout, "User:        %s (workspace: %s)\n", base.User, filepath.Join(session.UsersRoot(reg.RootDir), base.User, "workspace"))
+	fmt.Fprintf(a.Stdout, "User:        %s (workspace: %s)\n", base.User, filepath.Join(userDir, "workspace"))
 	fmt.Fprintf(a.Stdout, "Isolation:   %s\n", formatIsolationStatus(isoStatus))
 	if spec, matchedKeys, _ := sandbox.ResolveBashEnvPass(reg.RootDir); spec != "" {
 		if len(matchedKeys) > 0 {
@@ -106,10 +114,61 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 				sandbox.EnvBashPass, spec)
 		}
 	}
-	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s), %d mcp server(s), %d channel(s)\n",
-		len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers), len(reg.Channels))
+	if userEnvErr == nil {
+		summary := summarizeUserEnv(reg, nil, userEnv)
+		if summary.declaredTotal > 0 || summary.extraSet > 0 {
+			var detail string
+			if summary.declaredTotal > 0 {
+				detail = fmt.Sprintf("%d/%d declared var(s) set for %s", summary.declaredSet, summary.declaredTotal, base.User)
+				if len(summary.missingRequired) > 0 {
+					detail += fmt.Sprintf(" (missing required: %s; run `weft env list`)", strings.Join(summary.missingRequired, ", "))
+				} else if summary.declaredSet < summary.declaredTotal {
+					detail += fmt.Sprintf(" (%d optional unset)", summary.declaredTotal-summary.declaredSet)
+				}
+				if summary.extraSet > 0 {
+					detail += fmt.Sprintf(" + %d extra", summary.extraSet)
+				}
+			} else {
+				detail = fmt.Sprintf("%d configured var(s) for %s", summary.extraSet, base.User)
+			}
+			fmt.Fprintf(a.Stdout, "User env:    %s\n", detail)
+		}
+	}
+	enabledChannels := 0
+	for _, ch := range reg.Channels {
+		if ch != nil && ch.Enabled {
+			enabledChannels++
+		}
+	}
+	chCountLabel := fmt.Sprintf("%d channel(s)", len(reg.Channels))
+	if len(reg.Channels) > 0 && enabledChannels < len(reg.Channels) {
+		chCountLabel = fmt.Sprintf("%d channel(s) (%d enabled)", len(reg.Channels), enabledChannels)
+	}
+	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s), %d mcp server(s), %s\n",
+		len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers), chCountLabel)
 
 	diags := reg.Validate()
+	if userEnvErr != nil {
+		diags = append(diags, config.Diagnostic{
+			Severity: "error",
+			File:     session.UserEnvPath(userDir),
+			Message:  fmt.Sprintf("user env file for %q is invalid: %v", base.User, userEnvErr),
+		})
+	}
+	if len(reg.Channels) > 0 && enabledChannels == 0 {
+		diags = append(diags, config.Diagnostic{
+			Severity: "warning",
+			Message:  fmt.Sprintf("all %d channel(s) in ./channels/ have enabled: false (`weft serve` requires at least one enabled channel or --channel <name>)", len(reg.Channels)),
+		})
+	}
+	if listenEnv := strings.TrimSpace(os.Getenv("WEFT_LISTEN")); listenEnv != "" {
+		if lerr := validateListenAddr(listenEnv); lerr != nil {
+			diags = append(diags, config.Diagnostic{
+				Severity: "error",
+				Message:  fmt.Sprintf("invalid WEFT_LISTEN %q: %v", listenEnv, lerr),
+			})
+		}
+	}
 	if isoMode == sandbox.ModeStrict && !isoStatus.UIDActive {
 		diags = append(diags, config.Diagnostic{
 			Severity: "error",
@@ -180,12 +239,11 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 	return nil
 }
 
-func (a *App) cmdModels(base commonFlags, args []string) error {
+func (a *App) cmdModels(_ commonFlags, args []string) error {
 	fs := flag.NewFlagSet("models", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	base.bindBase(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(a.Stderr, "Usage: weft models [show <name>]\n\nList configured models in ./models/ or inspect a single model.")
+		fmt.Fprintln(a.Stderr, "Usage: weft models [list | show <name>]\n\nList configured models in ./models/ or inspect a single model.")
 		fs.PrintDefaults()
 	}
 	if err := parseFlags(fs, args); err != nil {
@@ -194,29 +252,43 @@ func (a *App) cmdModels(base commonFlags, args []string) error {
 		}
 		return err
 	}
+	action := "list"
+	var posArgs []string
+	if fs.NArg() > 0 {
+		action = fs.Arg(0)
+		var helped bool
+		var err error
+		posArgs, helped, err = a.parseActionArgs("models "+action, fs.Args()[1:], nil, fs.Usage)
+		if err != nil {
+			return err
+		}
+		if helped {
+			return nil
+		}
+	}
 	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
 
-	if fs.NArg() > 0 {
-		switch fs.Arg(0) {
-		case "list":
-			// fall through to listing
-		case "show":
-			if fs.NArg() < 2 {
-				return errors.New("usage: weft models show <name>")
-			}
-			name := fs.Arg(1)
-			m, ok := reg.Models[name]
-			if !ok {
-				return fmt.Errorf("model %q not found", name)
-			}
-			a.printModelDetail(m)
-			return nil
-		default:
-			return fmt.Errorf("unknown models action %q (expected list|show <name>)", fs.Arg(0))
+	switch action {
+	case "list":
+		if len(posArgs) > 0 {
+			return fmt.Errorf("unexpected argument %q for `weft models list`", posArgs[0])
 		}
+	case "show":
+		if len(posArgs) != 1 {
+			return errors.New("usage: weft models show <name>")
+		}
+		name := posArgs[0]
+		m, ok := reg.Models[name]
+		if !ok {
+			return fmt.Errorf("model %q not found", name)
+		}
+		a.printModelDetail(m)
+		return nil
+	default:
+		return fmt.Errorf("unknown models action %q (expected list|show <name>)", action)
 	}
 
 	names := reg.ModelNames()
@@ -250,7 +322,7 @@ func (a *App) printModelDetail(m *config.ModelConfig) {
 	fmt.Fprintf(a.Stdout, "Default:        %v\n", m.Default)
 	fmt.Fprintf(a.Stdout, "Source:         %s\n", m.SourcePath)
 	fmt.Fprintf(a.Stdout, "Provider:       %s\n", m.Provider)
-	fmt.Fprintf(a.Stdout, "URL:            %s\n", m.EffectiveURL())
+	fmt.Fprintf(a.Stdout, "URL:            %s\n", config.RedactURL(m.EffectiveURL()))
 	fmt.Fprintf(a.Stdout, "Model ID:       %s\n", m.EffectiveModelID())
 	fmt.Fprintf(a.Stdout, "API Key:        %s\n", m.MaskedAPIKey())
 	fmt.Fprintf(a.Stdout, "Capabilities:   vision=%v tools=%v streaming=%v\n", m.Vision, m.Tools, m.Streaming)
@@ -289,12 +361,11 @@ func (a *App) printModelDetail(m *config.ModelConfig) {
 	}
 }
 
-func (a *App) cmdAgents(base commonFlags, args []string) error {
+func (a *App) cmdAgents(_ commonFlags, args []string) error {
 	fs := flag.NewFlagSet("agents", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	base.bindBase(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(a.Stderr, "Usage: weft agents [show <name>]\n\nList configured agents in ./agents/ or inspect a single agent.")
+		fmt.Fprintln(a.Stderr, "Usage: weft agents [list | show <name>]\n\nList configured agents in ./agents/ or inspect a single agent.")
 		fs.PrintDefaults()
 	}
 	if err := parseFlags(fs, args); err != nil {
@@ -303,53 +374,67 @@ func (a *App) cmdAgents(base commonFlags, args []string) error {
 		}
 		return err
 	}
+	action := "list"
+	var posArgs []string
+	if fs.NArg() > 0 {
+		action = fs.Arg(0)
+		var helped bool
+		var err error
+		posArgs, helped, err = a.parseActionArgs("agents "+action, fs.Args()[1:], nil, fs.Usage)
+		if err != nil {
+			return err
+		}
+		if helped {
+			return nil
+		}
+	}
 	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
-	if fs.NArg() > 0 {
-		switch fs.Arg(0) {
-		case "list":
-			// fall through
-		case "show":
-			if fs.NArg() < 2 {
-				return errors.New("usage: weft agents show <name>")
-			}
-			ag, ok := reg.Agents[fs.Arg(1)]
-			if !ok {
-				return fmt.Errorf("agent %q not found", fs.Arg(1))
-			}
-			modelDisplay := ag.Model
-			if modelDisplay == "" {
-				if def := reg.DefaultModelName(); def != "" {
-					modelDisplay = def + " (inherits default)"
-				} else {
-					modelDisplay = "(inherits default)"
-				}
-			}
-			fmt.Fprintf(a.Stdout, "Name:        %s\n", ag.Name)
-			fmt.Fprintf(a.Stdout, "Default:     %v\n", ag.Default)
-			fmt.Fprintf(a.Stdout, "Source:      %s\n", ag.SourcePath)
-			fmt.Fprintf(a.Stdout, "Description: %s\n", ag.Description)
-			fmt.Fprintf(a.Stdout, "Model:       %s\n", modelDisplay)
-			if ag.Thinking != nil && ag.Thinking.Explicit {
-				fmt.Fprintf(a.Stdout, "Thinking:    %s\n", ag.Thinking.Label())
-			}
-			if ag.Temperature != nil {
-				fmt.Fprintf(a.Stdout, "Temperature: %g\n", *ag.Temperature)
-			}
-			fmt.Fprintf(a.Stdout, "Max Turns:   %d\n", ag.EffectiveMaxTurns())
-			fmt.Fprintf(a.Stdout, "Tools:       %v (disallowed: %v)\n", ag.Tools, ag.DisallowedTools)
-			fmt.Fprintf(a.Stdout, "Skills:      %v\n", ag.Skills)
-			fmt.Fprintf(a.Stdout, "MCP Servers: %s\n", formatMCPServersField(ag.MCPServers))
-			fmt.Fprintf(a.Stdout, "Subagents:   %v\n", ag.Subagents)
-			if ag.SystemPrompt != "" {
-				fmt.Fprintf(a.Stdout, "\nPrompt:\n%s\n", ag.SystemPrompt)
-			}
-			return nil
-		default:
-			return fmt.Errorf("unknown agents action %q (expected list|show <name>)", fs.Arg(0))
+	switch action {
+	case "list":
+		if len(posArgs) > 0 {
+			return fmt.Errorf("unexpected argument %q for `weft agents list`", posArgs[0])
 		}
+	case "show":
+		if len(posArgs) != 1 {
+			return errors.New("usage: weft agents show <name>")
+		}
+		ag, ok := reg.Agents[posArgs[0]]
+		if !ok {
+			return fmt.Errorf("agent %q not found", posArgs[0])
+		}
+		modelDisplay := ag.Model
+		if modelDisplay == "" {
+			if def := reg.DefaultModelName(); def != "" {
+				modelDisplay = def + " (inherits default)"
+			} else {
+				modelDisplay = "(inherits default)"
+			}
+		}
+		fmt.Fprintf(a.Stdout, "Name:        %s\n", ag.Name)
+		fmt.Fprintf(a.Stdout, "Default:     %v\n", ag.Default)
+		fmt.Fprintf(a.Stdout, "Source:      %s\n", ag.SourcePath)
+		fmt.Fprintf(a.Stdout, "Description: %s\n", ag.Description)
+		fmt.Fprintf(a.Stdout, "Model:       %s\n", modelDisplay)
+		if ag.Thinking != nil && ag.Thinking.Explicit {
+			fmt.Fprintf(a.Stdout, "Thinking:    %s\n", ag.Thinking.Label())
+		}
+		if ag.Temperature != nil {
+			fmt.Fprintf(a.Stdout, "Temperature: %g\n", *ag.Temperature)
+		}
+		fmt.Fprintf(a.Stdout, "Max Turns:   %d\n", ag.EffectiveMaxTurns())
+		fmt.Fprintf(a.Stdout, "Tools:       %v (disallowed: %v)\n", ag.Tools, ag.DisallowedTools)
+		fmt.Fprintf(a.Stdout, "Skills:      %v\n", ag.Skills)
+		fmt.Fprintf(a.Stdout, "MCP Servers: %s\n", formatMCPServersField(ag.MCPServers))
+		fmt.Fprintf(a.Stdout, "Subagents:   %v\n", ag.Subagents)
+		if ag.SystemPrompt != "" {
+			fmt.Fprintf(a.Stdout, "\nPrompt:\n%s\n", ag.SystemPrompt)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown agents action %q (expected list|show <name>)", action)
 	}
 
 	names := reg.AgentNames()
@@ -386,12 +471,11 @@ func (a *App) cmdAgents(base commonFlags, args []string) error {
 	return nil
 }
 
-func (a *App) cmdSkills(base commonFlags, args []string) error {
+func (a *App) cmdSkills(_ commonFlags, args []string) error {
 	fs := flag.NewFlagSet("skills", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	base.bindBase(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(a.Stderr, "Usage: weft skills [show <name>]\n\nList configured skills in ./skills/ or inspect a single skill.")
+		fmt.Fprintln(a.Stderr, "Usage: weft skills [list | show <name>]\n\nList configured skills in ./skills/ or inspect a single skill.")
 		fs.PrintDefaults()
 	}
 	if err := parseFlags(fs, args); err != nil {
@@ -400,47 +484,58 @@ func (a *App) cmdSkills(base commonFlags, args []string) error {
 		}
 		return err
 	}
+	action := "list"
+	var posArgs []string
+	if fs.NArg() > 0 {
+		action = fs.Arg(0)
+		var helped bool
+		var err error
+		posArgs, helped, err = a.parseActionArgs("skills "+action, fs.Args()[1:], nil, fs.Usage)
+		if err != nil {
+			return err
+		}
+		if helped {
+			return nil
+		}
+	}
 	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
-	if fs.NArg() > 0 {
-		switch fs.Arg(0) {
-		case "list":
-			// fall through
-		case "show":
-			if fs.NArg() < 2 {
-				return errors.New("usage: weft skills show <name>")
-			}
-			sk, ok := reg.Skills[fs.Arg(1)]
-			if !ok {
-				return fmt.Errorf("skill %q not found", fs.Arg(1))
-			}
-			fmt.Fprintf(a.Stdout, "Name:        %s\n", sk.Name)
-			fmt.Fprintf(a.Stdout, "Description: %s\n", sk.Description)
-			fmt.Fprintf(a.Stdout, "Directory:   %s\n", sk.BaseDir)
-			if len(sk.Files) > 0 {
-				fmt.Fprintf(a.Stdout, "Files:       %s\n", strings.Join(sk.Files, ", "))
-			}
-			if len(sk.UserEnv) > 0 {
-				fmt.Fprintln(a.Stdout, "User Env:")
-				for _, spec := range sk.UserEnv {
-					req := "required"
-					if !spec.Required {
-						req = "optional"
-					}
-					if spec.Hint != "" {
-						fmt.Fprintf(a.Stdout, "  %s (%s): %s\n", spec.Name, req, spec.Hint)
-					} else {
-						fmt.Fprintf(a.Stdout, "  %s (%s)\n", spec.Name, req)
-					}
+	switch action {
+	case "list":
+		if len(posArgs) > 0 {
+			return fmt.Errorf("unexpected argument %q for `weft skills list`", posArgs[0])
+		}
+	case "show":
+		if len(posArgs) != 1 {
+			return errors.New("usage: weft skills show <name>")
+		}
+		sk, ok := reg.Skills[posArgs[0]]
+		if !ok {
+			return fmt.Errorf("skill %q not found", posArgs[0])
+		}
+		fmt.Fprintf(a.Stdout, "Name:        %s\n", sk.Name)
+		fmt.Fprintf(a.Stdout, "Description: %s\n", sk.Description)
+		fmt.Fprintf(a.Stdout, "Directory:   %s\n", sk.BaseDir)
+		if len(sk.Files) > 0 {
+			fmt.Fprintf(a.Stdout, "Files:       %s\n", strings.Join(sk.Files, ", "))
+		}
+		if len(sk.UserEnv) > 0 {
+			fmt.Fprintln(a.Stdout, "User Env:")
+			for _, spec := range sk.UserEnv {
+				attrs := formatUserEnvSpecAttrs(spec)
+				if spec.Hint != "" {
+					fmt.Fprintf(a.Stdout, "  %s (%s): %s\n", spec.Name, attrs, spec.Hint)
+				} else {
+					fmt.Fprintf(a.Stdout, "  %s (%s)\n", spec.Name, attrs)
 				}
 			}
-			fmt.Fprintf(a.Stdout, "\n%s\n", sk.Body)
-			return nil
-		default:
-			return fmt.Errorf("unknown skills action %q (expected list|show <name>)", fs.Arg(0))
 		}
+		fmt.Fprintf(a.Stdout, "\n%s\n", sk.Body)
+		return nil
+	default:
+		return fmt.Errorf("unknown skills action %q (expected list|show <name>)", action)
 	}
 
 	names := reg.SkillNames()
@@ -476,18 +571,31 @@ func (a *App) cmdMCP(ctx context.Context, base commonFlags, args []string) error
 		}
 		return err
 	}
+	action := "list"
+	var posArgs []string
+	if fs.NArg() > 0 {
+		action = fs.Arg(0)
+		var helped bool
+		var err error
+		posArgs, helped, err = a.parseActionArgs("mcp "+action, fs.Args()[1:], base.bindBase, fs.Usage)
+		if err != nil {
+			return err
+		}
+		if helped {
+			return nil
+		}
+	}
+
 	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
 
-	action := "list"
-	if fs.NArg() > 0 {
-		action = fs.Arg(0)
-	}
-
 	switch action {
 	case "list":
+		if len(posArgs) > 0 {
+			return fmt.Errorf("unexpected argument %q for `weft mcp list`", posArgs[0])
+		}
 		names := reg.MCPServerNames()
 		if len(names) == 0 {
 			fmt.Fprintln(a.Stdout, "No MCP servers found in ./mcp_servers/. Add ./mcp_servers/<name>.md to configure one.")
@@ -510,23 +618,23 @@ func (a *App) cmdMCP(ctx context.Context, base commonFlags, args []string) error
 		return nil
 
 	case "show":
-		if fs.NArg() < 2 {
+		if len(posArgs) != 1 {
 			return errors.New("usage: weft mcp show <name>")
 		}
-		srv, ok := reg.MCPServers[fs.Arg(1)]
+		srv, ok := reg.MCPServers[posArgs[0]]
 		if !ok {
-			return fmt.Errorf("mcp server %q not found", fs.Arg(1))
+			return fmt.Errorf("mcp server %q not found", posArgs[0])
 		}
 		a.printMCPServerDetail(srv)
 		return nil
 
 	case "tools", "test", "inspect":
-		if fs.NArg() < 2 {
+		if len(posArgs) != 1 {
 			return fmt.Errorf("usage: weft mcp %s <name>", action)
 		}
-		srv, ok := reg.MCPServers[fs.Arg(1)]
+		srv, ok := reg.MCPServers[posArgs[0]]
 		if !ok {
-			return fmt.Errorf("mcp server %q not found", fs.Arg(1))
+			return fmt.Errorf("mcp server %q not found", posArgs[0])
 		}
 		if !srv.Enabled {
 			fmt.Fprintf(a.Stderr, "Note: MCP server %q has enabled: false; connecting for inspection only.\n", srv.Name)
@@ -624,12 +732,24 @@ func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
 	fmt.Fprintf(a.Stdout, "Timeout:     %s\n", srv.EffectiveTimeout())
 	switch srv.Transport {
 	case config.MCPTransportStdio:
-		fmt.Fprintf(a.Stdout, "Command:     %s\n", srv.Command)
-		if args := srv.DisplayArgs(); len(args) > 0 {
-			fmt.Fprintf(a.Stdout, "Args:        %v\n", args)
+		cmdDisplay := redactTemplateDefaults(srv.DisplayCommand())
+		if srv.HasUserEnvPlaceholder(srv.RawCommand) {
+			cmdDisplay += " (per-user)"
 		}
-		if srv.WorkDir != "" {
+		fmt.Fprintf(a.Stdout, "Command:     %s\n", cmdDisplay)
+		if args := srv.DisplayArgs(); len(args) > 0 {
+			safeArgs := make([]string, len(args))
+			for i, arg := range args {
+				safeArgs[i] = redactTemplateDefaults(arg)
+			}
+			fmt.Fprintf(a.Stdout, "Args:        %v\n", safeArgs)
+		}
+		if srv.RawWorkDir != "" && srv.HasUserEnvPlaceholder(srv.RawWorkDir) {
+			fmt.Fprintf(a.Stdout, "WorkDir:     %s (per-user)\n", redactTemplateDefaults(srv.RawWorkDir))
+		} else if srv.WorkDir != "" {
 			fmt.Fprintf(a.Stdout, "WorkDir:     %s\n", srv.WorkDir)
+		} else if srv.RawWorkDir != "" {
+			fmt.Fprintf(a.Stdout, "WorkDir:     %s\n", redactTemplateDefaults(srv.RawWorkDir))
 		}
 		if len(srv.Env) > 0 {
 			keys := make([]string, 0, len(srv.Env))
@@ -643,7 +763,7 @@ func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
 			}
 		}
 	default:
-		fmt.Fprintf(a.Stdout, "URL:         %s\n", srv.DisplayURL())
+		fmt.Fprintf(a.Stdout, "URL:         %s\n", redactTemplateDefaults(srv.DisplayURL()))
 		if len(srv.Headers) > 0 {
 			keys := make([]string, 0, len(srv.Headers))
 			for k := range srv.Headers {
@@ -659,14 +779,11 @@ func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
 	if len(srv.UserEnv) > 0 {
 		fmt.Fprintln(a.Stdout, "User Env:")
 		for _, spec := range srv.UserEnv {
-			req := "required"
-			if !spec.Required {
-				req = "optional"
-			}
+			attrs := formatUserEnvSpecAttrs(spec)
 			if spec.Hint != "" {
-				fmt.Fprintf(a.Stdout, "  %s (%s): %s\n", spec.Name, req, spec.Hint)
+				fmt.Fprintf(a.Stdout, "  %s (%s): %s\n", spec.Name, attrs, spec.Hint)
 			} else {
-				fmt.Fprintf(a.Stdout, "  %s (%s)\n", spec.Name, req)
+				fmt.Fprintf(a.Stdout, "  %s (%s)\n", spec.Name, attrs)
 			}
 		}
 	}
@@ -683,7 +800,7 @@ func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
 
 func maskMCPKV(srv *config.MCPServerConfig, key, raw, expanded string) string {
 	if srv != nil && srv.HasUserEnvPlaceholder(raw) {
-		return raw + " (per-user)"
+		return redactTemplateDefaults(raw) + " (per-user)"
 	}
 	var missing []string
 	if srv != nil {
@@ -695,9 +812,11 @@ func maskMCPKV(srv *config.MCPServerConfig, key, raw, expanded string) string {
 func (a *App) cmdEnv(base commonFlags, args []string) error {
 	fs := flag.NewFlagSet("env", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	base.bindBase(fs)
+	base.bindUser(fs)
+	var fromStdin bool
+	fs.BoolVar(&fromStdin, "stdin", false, "Read variable value from stdin (for `set`, avoids shell history exposure)")
 	fs.Usage = func() {
-		fmt.Fprintln(a.Stderr, "Usage: weft env [flags] [list | set <KEY> <VALUE> | unset <KEY>]\n\nList, save, or remove per-user environment variables stored in ./data/users/<user>/env.json.")
+		fmt.Fprintln(a.Stderr, "Usage: weft env [flags] [list | status | set <KEY> [VALUE] | unset <KEY>]\n\nList, save, or remove per-user environment variables stored in ./data/users/<user>/env.json.\nFor `set`, omit VALUE on a TTY for a hidden prompt, or pipe via stdin / pass --stdin.")
 		fs.PrintDefaults()
 	}
 	if err := parseFlags(fs, args); err != nil {
@@ -706,73 +825,152 @@ func (a *App) cmdEnv(base commonFlags, args []string) error {
 		}
 		return err
 	}
+
+	action := "list"
+	var posArgs []string
+	if fs.NArg() > 0 {
+		action = strings.ToLower(fs.Arg(0))
+		rem := fs.Args()[1:]
+		var (
+			helped bool
+			err    error
+		)
+		if action == "set" {
+			posArgs, helped, err = a.parseEnvSetArgs(rem, &base, &fromStdin, fs.Usage)
+		} else {
+			posArgs, helped, err = a.parseActionArgs("env "+action, rem, func(subFS *flag.FlagSet) {
+				base.bindUser(subFS)
+				subFS.BoolVar(&fromStdin, "stdin", fromStdin, "Read variable value from stdin (for `set`)")
+			}, fs.Usage)
+		}
+		if err != nil {
+			return err
+		}
+		if helped {
+			return nil
+		}
+	}
+
 	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
-	uctx, err := session.ResolveUserContext(reg.RootDir, base.User)
-	if err != nil {
+	if strings.TrimSpace(base.User) == "" {
+		base.User = session.DefaultUser
+	}
+	if err := session.ValidateUser(base.User); err != nil {
 		return err
 	}
+	userDir := filepath.Join(session.UsersRoot(reg.RootDir), base.User)
 
-	action := "list"
-	if fs.NArg() > 0 {
-		action = strings.ToLower(fs.Arg(0))
-	}
 	switch action {
-	case "list":
-		userEnv, err := session.LoadUserEnv(uctx.UserDir)
+	case "list", "status":
+		if len(posArgs) > 0 {
+			return fmt.Errorf("unexpected argument %q for `weft env %s`", posArgs[0], action)
+		}
+		userEnv, err := session.LoadUserEnv(userDir)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(a.Stdout, agent.FormatUserEnvReport(reg, nil, userEnv, uctx.User))
+		a.renderUserEnvTable(reg, nil, userEnv, base.User, true)
 		return nil
 
 	case "set":
-		if fs.NArg() < 2 {
-			return errors.New("usage: weft env set <KEY> <VALUE>")
+		if len(posArgs) == 0 {
+			return errors.New("usage: weft env set <KEY> [VALUE] (or --stdin)")
 		}
 		var key, val string
-		if fs.NArg() == 2 {
-			key, val, err = session.ParseSetArgs(fs.Arg(1))
+		switch {
+		case fromStdin:
+			if len(posArgs) > 1 || strings.ContainsRune(posArgs[0], '=') {
+				return errors.New("cannot specify both a value argument and --stdin (usage: weft env set <KEY> --stdin)")
+			}
+			key = strings.TrimSpace(posArgs[0])
+			if err := dotenv.ValidateUserEnvKey(key); err != nil {
+				return err
+			}
+			val, err = readSecretFromStdin(a.Stdin)
 			if err != nil {
 				return err
 			}
-		} else {
-			key = fs.Arg(1)
-			val = strings.Join(fs.Args()[2:], " ")
+		case len(posArgs) == 1 && !strings.ContainsRune(posArgs[0], '='):
+			key = strings.TrimSpace(posArgs[0])
+			if err := dotenv.ValidateUserEnvKey(key); err != nil {
+				return err
+			}
+			if a.isStdinTTY() {
+				val, err = a.readSecretInteractive(fmt.Sprintf("Enter value for %s (user %s, input hidden): ", key, base.User))
+				if err != nil {
+					return err
+				}
+			} else {
+				val, err = readSecretFromStdin(a.Stdin)
+				if err != nil {
+					return err
+				}
+				if val == "" {
+					return fmt.Errorf("usage: weft env set %s <VALUE> (or pipe value via stdin / run interactively to enter securely)", key)
+				}
+			}
+		case len(posArgs) == 1:
+			rawKey, rawVal, _ := strings.Cut(posArgs[0], "=")
+			key = strings.TrimSpace(rawKey)
+			val = strings.TrimSpace(rawVal)
+			if err := dotenv.ValidateUserEnvKey(key); err != nil {
+				if strings.ContainsAny(key, ":/\\-") {
+					return errors.New("invalid environment variable name (expected [A-Za-z_][A-Za-z0-9_]*; usage: weft env set <KEY> [VALUE])")
+				}
+				return err
+			}
+		default:
+			key = strings.TrimSpace(posArgs[0])
+			val = strings.Join(posArgs[1:], " ")
+			if err := dotenv.ValidateUserEnvKey(key); err != nil {
+				return err
+			}
 		}
-		if err := session.SetUserEnv(uctx.UserDir, key, val); err != nil {
+
+		if err := session.SetUserEnv(userDir, key, val); err != nil {
 			return err
 		}
-		fmt.Fprintf(a.Stdout, "Saved user environment variable %s (%s) for user %s\n", key, session.MaskEnvValue(val), uctx.User)
+		fmt.Fprintf(a.Stdout, "Saved user environment variable %s (%s) for user %s\n", key, session.MaskEnvValue(val), base.User)
+		declared := agent.CollectDeclaredUserEnv(reg, nil)
+		isDeclared := false
+		for _, item := range declared {
+			if item.Spec.Name == key {
+				isDeclared = true
+				break
+			}
+		}
+		if !isDeclared {
+			fmt.Fprintf(a.Stderr, "Note: %s is not declared in any skill or MCP server user_env (it will still be passed to user bash commands).\n", key)
+		}
 		return nil
 
 	case "unset", "delete", "rm":
-		if fs.NArg() < 2 {
+		if len(posArgs) != 1 {
 			return errors.New("usage: weft env unset <KEY>")
 		}
-		key := fs.Arg(1)
-		existed, err := session.UnsetUserEnv(uctx.UserDir, key)
+		key := posArgs[0]
+		existed, err := session.UnsetUserEnv(userDir, key)
 		if err != nil {
 			return err
 		}
 		if !existed {
-			fmt.Fprintf(a.Stdout, "User environment variable %s is not set for user %s.\n", key, uctx.User)
+			fmt.Fprintf(a.Stdout, "User environment variable %s is not set for user %s.\n", key, base.User)
 			return nil
 		}
-		fmt.Fprintf(a.Stdout, "Removed user environment variable %s for user %s.\n", key, uctx.User)
+		fmt.Fprintf(a.Stdout, "Removed user environment variable %s for user %s.\n", key, base.User)
 		return nil
 
 	default:
-		return fmt.Errorf("unknown env action %q (expected list|set|unset)", action)
+		return fmt.Errorf("unknown env action %q (expected list|status|set|unset)", action)
 	}
 }
 
-func (a *App) cmdChannels(base commonFlags, args []string) error {
+func (a *App) cmdChannels(_ commonFlags, args []string) error {
 	fs := flag.NewFlagSet("channels", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	base.bindBase(fs)
 	fs.Usage = func() {
 		fmt.Fprintln(a.Stderr, "Usage: weft channels [list | show <name>]\n\nList configured channels in ./channels/ or inspect a single channel definition.")
 		fs.PrintDefaults()
@@ -783,35 +981,53 @@ func (a *App) cmdChannels(base commonFlags, args []string) error {
 		}
 		return err
 	}
+	action := "list"
+	var posArgs []string
+	if fs.NArg() > 0 {
+		action = fs.Arg(0)
+		var helped bool
+		var err error
+		posArgs, helped, err = a.parseActionArgs("channels "+action, fs.Args()[1:], nil, fs.Usage)
+		if err != nil {
+			return err
+		}
+		if helped {
+			return nil
+		}
+	}
 	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
 
-	action := "list"
-	if fs.NArg() > 0 {
-		action = fs.Arg(0)
-	}
 	switch action {
 	case "list":
+		if len(posArgs) > 0 {
+			return fmt.Errorf("unexpected argument %q for `weft channels list`", posArgs[0])
+		}
 		names := reg.ChannelNames()
 		if len(names) == 0 {
 			fmt.Fprintln(a.Stdout, "No channels found in ./channels/. Add ./channels/<name>.md to configure one.")
 			return nil
 		}
+		defAgent := reg.DefaultAgentName()
 		rows := make([][]string, 0, len(names))
 		for _, n := range names {
 			ch := reg.Channels[n]
 			agentLabel := ch.EffectiveAgent()
 			if agentLabel == "" {
-				agentLabel = "(default)"
+				if defAgent != "" {
+					agentLabel = defAgent + " (default)"
+				} else {
+					agentLabel = "(default)"
+				}
 			}
 			rows = append(rows, []string{
 				ch.Name,
 				ch.Type,
 				fmt.Sprintf("%v", ch.Enabled),
 				agentLabel,
-				ch.EffectiveApproval(false),
+				formatChannelApproval(ch),
 				ch.TargetSummary(),
 				config.RelDisplayPath(reg.RootDir, ch.SourcePath),
 			})
@@ -820,14 +1036,14 @@ func (a *App) cmdChannels(base commonFlags, args []string) error {
 		return nil
 
 	case "show":
-		if fs.NArg() < 2 {
+		if len(posArgs) != 1 {
 			return errors.New("usage: weft channels show <name>")
 		}
-		ch, ok := reg.Channels[fs.Arg(1)]
+		ch, ok := reg.Channels[posArgs[0]]
 		if !ok {
-			return fmt.Errorf("channel %q not found", fs.Arg(1))
+			return fmt.Errorf("channel %q not found", posArgs[0])
 		}
-		a.printChannelDetail(reg.RootDir, ch)
+		a.printChannelDetail(reg, ch)
 		return nil
 
 	default:
@@ -835,7 +1051,25 @@ func (a *App) cmdChannels(base commonFlags, args []string) error {
 	}
 }
 
-func (a *App) printChannelDetail(rootDir string, ch *config.ChannelConfig) {
+func formatChannelApproval(ch *config.ChannelConfig) string {
+	dm := ch.EffectiveApproval(false)
+	grp := ch.EffectiveApproval(true)
+	if dm == grp {
+		return dm
+	}
+	return dm + "/" + grp
+}
+
+func (a *App) printChannelDetail(reg *config.Registry, ch *config.ChannelConfig) {
+	rootDir := reg.RootDir
+	agentDisplay := ch.EffectiveAgent()
+	if agentDisplay == "" {
+		if def := reg.DefaultAgentName(); def != "" {
+			agentDisplay = def + " (inherits default)"
+		} else {
+			agentDisplay = "(inherits default)"
+		}
+	}
 	fmt.Fprintf(a.Stdout, "Name:          %s\n", ch.Name)
 	fmt.Fprintf(a.Stdout, "Enabled:       %v\n", ch.Enabled)
 	fmt.Fprintf(a.Stdout, "Type:          %s\n", ch.Type)
@@ -846,7 +1080,7 @@ func (a *App) printChannelDetail(rootDir string, ch *config.ChannelConfig) {
 	if ch.Description != "" {
 		fmt.Fprintf(a.Stdout, "Description:   %s\n", ch.Description)
 	}
-	fmt.Fprintf(a.Stdout, "Agent:         %s\n", emptyOrDefault(ch.EffectiveAgent(), "(default)"))
+	fmt.Fprintf(a.Stdout, "Agent:         %s\n", agentDisplay)
 	fmt.Fprintf(a.Stdout, "Approval:      dm=%s group=%s (timeout=%s)\n", ch.EffectiveApproval(false), ch.EffectiveApproval(true), ch.EffectiveApprovalTimeout())
 	fmt.Fprintf(a.Stdout, "Group Policy:  %s (session_scope=%s)\n", ch.EffectiveGroupPolicy(), ch.EffectiveSessionScope())
 	fmt.Fprintf(a.Stdout, "Streaming:     %v\n", ch.Streaming)
@@ -861,14 +1095,23 @@ func (a *App) printChannelDetail(rootDir string, ch *config.ChannelConfig) {
 	}
 	switch ch.Type {
 	case config.ChannelTypeFeishu:
-		fmt.Fprintf(a.Stdout, "Mode:          %s (domain=%s)\n", ch.EffectiveMode(), ch.EffectiveFeishuBaseURL())
+		fmt.Fprintf(a.Stdout, "Mode:          %s (domain=%s)\n", ch.EffectiveMode(), config.RedactURL(ch.EffectiveFeishuBaseURL()))
 		fmt.Fprintf(a.Stdout, "App ID:        %s\n", maskSensitiveKV("app_id", ch.RawAppID, ch.AppID, ch.MissingEnvVars))
 		fmt.Fprintf(a.Stdout, "App Secret:    %s\n", maskSensitiveKV("app_secret", ch.RawAppSecret, ch.AppSecret, ch.MissingEnvVars))
 		if ch.EffectiveMode() == config.ChannelModeWebhook {
 			fmt.Fprintf(a.Stdout, "Webhook Path:  %s\n", ch.EffectiveWebhookPath())
+			fmt.Fprintf(a.Stdout, "Verify Token:  %s\n", maskSensitiveKV("verify_token", ch.RawVerifyToken, ch.VerifyToken, ch.MissingEnvVars))
+			fmt.Fprintf(a.Stdout, "Encrypt Key:   %s\n", maskSensitiveKV("encrypt_key", ch.RawEncryptKey, ch.EncryptKey, ch.MissingEnvVars))
+		} else {
+			if ch.RawVerifyToken != "" || ch.VerifyToken != "" {
+				fmt.Fprintf(a.Stdout, "Verify Token:  %s\n", maskSensitiveKV("verify_token", ch.RawVerifyToken, ch.VerifyToken, ch.MissingEnvVars))
+			}
+			if ch.RawEncryptKey != "" || ch.EncryptKey != "" {
+				fmt.Fprintf(a.Stdout, "Encrypt Key:   %s\n", maskSensitiveKV("encrypt_key", ch.RawEncryptKey, ch.EncryptKey, ch.MissingEnvVars))
+			}
 		}
 	case config.ChannelTypeWeCom:
-		fmt.Fprintf(a.Stdout, "WS URL:        %s\n", ch.EffectiveWeComWSURL())
+		fmt.Fprintf(a.Stdout, "WS URL:        %s\n", config.RedactURL(ch.EffectiveWeComWSURL()))
 		fmt.Fprintf(a.Stdout, "Bot ID:        %s\n", maskSensitiveKV("bot_id", ch.RawBotID, ch.BotID, ch.MissingEnvVars))
 		fmt.Fprintf(a.Stdout, "Secret:        %s\n", maskSensitiveKV("secret", ch.RawSecret, ch.Secret, ch.MissingEnvVars))
 		if ch.WelcomeMessage != "" {
@@ -878,6 +1121,8 @@ func (a *App) printChannelDetail(rootDir string, ch *config.ChannelConfig) {
 		fmt.Fprintf(a.Stdout, "Path Prefix:   %s\n", ch.EffectivePathPrefix())
 		if ch.RawAuthToken != "" || ch.AuthToken != "" {
 			fmt.Fprintf(a.Stdout, "Auth Token:    %s\n", maskSensitiveKV("auth_token", ch.RawAuthToken, ch.AuthToken, ch.MissingEnvVars))
+		} else {
+			fmt.Fprintln(a.Stdout, "Auth Token:    (none — unauthenticated)")
 		}
 	}
 	if len(ch.MissingEnvVars) > 0 {
@@ -888,19 +1133,12 @@ func (a *App) printChannelDetail(rootDir string, ch *config.ChannelConfig) {
 	}
 }
 
-func emptyOrDefault(v, def string) string {
-	if strings.TrimSpace(v) == "" {
-		return def
-	}
-	return v
-}
-
 func (a *App) cmdServe(ctx context.Context, base commonFlags, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	base.bindBase(fs)
+	base.bindIsolation(fs)
 
-	listenAddr := os.Getenv("WEFT_LISTEN")
+	listenAddr := strings.TrimSpace(os.Getenv("WEFT_LISTEN"))
 	var onlyChannels stringSliceFlag
 	fs.StringVar(&listenAddr, "listen", listenAddr, "HTTP listen address for webhook/HTTP channels (env: WEFT_LISTEN, default :8080 when HTTP routes exist)")
 	fs.Var(&onlyChannels, "channel", "Run only the named channel from ./channels/ (repeatable)")
@@ -914,12 +1152,22 @@ func (a *App) cmdServe(ctx context.Context, base commonFlags, args []string) err
 		}
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q for `weft serve` (use --channel <name> to select channels)", fs.Arg(0))
+	}
+	listenAddr = strings.TrimSpace(listenAddr)
+	if listenAddr != "" {
+		if err := validateListenAddr(listenAddr); err != nil {
+			return fmt.Errorf("invalid --listen address %q: %w", listenAddr, err)
+		}
+	}
 
 	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
-	if diags := reg.Validate(); config.HasErrors(diags) {
+	diags := reg.Validate()
+	if config.HasErrors(diags) {
 		var msgs []string
 		for _, d := range diags {
 			if d.Severity == "error" {
@@ -936,11 +1184,21 @@ func (a *App) cmdServe(ctx context.Context, base commonFlags, args []string) err
 
 	var selected []*config.ChannelConfig
 	if len(onlyChannels) > 0 {
-		for _, name := range onlyChannels {
+		seen := make(map[string]bool, len(onlyChannels))
+		for _, rawName := range onlyChannels {
+			name := strings.TrimSpace(rawName)
+			if seen[name] {
+				continue
+			}
 			ch, ok := reg.Channels[name]
 			if !ok {
-				return fmt.Errorf("channel %q not found in ./channels/ (available: %s)", name, strings.Join(reg.ChannelNames(), ", "))
+				avail := reg.ChannelNames()
+				if len(avail) == 0 {
+					return fmt.Errorf("channel %q not found (no channels configured in ./channels/)", name)
+				}
+				return fmt.Errorf("channel %q not found in ./channels/ (available: %s)", name, strings.Join(avail, ", "))
 			}
+			seen[name] = true
 			selected = append(selected, ch)
 		}
 	} else {
@@ -955,20 +1213,39 @@ func (a *App) cmdServe(ctx context.Context, base commonFlags, args []string) err
 		return errors.New("no enabled channels found in ./channels/; add ./channels/<name>.md or pass --channel <name>")
 	}
 
+	logOut := &lockedWriter{w: a.Stderr}
+	for _, d := range diags {
+		if d.Severity != "error" {
+			fmt.Fprintf(logOut, "warning: %s\n", d.RelativeString(reg.RootDir))
+		}
+	}
+	if len(onlyChannels) > 0 {
+		for _, ch := range selected {
+			if !ch.Enabled {
+				fmt.Fprintf(logOut, "Note: channel %q has enabled: false; starting because --channel was specified.\n", ch.Name)
+			}
+		}
+	}
+
 	var (
 		drivers     []channel.Driver
 		httpDrivers []*httpchan.Driver
+		needsHTTP   = listenAddr != ""
 	)
 	for _, ch := range selected {
 		switch ch.Type {
 		case config.ChannelTypeFeishu:
 			drivers = append(drivers, feishu.New(ch, a.HTTPClient))
+			if ch.EffectiveMode() == config.ChannelModeWebhook {
+				needsHTTP = true
+			}
 		case config.ChannelTypeWeCom:
 			drivers = append(drivers, wecom.New(ch, a.HTTPClient))
 		case config.ChannelTypeHTTP:
 			hd := httpchan.New(ch)
 			drivers = append(drivers, hd)
 			httpDrivers = append(httpDrivers, hd)
+			needsHTTP = true
 		default:
 			return fmt.Errorf("unsupported channel type %q for channel %q", ch.Type, ch.Name)
 		}
@@ -981,7 +1258,7 @@ func (a *App) cmdServe(ctx context.Context, base commonFlags, args []string) err
 		IsolationMode: isoMode,
 		ListenAddr:    listenAddr,
 		Version:       a.version(),
-		Log:           a.Stderr,
+		Log:           logOut,
 	})
 	if err != nil {
 		return err
@@ -990,10 +1267,53 @@ func (a *App) cmdServe(ctx context.Context, base commonFlags, args []string) err
 		hd.AttachRuntime(rt)
 	}
 
+	isoStatus := sandbox.InspectStatus(reg.RootDir, session.DefaultUser, isoMode)
+	fmt.Fprintf(logOut, "weft %s serving %d channel(s) from %s\n", a.version(), len(drivers), reg.RootDir)
+	fmt.Fprintf(logOut, "  isolation: %s\n", formatIsolationStatus(isoStatus))
+	if needsHTTP {
+		effectiveListen := listenAddr
+		if effectiveListen == "" {
+			effectiveListen = ":8080"
+		}
+		fmt.Fprintf(logOut, "  http:      %s (healthz=/healthz)\n", effectiveListen)
+	}
+	for _, ch := range selected {
+		agentLabel := ch.EffectiveAgent()
+		modelLabel := ""
+		if ag, aerr := reg.ResolveAgent(agentLabel); aerr == nil && ag != nil {
+			agentLabel = ag.Name
+			if m, merr := reg.ResolveModel(ag); merr == nil && m != nil {
+				modelLabel = m.Name
+			}
+		}
+		if agentLabel == "" {
+			agentLabel = "default"
+		}
+		if modelLabel != "" {
+			agentLabel += "/" + modelLabel
+		}
+		fmt.Fprintf(logOut, "  channel:   %s (type=%s, agent=%s, approval=dm:%s/group:%s, target=%s)\n",
+			ch.Name, ch.Type, agentLabel, ch.EffectiveApproval(false), ch.EffectiveApproval(true), ch.TargetSummary())
+	}
+
 	runCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
 
-	fmt.Fprintf(a.Stderr, "weft %s serving %d channel(s) from %s (isolation=%s)\n", a.version(), len(drivers), reg.RootDir, isoMode)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-runCtx.Done():
+			// Release signal interception immediately so a second Ctrl+C / SIGTERM
+			// terminates the process if shutdown draining is wedged.
+			stopSig()
+			if ctx.Err() == nil {
+				fmt.Fprintln(logOut, "weft: received shutdown signal, draining active turns (press Ctrl+C again to force exit)...")
+			}
+		case <-done:
+		}
+	}()
+
 	return rt.Start(runCtx)
 }
 
@@ -1008,7 +1328,11 @@ func formatMCPServersField(list []string) string {
 }
 
 func maskSensitiveKV(key, raw, expanded string, missingVars []string) string {
+	if strings.TrimSpace(raw) == "" && strings.TrimSpace(expanded) == "" {
+		return "(not set)"
+	}
 	if strings.Contains(raw, "${") {
+		safeRaw := redactTemplateDefaults(raw)
 		unresolved := expanded == ""
 		for _, mv := range missingVars {
 			if strings.Contains(raw, "${"+mv+"}") || strings.Contains(raw, "${"+mv+":") || strings.Contains(raw, "${"+mv+"-") {
@@ -1017,23 +1341,418 @@ func maskSensitiveKV(key, raw, expanded string, missingVars []string) string {
 			}
 		}
 		if unresolved {
-			return raw + " (unresolved)"
+			return safeRaw + " (unresolved)"
 		}
-		return raw + " (resolved)"
+		return safeRaw + " (resolved)"
+	}
+	if strings.TrimSpace(expanded) == "" {
+		return "(not set)"
 	}
 	lowKey := strings.ToLower(key)
-	for _, needle := range []string{"token", "secret", "key", "password", "passwd", "auth", "cookie", "credential"} {
+	for _, needle := range []string{"token", "secret", "key", "password", "passwd", "auth", "cookie", "credential", "bearer", "private", "cert"} {
 		if strings.Contains(lowKey, needle) {
 			return "****"
 		}
 	}
 	trimmed := strings.TrimSpace(raw)
-	for _, prefix := range []string{"sk-", "AIza", "xai-", "gsk_", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "Bearer ", "Basic "} {
+	for _, prefix := range []string{"sk-", "AIza", "xai-", "gsk_", "ghp_", "gho_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "Bearer ", "Basic "} {
 		if strings.HasPrefix(trimmed, prefix) {
 			return "****"
 		}
 	}
 	return expanded
+}
+
+// redactTemplateDefaults masks inline fallback values inside ${VAR:-default} / ${VAR-default}
+// expressions and masks any hardcoded secret tokens embedded outside placeholders.
+func redactTemplateDefaults(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var out strings.Builder
+	var literal strings.Builder
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		if raw[i] != '$' {
+			out.WriteByte(raw[i])
+			literal.WriteByte(raw[i])
+			i++
+			continue
+		}
+		if i+1 < len(raw) && raw[i+1] == '$' {
+			out.WriteString("$$")
+			literal.WriteByte('$')
+			i += 2
+			continue
+		}
+		if i+1 < len(raw) && raw[i+1] == '{' {
+			end := strings.IndexByte(raw[i+2:], '}')
+			if end != -1 {
+				expr := raw[i+2 : i+2+end]
+				if idx := strings.IndexByte(expr, '-'); idx >= 0 {
+					prefixEnd := idx + 1
+					if expr[prefixEnd:] != "" {
+						out.WriteString("${" + expr[:prefixEnd] + "****}")
+					} else {
+						out.WriteString("${" + expr + "}")
+					}
+				} else {
+					out.WriteString("${" + expr + "}")
+				}
+				i += 2 + end + 1
+				continue
+			}
+		}
+		if i+1 < len(raw) && isASCIIIdentStart(raw[i+1]) {
+			j := i + 2
+			for j < len(raw) && isASCIIIdentPart(raw[j]) {
+				j++
+			}
+			out.WriteString(raw[i:j])
+			i = j
+			continue
+		}
+		out.WriteByte(raw[i])
+		literal.WriteByte(raw[i])
+		i++
+	}
+
+	lit := strings.TrimSpace(literal.String())
+	for _, prefix := range []string{"sk-", "AIza", "xai-", "gsk_", "ghp_", "gho_", "github_pat_", "glpat-", "xoxb-", "xoxp-"} {
+		if strings.Contains(lit, prefix) {
+			return "****"
+		}
+	}
+	for _, scheme := range []string{"Bearer ", "Basic "} {
+		if strings.HasPrefix(lit, scheme) && strings.TrimSpace(strings.TrimPrefix(lit, scheme)) != "" {
+			return "****"
+		}
+	}
+	return out.String()
+}
+
+func isASCIIIdentStart(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+func isASCIIIdentPart(c byte) bool {
+	return isASCIIIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.w == nil {
+		return len(p), nil
+	}
+	return l.w.Write(p)
+}
+
+func validateListenAddr(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("expected host:port (e.g. :8080 or 127.0.0.1:8080): %w", err)
+	}
+	if strings.TrimSpace(port) == "" {
+		return errors.New("port must not be empty (e.g. :8080)")
+	}
+	_ = host
+	return nil
+}
+
+func formatUserEnvSpecAttrs(spec config.UserEnvSpec) string {
+	req := "required"
+	if !spec.Required {
+		req = "optional"
+	}
+	if !spec.Secret {
+		return req + ", non-secret"
+	}
+	return req
+}
+
+type userEnvSummary struct {
+	declaredTotal   int
+	declaredSet     int
+	extraSet        int
+	missingRequired []string
+}
+
+func resolveUserEnvEntryStatus(
+	item agent.DeclaredUserEnv,
+	userEnv map[string]string,
+	bashPass map[string]string,
+	sysLookup func(string) (string, bool),
+) (status, valueCol string, isSet bool) {
+	if val, ok := userEnv[item.Spec.Name]; ok && val != "" {
+		preview := session.MaskEnvValue(val)
+		if !item.Spec.Secret {
+			preview = singleLineClean(val)
+		}
+		return "SET (user)", preview, true
+	}
+
+	hasSkillSrc, hasMCPSrc := false, false
+	for _, s := range item.Sources {
+		if strings.HasPrefix(s, "skill:") {
+			hasSkillSrc = true
+		} else if strings.HasPrefix(s, "mcp:") {
+			hasMCPSrc = true
+		}
+	}
+	inBashPass := bashPass != nil && bashPass[item.Spec.Name] != ""
+	inSysEnv := false
+	if sysLookup != nil {
+		if sv, ok := sysLookup(item.Spec.Name); ok && sv != "" {
+			inSysEnv = true
+		}
+	}
+
+	switch {
+	case hasSkillSrc && hasMCPSrc && inBashPass && inSysEnv:
+		return "SET (env fallback)", "(from env)", true
+	case hasSkillSrc && !hasMCPSrc && inBashPass:
+		return "SET (env fallback)", "(from env)", true
+	case hasMCPSrc && !hasSkillSrc && inSysEnv:
+		return "SET (env fallback)", "(from env)", true
+	case hasSkillSrc && hasMCPSrc && inSysEnv && !inBashPass:
+		return "SET (MCP fallback)", "(unset for bash)", false
+	default:
+		req := "required"
+		if !item.Spec.Required {
+			req = "optional"
+		}
+		return "NOT SET (" + req + ")", "-", false
+	}
+}
+
+func summarizeUserEnv(reg *config.Registry, ag *config.AgentConfig, userEnv map[string]string) userEnvSummary {
+	declared := agent.CollectDeclaredUserEnv(reg, ag)
+	declaredSet := make(map[string]bool, len(declared))
+	var (
+		sysLookup func(string) (string, bool)
+		bashPass  map[string]string
+	)
+	if reg != nil {
+		sysLookup = reg.EnvLookup()
+		if reg.RootDir != "" {
+			_, _, bashPass = sandbox.ResolveBashEnvPass(reg.RootDir)
+		}
+	}
+	var sum userEnvSummary
+	sum.declaredTotal = len(declared)
+	for _, item := range declared {
+		declaredSet[item.Spec.Name] = true
+		_, _, isSet := resolveUserEnvEntryStatus(item, userEnv, bashPass, sysLookup)
+		if isSet {
+			sum.declaredSet++
+		} else if item.Spec.Required {
+			sum.missingRequired = append(sum.missingRequired, item.Spec.Name)
+		}
+	}
+	for k, v := range userEnv {
+		if !declaredSet[k] && v != "" {
+			sum.extraSet++
+		}
+	}
+	return sum
+}
+
+func (a *App) renderUserEnvTable(reg *config.Registry, ag *config.AgentConfig, userEnv map[string]string, user string, isCLI bool) {
+	declared := agent.CollectDeclaredUserEnv(reg, ag)
+	declaredSet := make(map[string]bool, len(declared))
+	var (
+		sysLookup func(string) (string, bool)
+		bashPass  map[string]string
+	)
+	if reg != nil {
+		sysLookup = reg.EnvLookup()
+		if reg.RootDir != "" {
+			_, _, bashPass = sandbox.ResolveBashEnvPass(reg.RootDir)
+		}
+	}
+
+	if isCLI && reg != nil {
+		userDir := filepath.Join(session.UsersRoot(reg.RootDir), user)
+		fmt.Fprintf(a.Stdout, "User: %s (%s)\n", user, config.RelDisplayPath(reg.RootDir, session.UserEnvPath(userDir)))
+	} else {
+		fmt.Fprintf(a.Stdout, "User: %s\n", user)
+	}
+
+	var rows [][]string
+	for _, item := range declared {
+		declaredSet[item.Spec.Name] = true
+		status, valCol, _ := resolveUserEnvEntryStatus(item, userEnv, bashPass, sysLookup)
+		hint := singleLineClean(item.Spec.Hint)
+		if hint == "" {
+			hint = "-"
+		}
+		rows = append(rows, []string{
+			item.Spec.Name,
+			status,
+			valCol,
+			strings.Join(item.Sources, ", "),
+			hint,
+		})
+	}
+
+	var extraKeys []string
+	for k, v := range userEnv {
+		if !declaredSet[k] && v != "" {
+			extraKeys = append(extraKeys, k)
+		}
+	}
+	slices.Sort(extraKeys)
+	for _, k := range extraKeys {
+		rows = append(rows, []string{
+			k,
+			"SET (user)",
+			session.MaskEnvValue(userEnv[k]),
+			"(undeclared)",
+			"-",
+		})
+	}
+
+	if len(rows) == 0 {
+		fmt.Fprintf(a.Stdout, "No user environment variables declared or configured for %s.\n", user)
+	} else {
+		a.renderCLITable([]string{"NAME", "STATUS", "VALUE", "SOURCES", "HINT"}, rows)
+	}
+	if isCLI {
+		fmt.Fprintln(a.Stdout, "\nTip: run `weft env set <KEY>` (hidden prompt / stdin) to save, or `weft env unset <KEY>` to remove.")
+	} else {
+		fmt.Fprintln(a.Stdout, "\nTip: run `/set <KEY> <VALUE>` to save, or `/unset <KEY>` to remove.")
+	}
+}
+
+func singleLineClean(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.TrimSpace(s)
+}
+
+func (a *App) parseActionArgs(name string, rem []string, bind func(*flag.FlagSet), usage func()) ([]string, bool, error) {
+	var posArgs []string
+	for len(rem) > 0 {
+		subFS := flag.NewFlagSet(name, flag.ContinueOnError)
+		subFS.SetOutput(a.Stderr)
+		if bind != nil {
+			bind(subFS)
+		}
+		if err := subFS.Parse(rem); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				if usage != nil {
+					usage()
+				}
+				return nil, true, nil
+			}
+			return nil, false, err
+		}
+		if subFS.NArg() == 0 {
+			break
+		}
+		posArgs = append(posArgs, subFS.Arg(0))
+		rem = subFS.Args()[1:]
+	}
+	return posArgs, false, nil
+}
+
+// parseEnvSetArgs parses flags interspersed with `weft env set` positional arguments while
+// preserving values that start with '-' once <KEY> has been seen (unless matching known flags).
+func (a *App) parseEnvSetArgs(rem []string, base *commonFlags, fromStdin *bool, usage func()) ([]string, bool, error) {
+	var posArgs []string
+	verbatim := false
+	for i := 0; i < len(rem); i++ {
+		tok := rem[i]
+		if verbatim {
+			posArgs = append(posArgs, tok)
+			continue
+		}
+		if tok == "--" {
+			verbatim = true
+			continue
+		}
+		if tok == "-h" || tok == "--help" {
+			if usage != nil {
+				usage()
+			}
+			return nil, true, nil
+		}
+		if tok == "--stdin" {
+			*fromStdin = true
+			continue
+		}
+		if strings.HasPrefix(tok, "--stdin=") {
+			v := strings.ToLower(strings.TrimPrefix(tok, "--stdin="))
+			switch v {
+			case "true", "1":
+				*fromStdin = true
+			case "false", "0":
+				*fromStdin = false
+			default:
+				return nil, false, fmt.Errorf("invalid boolean value %q for --stdin", v)
+			}
+			continue
+		}
+		if tok == "-u" || tok == "--user" {
+			if i+1 >= len(rem) {
+				return nil, false, fmt.Errorf("flag needs an argument: %s", tok)
+			}
+			base.User = rem[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-u=") {
+			base.User = strings.TrimPrefix(tok, "-u=")
+			continue
+		}
+		if strings.HasPrefix(tok, "--user=") {
+			base.User = strings.TrimPrefix(tok, "--user=")
+			continue
+		}
+		if len(posArgs) == 0 && strings.HasPrefix(tok, "-") && tok != "-" {
+			return nil, false, fmt.Errorf("flag provided but not defined: %s", tok)
+		}
+		posArgs = append(posArgs, tok)
+	}
+	return posArgs, false, nil
+}
+
+const maxStdinSecretBytes = 64*1024 + 4
+
+func readSecretFromStdin(r io.Reader) (string, error) {
+	if r == nil {
+		return "", nil
+	}
+	b, err := io.ReadAll(io.LimitReader(r, maxStdinSecretBytes))
+	if err != nil {
+		return "", fmt.Errorf("read secret from stdin: %w", err)
+	}
+	return strings.TrimRight(string(b), "\r\n"), nil
+}
+
+func (a *App) readSecretInteractive(prompt string) (string, error) {
+	f, ok := a.Stdin.(*os.File)
+	if !ok || !term.IsTerminal(int(f.Fd())) {
+		return readSecretFromStdin(a.Stdin)
+	}
+	out := a.Stderr
+	if out == nil {
+		out = a.Stdout
+	}
+	fmt.Fprint(out, prompt)
+	b, err := term.ReadPassword(int(f.Fd()))
+	fmt.Fprintln(out)
+	if err != nil {
+		return "", fmt.Errorf("read secret: %w", err)
+	}
+	return strings.TrimRight(string(b), "\r\n"), nil
 }
 
 func truncateRunes(s string, maxChars int) string {
@@ -1069,7 +1788,7 @@ func formatRelativeTime(t time.Time) string {
 func (a *App) cmdSessions(base commonFlags, args []string) error {
 	fs := flag.NewFlagSet("sessions", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	base.bindBase(fs)
+	base.bindUser(fs)
 	var allUsers bool
 	fs.BoolVar(&allUsers, "all-users", false, "List sessions across all users")
 	fs.Usage = func() {
@@ -1082,38 +1801,28 @@ func (a *App) cmdSessions(base commonFlags, args []string) error {
 		}
 		return err
 	}
+	action := "list"
+	var posArgs []string
+	if fs.NArg() > 0 {
+		action = fs.Arg(0)
+		var helped bool
+		var err error
+		posArgs, helped, err = a.parseActionArgs("sessions "+action, fs.Args()[1:], func(subFS *flag.FlagSet) {
+			base.bindUser(subFS)
+			subFS.BoolVar(&allUsers, "all-users", allUsers, "List sessions across all users")
+		}, fs.Usage)
+		if err != nil {
+			return err
+		}
+		if helped {
+			return nil
+		}
+	}
 	reg, err := a.loadRootConfig()
 	if err != nil {
 		return err
 	}
 	store := session.NewStore(reg.RootDir)
-
-	action := "list"
-	var posArgs []string
-	if fs.NArg() > 0 {
-		action = fs.Arg(0)
-		// Allow flags after the action word too (e.g. `weft sessions list --all-users`,
-		// `weft sessions show <id> -u alice`).
-		subFS := flag.NewFlagSet("sessions "+action, flag.ContinueOnError)
-		subFS.SetOutput(a.Stderr)
-		base.bindBase(subFS)
-		subFS.BoolVar(&allUsers, "all-users", allUsers, "List sessions across all users")
-		rem := fs.Args()[1:]
-		for len(rem) > 0 {
-			if err := subFS.Parse(rem); err != nil {
-				if errors.Is(err, flag.ErrHelp) {
-					fs.Usage()
-					return nil
-				}
-				return err
-			}
-			if subFS.NArg() == 0 {
-				break
-			}
-			posArgs = append(posArgs, subFS.Arg(0))
-			rem = subFS.Args()[1:]
-		}
-	}
 
 	switch action {
 	case "list":

@@ -40,13 +40,13 @@ Every `weft` root directory follows a strict, container-friendly layout:
 │   ├── channels/                 # Per-channel persistent state (0700 root:root):
 │   │   └── <channel-name>/       #   threads.json, dedup.json, approvals.json
 │   └── users/
-        └── <user>/
-            ├── env.json          # Per-user secrets/env vars set via `/set` (0600 root:root)
-            ├── workspace/        # Per-user isolated working directory (CLI defaults to user "cli").
-            └── sessions/
-                └── <session-id>/
-                    ├── session.jsonl
-                    └── assets/
+│       └── <user>/
+│           ├── env.json          # Per-user secrets/env vars set via `weft env set` or `/set` (0600 root:root)
+│           ├── workspace/        # Per-user isolated working directory (CLI defaults to user "cli").
+│           └── sessions/
+│               └── <session-id>/
+│                   ├── session.jsonl
+│                   └── assets/
 ```
 
 ## 2. `./models/<name>.md` Schema
@@ -92,10 +92,11 @@ Every `weft` root directory follows a strict, container-friendly layout:
   - `thinking` (optional): overrides the bound model's thinking configuration.
   - `temperature` (optional float): overrides the bound model's temperature.
   - `max_turns` (int, default `50`): maximum tool-calling iterations per user turn.
-  - `tools` (string list, optional): allowlist of tools; omit or `["*"]` for all tools. Supports glob patterns such as `mcp__github__*`.
+  - `tools` (string list, optional): allowlist of tools; omit or `["*"]` for all tools. Supports glob patterns such as `mcp__github__*` or `channel__*`.
   - `disallowed_tools` (string list, optional): denylist applied after `tools` (also supports glob patterns).
     - Built-in runtime tool names: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`, `delegate_agent`.
     - MCP tools are exposed as `mcp__<server>__<tool>`.
+    - Channel tools are exposed as `channel__*` (e.g. `channel__send_file`, `channel__send_image`, `channel__feishu_send_card`, `channel__wecom_send_card`).
   - `skills` (string list, optional): skill names exposed to this agent; omit or `["*"]` for all discovered skills.
   - `mcp_servers` (string list, optional): MCP server names from `./mcp_servers/` connected for this agent. Omit or use `["*"]` for all enabled MCP servers; set `mcp_servers: []` to disable all MCP servers for this agent.
   - `subagents` (string list, optional): agent names this agent may delegate tasks to via `delegate_agent`; omit for none, `["*"]` for all except self.
@@ -104,12 +105,21 @@ Every `weft` root directory follows a strict, container-friendly layout:
 ## 4. `./skills/<name>/SKILL.md` Schema
 
 - Follows the open Agent Skills specification with progressive disclosure:
-  - Only `name` and `description` are injected into `<available_skills>` at startup.
+  - Only `name`, `description`, and any declared `user_env` names are injected into `<available_skills>` at startup.
   - At runtime, agents call `load_skill(name)` to read the full `SKILL.md` body and companion file listing (`scripts/`, `references/`, `assets/`).
 - **Front matter**:
   - `name` (optional, defaults to directory name)
   - `description` (required: clear trigger description telling agents when to load this skill)
-  - `user_env` (optional: map or list of per-user environment variables with hints, e.g. `UPLOAD_TOKEN: "Get key at https://..."` or `{hint, required, secret}`; users set their own values via `/set KEY VALUE` and `load_skill` reports `[SET]`/`[NOT SET]` status without leaking values)
+  - `user_env` (optional): per-user environment variables (defaults: `required: true`, `secret: true`). Supports shorthand map, structured map, or list forms:
+    ```yaml
+    user_env:
+      UPLOAD_TOKEN: "Get your personal key at https://upload.example.com/keys"
+      UPLOAD_REGION:
+        hint: "Optional region override (default us-east)"
+        required: false
+        secret: false
+    ```
+    Users set values via `weft env set <KEY>` (hidden prompt / `--stdin`) or REPL/IM `/set <KEY> <VALUE>`, inspect via `weft env list` / `/env`, and remove via `weft env unset <KEY>` / `/unset <KEY>`. Declared skill `user_env` values are automatically injected into that user's `bash` tool subprocesses (no `WEFT_BASH_ENV_PASS` required), and `load_skill` reports `[SET]`/`[NOT SET]` without leaking secret values. Keys must match `[A-Za-z_][A-Za-z0-9_]*` (<= 128 chars) and may not override reserved sandbox/loader/control variables (`PATH`, `HOME`, `WEFT_*`, `LD_*`, `DYLD_*`, `BASH_ENV`, etc.).
   - `metadata` (optional arbitrary map)
 - **Markdown body**: actionable instructions, steps, templates, and references to companion files relative to the skill directory.
 
@@ -132,7 +142,14 @@ Every `weft` root directory follows a strict, container-friendly layout:
     - `user` — reuse one connection per `(server, user, workspace)` across sessions (recommended for stateless servers).
     - `session` — isolate connections per `(server, user, session)` and close them on `/new`, `/clear`, or `/resume` (recommended for stateful servers such as browsers or in-memory REPLs).
   - `tools` / `disallowed_tools` (optional string lists, glob-capable): filter remote tool names exposed by this server.
-  - `user_env` (optional: map or list of per-user environment variables with hints, e.g. `MY_MCP_TOKEN: "Get personal token at https://..."`); referenced via `${VAR}` or `$VAR` in `headers`, `env`, `url`, `args` (and auto-injected into `stdio` subprocess env). Missing required `user_env` defers that server gracefully and surfaces the hint + `/set` command to the agent.
+  - `user_env` (optional): per-user environment variables using the same shorthand map, structured `{hint, required, secret}` map, or list format as skills. Referenced via `${VAR}` or bare `$VAR` (escape literal `$` as `$$`) in `command`, `workdir`, `url`, `args`, `env`, and `headers`, and automatically injected into `stdio` subprocess env (only declared `user_env` keys are expanded/injected for a given server):
+    ```yaml
+    user_env:
+      MY_MCP_TOKEN: "Create a personal API token at https://mcp.example.com/tokens"
+    headers:
+      Authorization: "Bearer $MY_MCP_TOKEN"
+    ```
+    Missing required `user_env` defers that server gracefully and surfaces the hint + `/set` instructions to the agent (fallback to OS env / `./.env` applies if the operator set a shared default).
   - **For `transport: stdio`**:
     - `command` (required string, supports `${VAR}`): executable name or path.
     - `args` (optional string list, supports `${VAR}`): command arguments.
@@ -162,13 +179,21 @@ Every `weft` root directory follows a strict, container-friendly layout:
     - `mode`: `websocket` (default, no public domain required) | `webhook`.
     - `domain`: `feishu` (default) | `lark` | custom `http(s)://...`.
     - `app_id`, `app_secret` (required; use `${VAR}` in `./.env`).
+    - When `mode: webhook`: `webhook_path` (default `/channels/<name>/webhook`), `verify_token` (`${VAR}`), and `encrypt_key` (`${VAR}` for AES-256-CBC + `X-Lark-Signature` verification).
     - Exposes dynamic tools: `channel__send_file`, `channel__send_image`, `channel__read_history`, `channel__react`, `channel__feishu_send_card`, and (in groups) `channel__feishu_list_members`.
   - **For `type: wecom`** (AI Bot WebSocket long connection, DM & group chats, no public domain required):
     - `bot_id`, `secret` (required; use `${VAR}` in `./.env`).
     - `ws_url` (optional, default `wss://openws.work.weixin.qq.com`), `welcome_message` (optional reply on `enter_chat`).
     - Exposes dynamic tools: `channel__send_file`, `channel__send_image`, `channel__wecom_send_card`.
   - **For `type: http`** (generic HTTP + SSE):
-    - `path_prefix` (default `/channels/<name>`), optional `auth_token` (`${VAR}`).
+    - `path_prefix` (default `/channels/<name>`), `auth_token` (`${VAR}` — strongly recommended for non-loopback deployments; `Authorization: Bearer <token>`).
+    - Mounted endpoints (served on `--listen` / `WEFT_LISTEN`, default `:8080`):
+      - `GET /healthz` — health probe (`{"status":"ok"}`; also available for WS-only daemons when `WEFT_LISTEN` / `--listen` is set)
+      - `POST <prefix>/turns` — synchronous JSON or SSE streaming turn (`{"user","text","thread_key","stream"}`)
+      - `POST <prefix>/runs/{run_id}/approvals/{approval_id}` — approve/deny pending tool calls
+      - `DELETE <prefix>/runs/{run_id}` — cancel an active run
+      - `POST/GET <prefix>/files` — upload/download workspace files
+      - `POST <prefix>/threads/reset` — start a fresh session for a thread
     - Exposes dynamic tools: `channel__send_file`, `channel__send_image`.
 - **Markdown body** (optional): channel-specific formatting & communication guidelines injected into `<channel_context>` in the system prompt.
 - **Agent tool filtering**: agents can allow/disallow channel tools using `channel__*` glob patterns in `tools` / `disallowed_tools`.
@@ -178,7 +203,8 @@ Every `weft` root directory follows a strict, container-friendly layout:
 - Never commit `.env` or `./data/` to Git, and never bake them into Docker images. Keep `.gitignore` covering `.env`, `data/`, `bin/` and `.dockerignore` covering `.git`, `.gitignore`, `.dockerignore`, `.env`, `.env.*`, `data/`, `bin/`, `Dockerfile`.
 - `.env` is read only into weft's isolated config lookup map and is never leaked into `bash` tool subprocesses by default. Real OS environment variables always take precedence over `.env` (ideal for Docker/Kubernetes).
 - If a skill's scripts require specific external service credentials in `bash` (e.g. `GITHUB_TOKEN`, `JIRA_*`), set `WEFT_BASH_ENV_PASS=GITHUB_TOKEN,JIRA_*` (comma-separated names or glob patterns; resolved from OS env with fallback to `./.env`). LLM API keys not listed in `WEFT_BASH_ENV_PASS`, reserved sandbox keys (`HOME`, `TMPDIR`, etc.), dynamic loader/shell injection variables (`LD_*`, `DYLD_*`, `ENV`, `BASH_ENV`, `IFS`, `CDPATH`, `GCONV_PATH`), and `WEFT_*` control variables are never exposed.
-- On Linux containers, `weft` automatically enables per-user multi-UID sandboxing when running as UID 0 (`WEFT_ISOLATION=auto` by default; set `WEFT_ISOLATION=strict` to fail fast if UID isolation is unavailable, or `off` to disable) and includes a built-in PID 1 zombie reaper + signal forwarder so `ENTRYPOINT ["/usr/local/bin/weft"]` needs no external `tini` or `dumb-init`.
+- **Per-user credentials (`user_env`)**: stored per user in `./data/users/<user>/env.json` (`0600 root:root`, never accessible to other Linux UIDs or other users' workspaces). Precedence: `user_env` > OS env > `./.env` (for MCP servers) and sandbox-reserved > `user_env` > `WEFT_BASH_ENV_PASS` > default allowlist (for `bash`, scoped strictly to permitted skills' declared `user_env` so MCP-only credentials are never leaked to shell scripts). Manage via `weft env [list|status|set|unset]` (supports hidden TTY prompt & `--stdin`) or REPL/IM `/env`, `/set`, `/unset`. In IM group chats, warn users not to `/set` personal credentials because a group chat shares one group workspace (`<channel>_chat_<chatid>`).
+- On Linux containers, `weft` automatically enables per-user multi-UID sandboxing when running as UID 0 (`WEFT_ISOLATION=auto` by default; set `WEFT_ISOLATION=strict` to fail fast if UID isolation is unavailable, or `off` to disable) and includes a built-in PID 1 zombie reaper + signal forwarder so `ENTRYPOINT ["/usr/local/bin/weft"]` needs no external `tini` or `dumb-init`. For `weft serve` deployments, set `WEFT_LISTEN=:8080` to expose HTTP/webhook routes and `/healthz`.
 - Typical container layout (multi-stage fat image with `weft` as main process):
   ```dockerfile
   FROM ghcr.io/yankeguo/weft:latest AS weft
@@ -198,6 +224,6 @@ Every `weft` root directory follows a strict, container-friendly layout:
 
 - Inspect existing files (`glob`, `read_file`) before proposing or making changes.
 - When the user asks to add a model, call `search_models_dev` first to retrieve exact model IDs, API URLs, context/output limits, vision support, reasoning efforts, and env variable names from `models.dev`.
-- Whenever you add or edit `./models/*.md`, `./agents/*.md`, `./skills/*/SKILL.md`, or `./mcp_servers/*.md`, ensure front matter YAML is valid and cross-references (`agent.model`, `agent.subagents`, `agent.skills`, `agent.mcp_servers`) match existing files.
-- Never put secret API key or token values in `.md` files; reference them as `${ENV_VAR}` and store local values in `./.env`.
-- Remind the user they can run `/check` to re-validate the directory or `/fix` to send remaining diagnostics into the conversation at any time.
+- Whenever you add or edit `./models/*.md`, `./agents/*.md`, `./skills/*/SKILL.md`, `./mcp_servers/*.md`, or `./channels/*.md`, ensure front matter YAML is valid and cross-references (`agent.model`, `agent.subagents`, `agent.skills`, `agent.mcp_servers`, `channel.agent`) match existing files.
+- Never put secret API key or token values in `.md` files; reference them as `${ENV_VAR}` and store local values in `./.env` (or declare `user_env:` for per-user credentials).
+- Remind the user they can run `/check` to re-validate the directory, `/channels` to inspect channels, or `/fix` to send remaining diagnostics into the conversation at any time.

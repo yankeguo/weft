@@ -85,6 +85,8 @@ func TestBootstrapRoot(t *testing.T) {
 			"COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft",
 			"COPY mcp_servers/ ./mcp_servers/",
 			"COPY channels/ ./channels/",
+			"WEFT_LISTEN=:8080",
+			"EXPOSE 8080",
 			`ENTRYPOINT ["/usr/local/bin/weft"]`,
 		} {
 			if !strings.Contains(string(dockerfileBytes), want) {
@@ -602,7 +604,7 @@ func TestWizardExistingEnvCredentials(t *testing.T) {
 			t.Fatalf("expected initial credFocus=2 (Save), got %d", wiz.credFocus)
 		}
 		view := wiz.View().Content
-		if !strings.Contains(view, "Ready — set in ./.env (sk-d...9999)") {
+		if !strings.Contains(view, "Ready — set in ./.env (sk-d…9999)") {
 			t.Fatalf("expected ready notice with masked .env value, got:\n%s", view)
 		}
 		if strings.Contains(view, "API key (to .env)") {
@@ -645,7 +647,7 @@ func TestWizardExistingEnvCredentials(t *testing.T) {
 			t.Fatalf("expected hidden input and focus=2, show=%v focus=%d", wiz.showAPIKeyInput(), wiz.credFocus)
 		}
 		view := wiz.View().Content
-		if !strings.Contains(view, "Ready — set in OS env (sk-o...1234)") {
+		if !strings.Contains(view, "Ready — set in OS env (sk-o…1234)") {
 			t.Fatalf("expected OS env ready notice, got:\n%s", view)
 		}
 		if strings.Contains(view, "API key (to .env)") || strings.Contains(view, "r replace key") {
@@ -679,7 +681,7 @@ func TestWizardExistingEnvCredentials(t *testing.T) {
 		advanceToCreds(t, wiz, deepseekCat)
 
 		view := wiz.View().Content
-		if !strings.Contains(view, "Ready — OS env (sk-o...1111) overrides ./.env (sk-d...2222)") {
+		if !strings.Contains(view, "Ready — OS env (sk…11) overrides ./.env (sk…22)") {
 			t.Fatalf("expected OS-overrides-dotenv status, got:\n%s", view)
 		}
 	})
@@ -847,7 +849,7 @@ func TestWizardExistingEnvCredentials(t *testing.T) {
 		if wiz.showAPIKeyInput() {
 			t.Fatalf("expected API key box to stay hidden once matching .env key name is entered")
 		}
-		if !strings.Contains(wiz.View().Content, "Ready — set in ./.env (sk-p...0000)") {
+		if !strings.Contains(wiz.View().Content, "Ready — set in ./.env (sk-p…0000)") {
 			t.Fatalf("expected ready notice after typing .env key name, got:\n%s", wiz.View().Content)
 		}
 		wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // -> Save
@@ -887,4 +889,215 @@ func TestWizardExistingEnvCredentials(t *testing.T) {
 			t.Fatalf("expected OS shadow warning, got %q", warn)
 		}
 	})
+}
+
+func TestMaskSecretValueUnifiedAndUTF8(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"short", "****"},
+		{"12345678", "****"},
+		{"123456789", "12…89"},
+		{"123456789012345", "12…45"},
+		{"1234567890123456", "1234…3456"},
+		{"sk-live-secret-9999", "sk-l…9999"},
+		{"密码钥匙测试令牌九", "密码…牌九"},
+	}
+	for _, tc := range cases {
+		if got := maskSecretValue(tc.in); got != tc.want {
+			t.Errorf("maskSecretValue(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestEnvVarValidationInWizardAndBootstrap(t *testing.T) {
+	root := t.TempDir()
+	for _, bad := range []string{"FOO=BAR", "BAD KEY", "123BAD", "FOO\nBAR", "bad-dash"} {
+		if _, err := RenderModelMarkdown(ModelDraft{
+			LocalName: "m",
+			Provider:  config.ProviderOpenAI,
+			ModelID:   "gpt-5",
+			EnvVar:    bad,
+		}); err == nil {
+			t.Fatalf("RenderModelMarkdown should reject invalid env var %q", bad)
+		}
+		if err := UpsertDotEnv(filepath.Join(root, ".env"), bad, "secret"); err == nil {
+			t.Fatalf("UpsertDotEnv should reject invalid env key %q", bad)
+		}
+	}
+
+	wiz := newModelWizard(context.Background(), root, nil, nil, "")
+	wiz.osLookupEnv = func(string) (string, bool) { return "", false }
+	wiz.step = stepCredentials
+	wiz.credFocus = 0
+	wiz.localNameInput.SetValue("m1")
+	wiz.modelIDInput.SetValue("gpt-5")
+	wiz.envVarInput.SetValue("BAD=KEY")
+
+	view := wiz.View().Content
+	if !strings.Contains(view, "invalid name") {
+		t.Fatalf("expected live invalid env var warning in wizard view:\n%s", view)
+	}
+	wiz.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if wiz.completed || wiz.credFocus != 0 || !strings.Contains(wiz.errMsg, "[A-Za-z_][A-Za-z0-9_]*") {
+		t.Fatalf("expected Enter on invalid env var to stay on field 0 with errMsg, completed=%v focus=%d err=%q",
+			wiz.completed, wiz.credFocus, wiz.errMsg)
+	}
+}
+
+func TestSetupREPLAndTUIControllerCommands(t *testing.T) {
+	root := t.TempDir()
+	if _, err := BootstrapRoot(root); err != nil {
+		t.Fatal(err)
+	}
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".env", "API_TOK=http-secret-123456\n")
+	write("models/m1.md", "---\nprovider: openai\nmodel: gpt-5\ndefault: true\n---\n")
+	write("skills/helper/SKILL.md", "---\nname: helper\ndescription: Helper skill\n---\nRun helper.\n")
+	write("mcp_servers/calc.md", "---\ntransport: streamable-http\nurl: https://mcp.example.com/mcp\n---\n")
+	write("channels/api.md", "---\ntype: http\ndm_approval: auto\ngroup_approval: readonly\npath_prefix: /channels/api\nauth_token: ${API_TOK}\n---\nBe brief.\n")
+
+	reg, err := config.Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	st := &setupState{
+		opts: Options{
+			RootDir:      root,
+			Stdin:        strings.NewReader(""),
+			Stdout:       &out,
+			Stderr:       &errBuf,
+			ApprovalMode: tools.ApprovalReadOnly,
+			Version:      "test",
+		},
+		rootDir:          root,
+		model:            reg.Models["m1"],
+		setupSkill:       EmbeddedSetupSkill(),
+		bootResult:       &BootstrapResult{PopulatedPlaceholders: true, CreatedFiles: []string{"agents/default.md"}},
+		savedModel:       "./models/m1.md",
+		savedEnvNote:     "using existing `OPENAI_API_KEY`",
+		envShadowWarning: "OS env overrides ./.env",
+	}
+
+	// Plain-mode slash commands (including /channels, /check with channel count, tab separation)
+	for _, cmd := range []string{"/help", "/check", "/models", "/agents", "/skills", "/mcp", "/channels", "/channels\t", "/usage", "/clear"} {
+		out.Reset()
+		quit, herr := st.handleSlashCommand(context.Background(), cmd)
+		if herr != nil || quit {
+			t.Fatalf("handleSlashCommand(%q) failed: quit=%v err=%v", cmd, quit, herr)
+		}
+		got := out.String()
+		switch cmd {
+		case "/help":
+			if !strings.Contains(got, "/channels") || !strings.Contains(got, "./channels") {
+				t.Fatalf("setup /help missing channels:\n%s", got)
+			}
+		case "/check":
+			if !strings.Contains(got, "1 channel(s)") || !strings.Contains(got, "Status: OK") {
+				t.Fatalf("setup /check missing channel count or OK:\n%s", got)
+			}
+		case "/channels", "/channels\t":
+			if !strings.Contains(got, "api") || !strings.Contains(got, "auto/readonly") || !strings.Contains(got, "default (default)") {
+				t.Fatalf("setup /channels unexpected output:\n%s", got)
+			}
+		}
+	}
+	if quit, herr := st.handleSlashCommand(context.Background(), "/exit"); herr != nil || !quit {
+		t.Fatalf("expected /exit to quit cleanly, quit=%v err=%v", quit, herr)
+	}
+	if _, herr := st.handleSlashCommand(context.Background(), "/unknown"); herr == nil {
+		t.Fatalf("expected error for unknown setup command")
+	}
+
+	// TUI controller coverage
+	ctrl := &setupTUIController{st: st}
+	if s := ctrl.Status(); s.Mode != "setup" || s.Model != "m1" {
+		t.Fatalf("unexpected setupTUIController.Status: %+v", s)
+	}
+	if ctrl.HistoryFile() != "" || ctrl.CompleteArg("/check", "") != nil {
+		t.Fatalf("unexpected HistoryFile/CompleteArg defaults")
+	}
+	hasChCmd := false
+	for _, sc := range ctrl.Commands() {
+		if sc.Name == "/channels" {
+			hasChCmd = true
+		}
+	}
+	if !hasChCmd {
+		t.Fatalf("expected /channels in setupSlashCommands")
+	}
+	initBlocks := ctrl.InitialBlocks()
+	if len(initBlocks) < 3 {
+		t.Fatalf("expected workspace, shadow warning, and check blocks, got %d", len(initBlocks))
+	}
+
+	for _, cmd := range []string{"/help", "/check", "/models", "/agents", "/skills", "/mcp", "/channels", "/usage", "/clear"} {
+		res := ctrl.HandleCommand(context.Background(), cmd)
+		if res.IsError {
+			t.Fatalf("TUI HandleCommand(%q) returned error: %s", cmd, res.Output)
+		}
+		if cmd == "/check" && (!res.IsSuccess || !strings.Contains(res.Output, "1 channel(s)")) {
+			t.Fatalf("TUI /check unexpected: %+v", res)
+		}
+		if cmd == "/channels" && (!strings.Contains(res.Output, "api") || !strings.Contains(res.Output, "auto/readonly")) {
+			t.Fatalf("TUI /channels unexpected:\n%s", res.Output)
+		}
+	}
+
+	// Introduce a diagnostic and verify TUI /check preserves discovered summary alongside BlockDiagnostics, and /fix triggers turn.
+	write("channels/broken.md", "---\ntype: bogus\n---\n")
+	chkRes := ctrl.HandleCommand(context.Background(), "/check")
+	if !strings.Contains(chkRes.Output, "2 channel(s)") || len(chkRes.Blocks) != 1 {
+		t.Fatalf("expected TUI /check with errors to preserve discovered summary and return diag block, got %+v", chkRes)
+	}
+	fixRes := ctrl.HandleCommand(context.Background(), "/fix\tplease fix channel")
+	if !strings.Contains(fixRes.TriggerTurn, "bogus") || !strings.Contains(fixRes.DisplayPrompt, "please fix channel") {
+		t.Fatalf("expected TUI /fix to build turn prompt, got %+v", fixRes)
+	}
+	if exitRes := ctrl.HandleCommand(context.Background(), "/exit"); !exitRes.Quit {
+		t.Fatalf("expected TUI /exit Quit=true")
+	}
+	if badRes := ctrl.HandleCommand(context.Background(), "/nope"); !badRes.IsError {
+		t.Fatalf("expected TUI unknown command IsError=true")
+	}
+}
+
+func TestEmbeddedSetupSkillContent(t *testing.T) {
+	sk := EmbeddedSetupSkill()
+	if sk.Name != "weft-setup-guide" || sk.Body == "" {
+		t.Fatalf("unexpected embedded setup skill: %+v", sk)
+	}
+	for _, mustContain := range []string{
+		"bot_id",
+		"ws_url",
+		"webhook_path",
+		"verify_token",
+		"encrypt_key",
+		"WEFT_LISTEN",
+		"channel__*",
+		"weft env set",
+		"/healthz",
+		"./channels/*.md",
+	} {
+		if !strings.Contains(sk.Body, mustContain) {
+			t.Fatalf("weft_setup_skill.md missing expected guidance %q", mustContain)
+		}
+	}
+	for _, stale := range []string{"corp_id", "agent_id", "encoding_aes_key", "callback_token"} {
+		if strings.Contains(sk.Body, stale) {
+			t.Fatalf("weft_setup_skill.md contains stale legacy WeCom field %q", stale)
+		}
+	}
 }

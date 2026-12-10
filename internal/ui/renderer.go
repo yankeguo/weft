@@ -50,7 +50,7 @@ type TerminalRenderer struct {
 	turnUsage         llm.Usage
 	hasTurnUsage      bool
 	toolStarts        map[string]time.Time
-	subagentStarts    map[string]time.Time
+	subagentStarts    map[string][]time.Time
 }
 
 // NewTerminalRenderer creates a renderer auto-detecting TTY color support.
@@ -66,7 +66,7 @@ func NewTerminalRenderer(out, statusOut io.Writer, showUsage bool) *TerminalRend
 		outEndsNewline:    true,
 		statusEndsNewline: true,
 		toolStarts:        make(map[string]time.Time),
-		subagentStarts:    make(map[string]time.Time),
+		subagentStarts:    make(map[string][]time.Time),
 	}
 }
 
@@ -222,9 +222,9 @@ func (r *TerminalRenderer) OnSubagentStart(targetAgent, task string, depth int) 
 
 	r.closeThinkingStyle()
 	if r.subagentStarts == nil {
-		r.subagentStarts = make(map[string]time.Time)
+		r.subagentStarts = make(map[string][]time.Time)
 	}
-	r.subagentStarts[targetAgent] = time.Now()
+	r.subagentStarts[targetAgent] = append(r.subagentStarts[targetAgent], time.Now())
 	r.ensureStatusNewline()
 	r.section = sectionTool
 	fmt.Fprintf(r.StatusOut, "%s %s\n",
@@ -242,8 +242,13 @@ func (r *TerminalRenderer) OnSubagentEnd(targetAgent string, err error) {
 	defer r.mu.Unlock()
 
 	var durTag string
-	if started, ok := r.subagentStarts[targetAgent]; ok {
-		delete(r.subagentStarts, targetAgent)
+	if starts := r.subagentStarts[targetAgent]; len(starts) > 0 {
+		started := starts[len(starts)-1]
+		if len(starts) == 1 {
+			delete(r.subagentStarts, targetAgent)
+		} else {
+			r.subagentStarts[targetAgent] = starts[:len(starts)-1]
+		}
 		if d := time.Since(started); d >= 50*time.Millisecond {
 			durTag = " " + r.style(ansiDim, "("+formatDuration(d)+")")
 		}

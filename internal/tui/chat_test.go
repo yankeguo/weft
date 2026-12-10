@@ -2,6 +2,9 @@ package tui
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,10 +17,11 @@ import (
 )
 
 type stubController struct {
-	status   StatusSnapshot
-	commands []SlashCommand
-	blocks   []Block
-	lastCmd  string
+	status      StatusSnapshot
+	commands    []SlashCommand
+	blocks      []Block
+	lastCmd     string
+	historyFile string
 }
 
 func (s *stubController) Status() StatusSnapshot   { return s.status }
@@ -26,10 +30,13 @@ func (s *stubController) CompleteArg(cmd, prefix string) []string {
 	if cmd == "/agent" && strings.HasPrefix("reviewer", prefix) {
 		return []string{"reviewer"}
 	}
+	if cmd == "/set" && strings.HasPrefix(strings.ToLower("UPLOAD_TOKEN"), strings.ToLower(prefix)) {
+		return []string{"UPLOAD_TOKEN"}
+	}
 	return nil
 }
 func (s *stubController) InitialBlocks() []Block { return s.blocks }
-func (s *stubController) HistoryFile() string    { return "" }
+func (s *stubController) HistoryFile() string    { return s.historyFile }
 func (s *stubController) HandleCommand(_ context.Context, line string) CommandResult {
 	s.lastCmd = line
 	if line == "/exit" {
@@ -294,5 +301,120 @@ func TestChatAuditUXShiftEnterPasteApprovalSafetyAndLightTheme(t *testing.T) {
 	m.Update(tea.BackgroundColorMsg{Color: lipgloss.Color("#FFFFFF")})
 	if m.theme.IsDark {
 		t.Fatalf("expected BackgroundColorMsg(#FFFFFF) to switch theme.IsDark=false")
+	}
+}
+
+func TestTUIEnvSetHistoryRedactionPopupAndCtrlD(t *testing.T) {
+	histFile := filepath.Join(t.TempDir(), ".history")
+	ctrl := &stubController{
+		status: StatusSnapshot{
+			Mode:    "chat",
+			Version: "0.1.0",
+			Agent:   "default",
+			Model:   "test-model",
+		},
+		commands: []SlashCommand{
+			{Name: "/agent", ArgsHint: "[name]", Description: "Switch agent"},
+			{Name: "/env", Description: "List user env"},
+			{Name: "/set", ArgsHint: "<KEY> <VALUE>", Description: "Set user env"},
+		},
+		historyFile: histFile,
+	}
+
+	m := newChatModel(context.Background(), ctrl, true)
+	m.Update(tea.WindowSizeMsg{Width: 90, Height: 24})
+
+	// 1. /set with space, tab, or uppercase must NEVER be written to history or Block.Title.
+	for _, cmd := range []string{"/set MY_TOKEN secret-space-123", "/set\tMY_TOKEN secret-tab-456", "/SET\tMY_TOKEN=secret-upper-789"} {
+		m.input.SetValue(cmd)
+		m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	}
+	m.input.SetValue("/env")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+
+	rawHist, err := os.ReadFile(histFile)
+	if err != nil {
+		t.Fatalf("read history file: %v", err)
+	}
+	for _, secret := range []string{"secret-space-123", "secret-tab-456", "secret-upper-789"} {
+		if strings.Contains(string(rawHist), secret) {
+			t.Fatalf("secret %q leaked into .history:\n%s", secret, string(rawHist))
+		}
+	}
+	if !strings.Contains(string(rawHist), "/env") {
+		t.Fatalf("expected non-sensitive /env recorded in history:\n%s", string(rawHist))
+	}
+	for _, b := range m.blocks {
+		if strings.Contains(b.Title, "secret-") {
+			t.Fatalf("sensitive /set input leaked into Block.Title: %q", b.Title)
+		}
+	}
+
+	// Reload history into fresh model and verify only /env survived.
+	m2 := newChatModel(context.Background(), ctrl, true)
+	if len(m2.history) != 1 || m2.history[0] != "/env" {
+		t.Fatalf("expected reloaded history [/env], got %v", m2.history)
+	}
+
+	// 2. Typing "/set UP" opens arg popup; Enter completes "/set UPLOAD_TOKEN " instead of submitting!
+	ctrl.lastCmd = ""
+	m.input.SetValue("/set UP")
+	m.syncInputHeightAndPopup()
+	if len(m.popupArgs) != 1 || m.popupArgs[0] != "UPLOAD_TOKEN" {
+		t.Fatalf("expected /set arg popup [UPLOAD_TOKEN], got %+v", m.popupArgs)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if ctrl.lastCmd != "" || m.input.Value() != "/set UPLOAD_TOKEN " {
+		t.Fatalf("expected Enter on /set arg popup to complete with trailing space without submitting; lastCmd=%q input=%q", ctrl.lastCmd, m.input.Value())
+	}
+
+	// Tab on "/set\tUP" (tab separator) also completes with trailing space.
+	m.input.SetValue("/set\tUP")
+	m.syncInputHeightAndPopup()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.input.Value() != "/set UPLOAD_TOKEN " {
+		t.Fatalf("expected Tab on /set arg popup to append trailing space, got %q", m.input.Value())
+	}
+
+	// Single-arg command "/agent rev" + Enter submits directly.
+	m.input.SetValue("/agent rev")
+	m.syncInputHeightAndPopup()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if ctrl.lastCmd != "/agent reviewer" {
+		t.Fatalf("expected single-arg /agent popup Enter to submit '/agent reviewer', got %q", ctrl.lastCmd)
+	}
+
+	// 3. Ctrl+D quits cleanly when idle with empty input even if scrolled up away from bottom.
+	for range 30 {
+		m.blocks = append(m.blocks, Block{Kind: BlockNotice, Body: "line of conversation history"})
+	}
+	m.relayout(true)
+	m.viewport.GotoTop()
+	if m.viewport.AtBottom() {
+		t.Fatalf("expected viewport scrolled away from bottom for Ctrl+D test")
+	}
+	m.input.SetValue("")
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatalf("expected Ctrl+D on empty idle prompt to emit tea.Quit even when scrolled up")
+	}
+}
+
+func TestChannelApproverCancelAndNilProgram(t *testing.T) {
+	ca := NewChannelApprover(nil)
+	// Pre-canceled context returns context.Canceled.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if ok, err := ca.Approve(cctx, tools.ApprovalRequest{ToolName: "bash"}); !errors.Is(err, context.Canceled) || ok {
+		t.Fatalf("expected context.Canceled, ok=%v err=%v", ok, err)
+	}
+	// Nil program denies cleanly.
+	if ok, err := ca.Approve(context.Background(), tools.ApprovalRequest{ToolName: "bash"}); err != nil || ok {
+		t.Fatalf("expected nil-program deny, ok=%v err=%v", ok, err)
+	}
+	// Cached alwaysAllowed returns true immediately.
+	ca.alwaysAllowed["write_file"] = true
+	if ok, err := ca.Approve(context.Background(), tools.ApprovalRequest{ToolName: "write_file"}); err != nil || !ok {
+		t.Fatalf("expected cached always-allow true, ok=%v err=%v", ok, err)
 	}
 }

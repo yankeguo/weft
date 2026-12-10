@@ -109,6 +109,11 @@ VOLUME ["/weft/data"]
 # for skills that need external API credentials (LLM keys & WEFT_* remain blocked):
 # ENV WEFT_BASH_ENV_PASS=GITHUB_TOKEN,JIRA_*
 
+# For 'weft serve' daemon deployments (IM/HTTP channels & /healthz health check):
+# ENV WEFT_LISTEN=:8080
+# EXPOSE 8080
+# CMD ["serve"]
+
 ENTRYPOINT ["/usr/local/bin/weft"]
 `,
 	},
@@ -254,6 +259,9 @@ func RenderModelMarkdown(d ModelDraft) (string, error) {
 		MaxTokens:     d.MaxTokens,
 	}
 	if envVar := strings.TrimSpace(d.EnvVar); envVar != "" {
+		if !isValidEnvVarName(envVar) {
+			return "", fmt.Errorf("invalid env variable name %q (must match [A-Za-z_][A-Za-z0-9_]*)", envVar)
+		}
 		fm.APIKey = "${" + envVar + "}"
 	}
 	eff := strings.ToLower(strings.TrimSpace(d.ThinkingEffort))
@@ -320,11 +328,34 @@ func WriteModelDraft(rootDir string, d ModelDraft) (string, error) {
 	return target, nil
 }
 
+// isValidEnvVarName checks whether key is a valid POSIX environment variable name ([A-Za-z_][A-Za-z0-9_]*).
+func isValidEnvVarName(key string) bool {
+	if len(key) == 0 || len(key) > 128 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		isLetterOrUnderscore := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetterOrUnderscore {
+				return false
+			}
+		} else if !isLetterOrUnderscore && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
 // UpsertDotEnv inserts or updates KEY=VALUE in a .env file while preserving comments and other keys.
 func UpsertDotEnv(path, key, value string) error {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return errors.New("env key must not be empty")
+	}
+	if !isValidEnvVarName(key) {
+		return fmt.Errorf("invalid env key %q (must match [A-Za-z_][A-Za-z0-9_]*)", key)
 	}
 	formatted := formatEnvValue(value)
 	newLine := key + "=" + formatted
