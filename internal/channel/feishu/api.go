@@ -3,9 +3,13 @@ package feishu
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -19,51 +23,155 @@ import (
 	"github.com/yankeguo/weft/internal/session"
 )
 
+const (
+	feishuMaxImageUploadBytes = 10 << 20 // Feishu im/v1/images 10 MiB limit
+	feishuMaxFileUploadBytes  = 30 << 20 // Feishu im/v1/files 30 MiB limit
+
+	feishuErrCodeInvalidTenantToken = 99991663
+	feishuErrCodeInvalidAppToken    = 99991664
+	feishuErrCodeRateLimit          = 99991400
+
+	feishuErrCodeMsgNotFound = 230002
+	feishuErrCodeMsgRecalled = 230011
+	feishuErrCodeMsgDeleted  = 230013
+
+	feishuDefaultRequestTimeout = 30 * time.Second
+	feishuAuthFetchTimeout      = 15 * time.Second
+	feishuMaxTransientRetries   = 2
+	feishuDefaultRetryBase      = 250 * time.Millisecond
+	feishuMaxRetryWait          = 10 * time.Second
+)
+
+type tokenFetch struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
 // apiClient is a lightweight zero-SDK REST client for Feishu/Lark Open APIs.
 type apiClient struct {
-	baseURL    string
-	appID      string
-	appSecret  string
-	httpClient *http.Client
+	baseURL        string
+	appID          string
+	appSecret      string
+	httpClient     *http.Client
+	retryBaseDelay time.Duration
 
-	tokMu      sync.Mutex
-	token      string
-	tokenUntil time.Time
+	baseCtx    context.Context
+	cancelBase context.CancelFunc
+
+	tokMu       sync.Mutex
+	token       string
+	tokenUntil  time.Time
+	tokInflight *tokenFetch
 }
 
 func newAPIClient(baseURL, appID, appSecret string, httpClient *http.Client) *apiClient {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = &http.Client{Timeout: feishuDefaultRequestTimeout}
 	}
+	baseCtx, cancelBase := context.WithCancel(context.Background())
 	return &apiClient{
-		baseURL:    strings.TrimRight(baseURL, "/"),
-		appID:      appID,
-		appSecret:  appSecret,
-		httpClient: httpClient,
+		baseURL:        strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		appID:          appID,
+		appSecret:      appSecret,
+		httpClient:     httpClient,
+		retryBaseDelay: feishuDefaultRetryBase,
+		baseCtx:        baseCtx,
+		cancelBase:     cancelBase,
 	}
 }
 
+func (a *apiClient) Close() {
+	if a.cancelBase != nil {
+		a.cancelBase()
+	}
+}
+
+func (a *apiClient) requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if a.httpClient.Timeout > 0 {
+		return ctx, func() {}
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, feishuDefaultRequestTimeout)
+}
+
+func (a *apiClient) invalidateToken(badToken string) {
+	a.tokMu.Lock()
+	if a.token == badToken {
+		a.token = ""
+		a.tokenUntil = time.Time{}
+	}
+	a.tokMu.Unlock()
+}
+
+// getTenantToken returns a cached tenant_access_token or coalesces concurrent refreshes
+// without holding tokMu across network I/O or tying shared refreshes to one caller's ctx.
 func (a *apiClient) getTenantToken(ctx context.Context) (string, error) {
 	a.tokMu.Lock()
-	defer a.tokMu.Unlock()
 	if a.token != "" && time.Now().Before(a.tokenUntil) {
-		return a.token, nil
+		tok := a.token
+		a.tokMu.Unlock()
+		return tok, nil
+	}
+	inflight := a.tokInflight
+	if inflight == nil {
+		inflight = &tokenFetch{done: make(chan struct{})}
+		a.tokInflight = inflight
+		a.tokMu.Unlock()
+
+		go func() {
+			fetchCtx, cancel := context.WithTimeout(a.baseCtx, feishuAuthFetchTimeout)
+			defer cancel()
+			tok, ttl, err := a.fetchTenantToken(fetchCtx)
+
+			a.tokMu.Lock()
+			if err == nil && tok != "" && ttl > 0 {
+				a.token = tok
+				a.tokenUntil = time.Now().Add(ttl)
+			}
+			if a.tokInflight == inflight {
+				a.tokInflight = nil
+			}
+			a.tokMu.Unlock()
+
+			inflight.token = tok
+			inflight.err = err
+			close(inflight.done)
+		}()
+	} else {
+		a.tokMu.Unlock()
 	}
 
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-inflight.done:
+		return inflight.token, inflight.err
+	}
+}
+
+func (a *apiClient) fetchTenantToken(ctx context.Context) (string, time.Duration, error) {
 	body, _ := json.Marshal(map[string]string{
 		"app_id":     a.appID,
 		"app_secret": a.appSecret,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/open-apis/auth/v3/tenant_access_token/internal", bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("feishu auth: %w", err)
+		return "", 0, fmt.Errorf("feishu auth: %w", err)
 	}
 	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", 0, fmt.Errorf("read feishu auth response: %w", err)
+	}
 
 	var parsed struct {
 		Code              int    `json:"code"`
@@ -71,89 +179,361 @@ func (a *apiClient) getTenantToken(ctx context.Context) (string, error) {
 		TenantAccessToken string `json:"tenant_access_token"`
 		Expire            int    `json:"expire"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&parsed); err != nil {
-		return "", fmt.Errorf("parse feishu auth response: %w", err)
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		if resp.StatusCode >= 400 {
+			return "", 0, fmt.Errorf("feishu auth HTTP %d: %s", resp.StatusCode, truncateErrSnippet(raw))
+		}
+		return "", 0, fmt.Errorf("parse feishu auth response: %w", err)
 	}
-	if parsed.Code != 0 || parsed.TenantAccessToken == "" {
-		return "", fmt.Errorf("feishu auth failed (code=%d): %s", parsed.Code, parsed.Msg)
+	if resp.StatusCode >= 400 || parsed.Code != 0 || parsed.TenantAccessToken == "" {
+		if parsed.Code != 0 {
+			return "", 0, fmt.Errorf("feishu auth failed (code=%d): %s", parsed.Code, parsed.Msg)
+		}
+		if resp.StatusCode >= 400 {
+			return "", 0, fmt.Errorf("feishu auth HTTP %d: %s", resp.StatusCode, truncateErrSnippet(raw))
+		}
+		return "", 0, fmt.Errorf("feishu auth returned empty tenant_access_token")
 	}
-	ttl := time.Duration(parsed.Expire)*time.Second - 5*time.Minute
-	if ttl < time.Minute {
-		ttl = time.Minute
+
+	// Never cache a token longer than Feishu's reported expire duration.
+	var ttl time.Duration
+	switch {
+	case parsed.Expire > 600:
+		ttl = time.Duration(parsed.Expire)*time.Second - 5*time.Minute
+	case parsed.Expire >= 2:
+		ttl = time.Duration(parsed.Expire/2) * time.Second
+	default:
+		ttl = 0
 	}
-	a.token = parsed.TenantAccessToken
-	a.tokenUntil = time.Now().Add(ttl)
-	return a.token, nil
+	return parsed.TenantAccessToken, ttl, nil
 }
 
 type apiError struct {
-	Code int
-	Msg  string
+	StatusCode int
+	Code       int
+	Msg        string
 }
 
 func (e *apiError) Error() string {
-	return fmt.Sprintf("feishu api error %d: %s", e.Code, e.Msg)
+	if e.Code != 0 {
+		return fmt.Sprintf("feishu api error %d: %s", e.Code, e.Msg)
+	}
+	if e.StatusCode != 0 {
+		return fmt.Sprintf("feishu HTTP %d: %s", e.StatusCode, e.Msg)
+	}
+	return fmt.Sprintf("feishu api error: %s", e.Msg)
+}
+
+func isTokenExpiredError(statusCode, apiCode int) bool {
+	return statusCode == http.StatusUnauthorized ||
+		apiCode == feishuErrCodeInvalidTenantToken ||
+		apiCode == feishuErrCodeInvalidAppToken
+}
+
+func isRateLimitOrTransient(statusCode, apiCode int) bool {
+	return statusCode == http.StatusTooManyRequests ||
+		apiCode == feishuErrCodeRateLimit ||
+		(statusCode >= 500 && statusCode <= 599)
+}
+
+func isNotFoundOrRecalled(err error) bool {
+	var ae *apiError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	return ae.StatusCode == http.StatusNotFound ||
+		ae.Code == feishuErrCodeMsgNotFound ||
+		ae.Code == feishuErrCodeMsgRecalled ||
+		ae.Code == feishuErrCodeMsgDeleted
+}
+
+func (a *apiClient) retryWait(resp *http.Response, attempt int) time.Duration {
+	if resp != nil {
+		if resetStr := strings.TrimSpace(resp.Header.Get("x-ogw-ratelimit-reset")); resetStr != "" {
+			if sec, err := strconv.Atoi(resetStr); err == nil && sec > 0 {
+				d := time.Duration(sec) * time.Second
+				if d > feishuMaxRetryWait {
+					d = feishuMaxRetryWait
+				}
+				return d
+			}
+		}
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if sec, err := strconv.Atoi(ra); err == nil && sec > 0 {
+				d := time.Duration(sec) * time.Second
+				if d > feishuMaxRetryWait {
+					d = feishuMaxRetryWait
+				}
+				return d
+			}
+			if t, err := http.ParseTime(ra); err == nil {
+				if d := time.Until(t); d > 0 {
+					if d > feishuMaxRetryWait {
+						d = feishuMaxRetryWait
+					}
+					return d
+				}
+			}
+		}
+	}
+	base := a.retryBaseDelay
+	if base <= 0 {
+		base = feishuDefaultRetryBase
+	}
+	d := base << attempt
+	if d > feishuMaxRetryWait {
+		d = feishuMaxRetryWait
+	}
+	if jitterSpan := d / 4; jitterSpan > 0 {
+		d += time.Duration(mathrand.Int64N(int64(jitterSpan)))
+	}
+	return d
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (a *apiClient) doJSON(ctx context.Context, method, path string, payload any, out any) error {
-	tok, err := a.getTenantToken(ctx)
+	raw, err := a.doJSONRaw(ctx, method, path, payload)
 	if err != nil {
 		return err
 	}
-	var body io.Reader
-	if payload != nil {
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		body = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, a.baseURL+path, body)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	}
-
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode >= 400 {
-		var ae struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		if json.Unmarshal(raw, &ae) == nil && ae.Code != 0 {
-			return &apiError{Code: ae.Code, Msg: ae.Msg}
-		}
-		return fmt.Errorf("feishu HTTP %d on %s %s: %s", resp.StatusCode, method, path, string(raw))
+	if out == nil {
+		return nil
 	}
 	var env struct {
-		Code int             `json:"code"`
-		Msg  string          `json:"msg"`
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return fmt.Errorf("parse feishu response: %w", err)
 	}
-	if env.Code != 0 {
-		return &apiError{Code: env.Code, Msg: env.Msg}
-	}
-	if out != nil && len(env.Data) > 0 {
+	if len(env.Data) > 0 {
 		if err := json.Unmarshal(env.Data, out); err != nil {
 			return fmt.Errorf("decode feishu data: %w", err)
 		}
 	}
 	return nil
+}
+
+// doJSONRaw executes an authenticated JSON request with automatic single token-refresh
+// retry on 401/99991663/99991664 and bounded backoff retries on 429/99991400/5xx.
+func (a *apiClient) doJSONRaw(ctx context.Context, method, path string, payload any) ([]byte, error) {
+	var bodyBytes []byte
+	if payload != nil {
+		var err error
+		bodyBytes, err = json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	refreshedToken := false
+	transientAttempts := 0
+	for {
+		tok, err := a.getTenantToken(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		reqCtx, cancel := a.requestContext(ctx)
+		var body io.Reader
+		if bodyBytes != nil {
+			body = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(reqCtx, method, a.baseURL+path, body)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if bodyBytes != nil {
+			req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		}
+
+		resp, err := a.httpClient.Do(req)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		cancel()
+		if rerr != nil {
+			return nil, rerr
+		}
+
+		var env struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+		}
+		parsedOK := json.Unmarshal(raw, &env) == nil
+
+		if isTokenExpiredError(resp.StatusCode, env.Code) && !refreshedToken {
+			a.invalidateToken(tok)
+			refreshedToken = true
+			continue
+		}
+		if isRateLimitOrTransient(resp.StatusCode, env.Code) && transientAttempts < feishuMaxTransientRetries {
+			wait := a.retryWait(resp, transientAttempts)
+			transientAttempts++
+			if err := sleepWithContext(ctx, wait); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		if resp.StatusCode >= 400 {
+			if parsedOK && env.Code != 0 {
+				return nil, &apiError{StatusCode: resp.StatusCode, Code: env.Code, Msg: env.Msg}
+			}
+			return nil, &apiError{
+				StatusCode: resp.StatusCode,
+				Msg:        fmt.Sprintf("%s %s: %s", method, path, truncateErrSnippet(raw)),
+			}
+		}
+		if !parsedOK {
+			return nil, fmt.Errorf("parse feishu response: %s", truncateErrSnippet(raw))
+		}
+		if env.Code != 0 {
+			return nil, &apiError{StatusCode: resp.StatusCode, Code: env.Code, Msg: env.Msg}
+		}
+		return raw, nil
+	}
+}
+
+func (a *apiClient) doMultipart(ctx context.Context, path string, fields map[string]string, fileField, filename string, data []byte, out any) error {
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for k, v := range fields {
+		if err := mw.WriteField(k, v); err != nil {
+			return fmt.Errorf("write multipart field %s: %w", k, err)
+		}
+	}
+	fw, err := mw.CreateFormFile(fileField, filename)
+	if err != nil {
+		return err
+	}
+	if _, err := fw.Write(data); err != nil {
+		return err
+	}
+	if err := mw.Close(); err != nil {
+		return err
+	}
+	bodyBytes := buf.Bytes()
+	contentType := mw.FormDataContentType()
+
+	refreshedToken := false
+	transientAttempts := 0
+	for {
+		tok, err := a.getTenantToken(ctx)
+		if err != nil {
+			return err
+		}
+
+		reqCtx, cancel := a.requestContext(ctx)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, a.baseURL+path, bytes.NewReader(bodyBytes))
+		if err != nil {
+			cancel()
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", contentType)
+
+		resp, err := a.httpClient.Do(req)
+		if err != nil {
+			cancel()
+			return err
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		cancel()
+		if rerr != nil {
+			return rerr
+		}
+
+		var env struct {
+			Code int             `json:"code"`
+			Msg  string          `json:"msg"`
+			Data json.RawMessage `json:"data"`
+		}
+		parsedOK := json.Unmarshal(raw, &env) == nil
+
+		if isTokenExpiredError(resp.StatusCode, env.Code) && !refreshedToken {
+			a.invalidateToken(tok)
+			refreshedToken = true
+			continue
+		}
+		if isRateLimitOrTransient(resp.StatusCode, env.Code) && transientAttempts < feishuMaxTransientRetries {
+			wait := a.retryWait(resp, transientAttempts)
+			transientAttempts++
+			if err := sleepWithContext(ctx, wait); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if resp.StatusCode >= 400 {
+			if parsedOK && env.Code != 0 {
+				return &apiError{StatusCode: resp.StatusCode, Code: env.Code, Msg: env.Msg}
+			}
+			return &apiError{
+				StatusCode: resp.StatusCode,
+				Msg:        fmt.Sprintf("POST %s: %s", path, truncateErrSnippet(raw)),
+			}
+		}
+		if !parsedOK {
+			return fmt.Errorf("parse feishu upload response: %s", truncateErrSnippet(raw))
+		}
+		if env.Code != 0 {
+			return &apiError{StatusCode: resp.StatusCode, Code: env.Code, Msg: env.Msg}
+		}
+		if out != nil && len(env.Data) > 0 {
+			if err := json.Unmarshal(env.Data, out); err != nil {
+				return fmt.Errorf("decode feishu upload data: %w", err)
+			}
+		}
+		return nil
+	}
+}
+
+// GetBotInfo fetches the bot's own open_id via /open-apis/bot/v3/info.
+func (a *apiClient) GetBotInfo(ctx context.Context) (string, error) {
+	raw, err := a.doJSONRaw(ctx, http.MethodGet, "/open-apis/bot/v3/info", nil)
+	if err != nil {
+		return "", err
+	}
+	var parsed struct {
+		Bot struct {
+			OpenID string `json:"open_id"`
+		} `json:"bot"`
+		Data struct {
+			Bot struct {
+				OpenID string `json:"open_id"`
+			} `json:"bot"`
+			OpenID string `json:"open_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", fmt.Errorf("decode feishu bot info: %w", err)
+	}
+	if parsed.Bot.OpenID != "" {
+		return parsed.Bot.OpenID, nil
+	}
+	if parsed.Data.Bot.OpenID != "" {
+		return parsed.Data.Bot.OpenID, nil
+	}
+	return parsed.Data.OpenID, nil
 }
 
 // SendMessage sends a message to a chat_id (receive_id_type=chat_id) and returns message_id.
@@ -165,6 +545,7 @@ func (a *apiClient) SendMessage(ctx context.Context, chatID, msgType, contentJSO
 		"receive_id": chatID,
 		"msg_type":   msgType,
 		"content":    contentJSON,
+		"uuid":       newFeishuUUID(),
 	}, &data)
 	return data.MessageID, err
 }
@@ -177,6 +558,7 @@ func (a *apiClient) ReplyMessage(ctx context.Context, parentMsgID, msgType, cont
 	payload := map[string]any{
 		"msg_type": msgType,
 		"content":  contentJSON,
+		"uuid":     newFeishuUUID(),
 	}
 	if inThread {
 		payload["reply_in_thread"] = true
@@ -185,7 +567,8 @@ func (a *apiClient) ReplyMessage(ctx context.Context, parentMsgID, msgType, cont
 	return data.MessageID, err
 }
 
-// PatchMessage updates an interactive card message in-place (fallback when CardKit is unavailable).
+// PatchMessage updates an interactive card message in-place (fallback when CardKit is unavailable
+// or to update expired/canceled approval cards).
 func (a *apiClient) PatchMessage(ctx context.Context, msgID, contentJSON string) error {
 	return a.doJSON(ctx, http.MethodPatch, "/open-apis/im/v1/messages/"+url.PathEscape(msgID), map[string]any{
 		"content": contentJSON,
@@ -210,19 +593,21 @@ func (a *apiClient) StreamCardElement(ctx context.Context, cardID, elementID, co
 	return a.doJSON(ctx, http.MethodPut, path, map[string]any{
 		"content":  content,
 		"sequence": seq,
+		"uuid":     newFeishuUUID(),
 	}, nil)
 }
 
-// UpdateCardSettings updates CardKit v1 card settings (e.g. closing streaming_mode).
+// UpdateCardSettings updates CardKit v1 card settings (e.g. closing streaming_mode & summary).
 func (a *apiClient) UpdateCardSettings(ctx context.Context, cardID string, settingsJSON string, seq int) error {
 	path := fmt.Sprintf("/open-apis/cardkit/v1/cards/%s/settings", url.PathEscape(cardID))
 	return a.doJSON(ctx, http.MethodPatch, path, map[string]any{
 		"settings": settingsJSON,
 		"sequence": seq,
+		"uuid":     newFeishuUUID(),
 	}, nil)
 }
 
-// UpdateCardFull replaces the entire CardKit v1 card entity JSON.
+// UpdateCardFull replaces the entire CardKit v1 card entity JSON (used as Finish fallback).
 func (a *apiClient) UpdateCardFull(ctx context.Context, cardID, cardJSON string, seq int) error {
 	path := fmt.Sprintf("/open-apis/cardkit/v1/cards/%s", url.PathEscape(cardID))
 	return a.doJSON(ctx, http.MethodPut, path, map[string]any{
@@ -231,6 +616,7 @@ func (a *apiClient) UpdateCardFull(ctx context.Context, cardID, cardJSON string,
 			"data": cardJSON,
 		},
 		"sequence": seq,
+		"uuid":     newFeishuUUID(),
 	}, nil)
 }
 
@@ -262,7 +648,7 @@ func (a *apiClient) GetMessage(ctx context.Context, messageID string) (string, e
 	if len(data.Items) == 0 {
 		return "", nil
 	}
-	return extractFeishuMessageText(data.Items[0].MsgType, data.Items[0].Body.Content), nil
+	return extractFeishuMessageSummary(data.Items[0].MsgType, data.Items[0].Body.Content), nil
 }
 
 type feishuMessageItem struct {
@@ -300,7 +686,7 @@ func (a *apiClient) ListHistory(ctx context.Context, containerType, containerID 
 		if ms, err := strconv.ParseInt(it.CreateTime, 10, 64); err == nil && ms > 0 {
 			ts = time.UnixMilli(ms).UTC().Format("2006-01-02 15:04:05")
 		}
-		txt := extractFeishuMessageText(it.MsgType, it.Body.Content)
+		txt := extractFeishuMessageSummary(it.MsgType, it.Body.Content)
 		if txt == "" {
 			txt = "[" + it.MsgType + "]"
 		}
@@ -332,138 +718,116 @@ func (a *apiClient) ListChatMembers(ctx context.Context, chatID string, limit in
 	return data.Items, err
 }
 
-// DownloadResource downloads an inbound message image or file attachment.
+// DownloadResource downloads an inbound message image or file attachment with token-expiry
+// and rate-limit retries and a strict MaxAssetBytes cap.
 func (a *apiClient) DownloadResource(ctx context.Context, messageID, fileKey, resType string) ([]byte, string, error) {
-	tok, err := a.getTenantToken(ctx)
-	if err != nil {
-		return nil, "", err
-	}
 	u := fmt.Sprintf("%s/open-apis/im/v1/messages/%s/resources/%s?type=%s",
 		a.baseURL, url.PathEscape(messageID), url.PathEscape(fileKey), url.QueryEscape(resType))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
 
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		return nil, "", err
+	refreshedToken := false
+	transientAttempts := 0
+	for {
+		tok, err := a.getTenantToken(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		reqCtx, cancel := a.requestContext(ctx)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
+		if err != nil {
+			cancel()
+			return nil, "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+
+		resp, err := a.httpClient.Do(req)
+		if err != nil {
+			cancel()
+			return nil, "", err
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			errRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			cancel()
+
+			var ae struct {
+				Code int    `json:"code"`
+				Msg  string `json:"msg"`
+			}
+			_ = json.Unmarshal(errRaw, &ae)
+
+			if isTokenExpiredError(resp.StatusCode, ae.Code) && !refreshedToken {
+				a.invalidateToken(tok)
+				refreshedToken = true
+				continue
+			}
+			if isRateLimitOrTransient(resp.StatusCode, ae.Code) && transientAttempts < feishuMaxTransientRetries {
+				wait := a.retryWait(resp, transientAttempts)
+				transientAttempts++
+				if err := sleepWithContext(ctx, wait); err != nil {
+					return nil, "", err
+				}
+				continue
+			}
+			if ae.Code != 0 {
+				return nil, "", &apiError{StatusCode: resp.StatusCode, Code: ae.Code, Msg: ae.Msg}
+			}
+			return nil, "", fmt.Errorf("feishu download HTTP %d: %s", resp.StatusCode, truncateErrSnippet(errRaw))
+		}
+
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, session.MaxAssetBytes+1))
+		ct := resp.Header.Get("Content-Type")
+		_ = resp.Body.Close()
+		cancel()
+		if rerr != nil {
+			return nil, "", rerr
+		}
+		if len(data) > session.MaxAssetBytes {
+			return nil, "", fmt.Errorf("feishu resource exceeds max size (%d bytes)", session.MaxAssetBytes)
+		}
+		return data, ct, nil
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, "", fmt.Errorf("feishu download HTTP %d: %s", resp.StatusCode, string(b))
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, session.MaxAssetBytes+1))
-	if err != nil {
-		return nil, "", err
-	}
-	if len(data) > session.MaxAssetBytes {
-		return nil, "", fmt.Errorf("feishu resource exceeds max size (%d bytes)", session.MaxAssetBytes)
-	}
-	return data, resp.Header.Get("Content-Type"), nil
 }
 
 // UploadImage uploads an image and returns Feishu's image_key.
 func (a *apiClient) UploadImage(ctx context.Context, filename string, data []byte) (string, error) {
-	tok, err := a.getTenantToken(ctx)
+	if len(data) > feishuMaxImageUploadBytes {
+		return "", fmt.Errorf("feishu image %q (%d bytes) exceeds 10 MiB upload limit", filename, len(data))
+	}
+	var out struct {
+		ImageKey string `json:"image_key"`
+	}
+	err := a.doMultipart(ctx, "/open-apis/im/v1/images", map[string]string{
+		"image_type": "message",
+	}, "image", filename, data, &out)
 	if err != nil {
 		return "", err
 	}
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	_ = mw.WriteField("image_type", "message")
-	fw, err := mw.CreateFormFile("image", filename)
-	if err != nil {
-		return "", err
+	if out.ImageKey == "" {
+		return "", &apiError{Msg: "empty image_key in response"}
 	}
-	if _, err := fw.Write(data); err != nil {
-		return "", err
-	}
-	if err := mw.Close(); err != nil {
-		return "", err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/open-apis/im/v1/images", &buf)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	var env struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			ImageKey string `json:"image_key"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&env); err != nil {
-		return "", err
-	}
-	if env.Code != 0 || env.Data.ImageKey == "" {
-		return "", &apiError{Code: env.Code, Msg: env.Msg}
-	}
-	return env.Data.ImageKey, nil
+	return out.ImageKey, nil
 }
 
 // UploadFile uploads a file and returns Feishu's file_key.
 func (a *apiClient) UploadFile(ctx context.Context, filename string, data []byte) (string, error) {
-	tok, err := a.getTenantToken(ctx)
+	if len(data) > feishuMaxFileUploadBytes {
+		return "", fmt.Errorf("feishu file %q (%d bytes) exceeds 30 MiB upload limit", filename, len(data))
+	}
+	var out struct {
+		FileKey string `json:"file_key"`
+	}
+	err := a.doMultipart(ctx, "/open-apis/im/v1/files", map[string]string{
+		"file_type": feishuFileType(filename),
+		"file_name": filename,
+	}, "file", filename, data, &out)
 	if err != nil {
 		return "", err
 	}
-	fileType := feishuFileType(filename)
-
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	_ = mw.WriteField("file_type", fileType)
-	_ = mw.WriteField("file_name", filename)
-	fw, err := mw.CreateFormFile("file", filename)
-	if err != nil {
-		return "", err
+	if out.FileKey == "" {
+		return "", &apiError{Msg: "empty file_key in response"}
 	}
-	if _, err := fw.Write(data); err != nil {
-		return "", err
-	}
-	if err := mw.Close(); err != nil {
-		return "", err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/open-apis/im/v1/files", &buf)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	var env struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			FileKey string `json:"file_key"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&env); err != nil {
-		return "", err
-	}
-	if env.Code != 0 || env.Data.FileKey == "" {
-		return "", &apiError{Code: env.Code, Msg: env.Msg}
-	}
-	return env.Data.FileKey, nil
+	return out.FileKey, nil
 }
 
 func feishuFileType(filename string) string {
@@ -483,4 +847,10 @@ func feishuFileType(filename string) string {
 	default:
 		return "stream"
 	}
+}
+
+func newFeishuUUID() string {
+	var b [16]byte
+	_, _ = cryptorand.Read(b[:])
+	return "weft_" + hex.EncodeToString(b[:])
 }

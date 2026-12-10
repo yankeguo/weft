@@ -2,10 +2,21 @@ package feishu
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net/http"
+	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -16,11 +27,54 @@ import (
 	"github.com/yankeguo/weft/internal/tools"
 )
 
-var mentionPlaceholderRe = regexp.MustCompile(`@_user_\d+\s*`)
+const (
+	// feishuMaxCardBodyBytes leaves comfortable headroom for Card JSON 2.0 wrapper,
+	// header, and JSON escaping under Feishu's hard 30 KB interactive card limit.
+	feishuMaxCardBodyBytes = 24000
+
+	feishuStreamElemID = "weft_md_body"
+
+	maxEventDedupEntries    = 4096
+	eventDedupTTL           = 10 * time.Minute
+	maxCardCacheEntries     = 1024
+	cardCacheTTL            = 10 * time.Minute
+	maxMessageWorkers       = 64
+	maxPostImages           = 10
+	maxInboundTotalBytes    = 40 << 20 // 40 MiB total per inbound message
+	botInfoNegativeCacheTTL = 30 * time.Second
+)
+
+var (
+	mentionPlaceholderRe = regexp.MustCompile(`@_user_\d+\s*`)
+	validCardColors      = map[string]bool{
+		"blue":      true,
+		"wathet":    true,
+		"turquoise": true,
+		"green":     true,
+		"yellow":    true,
+		"orange":    true,
+		"red":       true,
+		"carmine":   true,
+		"violet":    true,
+		"purple":    true,
+		"indigo":    true,
+		"grey":      true,
+		"default":   true,
+	}
+)
+
+type cachedCardResp struct {
+	data      []byte
+	updatedAt time.Time
+}
+
+type feishuThreadMeta struct {
+	threadID string
+}
 
 // Driver implements the Feishu/Lark channel (`type: feishu`) using WebSocket long
 // connections (default) or HTTP webhooks, CardKit v1 streaming cards (with classic
-// card PATCH fallback), interactive approval cards, and Feishu-native dynamic tools.
+// card PATCH fallback), Card JSON 2.0 interactive approval cards, and Feishu-native tools.
 type Driver struct {
 	cfg        *config.ChannelConfig
 	api        *apiClient
@@ -28,20 +82,40 @@ type Driver struct {
 	broker     *channel.ApprovalBroker
 	httpClient *http.Client
 
-	mu    sync.Mutex
-	onMsg func(context.Context, channel.InboundMessage)
+	mu             sync.Mutex
+	onMsg          func(context.Context, channel.InboundMessage)
+	runCtx         context.Context
+	runCancel      context.CancelFunc
+	closing        bool
+	eventDedup     map[string]time.Time
+	cardEventCache map[string]cachedCardResp // event_id -> idempotent callback response
+	approvalCache  map[string]cachedCardResp // approval_id -> finalized callback response
+
+	logMu sync.Mutex
+	logf  func(format string, args ...any)
+
+	botMu            sync.Mutex
+	botOpenID        string
+	botFetchFailedAt time.Time
+
+	procSem chan struct{}
+	wg      sync.WaitGroup
 }
 
 // New creates a new Feishu channel Driver.
 func New(cfg *config.ChannelConfig, httpClient *http.Client) *Driver {
 	baseURL := cfg.EffectiveFeishuBaseURL()
 	d := &Driver{
-		cfg:        cfg,
-		api:        newAPIClient(baseURL, cfg.AppID, cfg.AppSecret, httpClient),
-		broker:     channel.NewApprovalBroker(),
-		httpClient: httpClient,
+		cfg:            cfg,
+		api:            newAPIClient(baseURL, cfg.AppID, cfg.AppSecret, httpClient),
+		broker:         channel.NewApprovalBroker(),
+		httpClient:     httpClient,
+		eventDedup:     make(map[string]time.Time),
+		cardEventCache: make(map[string]cachedCardResp),
+		approvalCache:  make(map[string]cachedCardResp),
+		procSem:        make(chan struct{}, maxMessageWorkers),
 	}
-	d.ws = newWSClient(baseURL, cfg.AppID, cfg.AppSecret, httpClient, d.handleWSData)
+	d.ws = newWSClient(cfg.Name, baseURL, cfg.AppID, cfg.AppSecret, httpClient, d.handleWSData)
 	return d
 }
 
@@ -59,6 +133,32 @@ func (d *Driver) Capabilities() channel.Capabilities {
 		GroupChats:      true,
 		InteractiveCard: true,
 		MarkdownDialect: "Feishu Card 2.0 Markdown (headings, bold, italic, lists, fenced code blocks, links, compact tables)",
+		MaxMessageBytes: feishuMaxCardBodyBytes,
+	}
+}
+
+// SetLogger implements channel.LoggerAware so operational diagnostics flow through Runtime's logger.
+func (d *Driver) SetLogger(logf func(format string, args ...any)) {
+	d.logMu.Lock()
+	d.logf = logf
+	d.logMu.Unlock()
+	if d.ws != nil {
+		d.ws.setLogger(logf)
+	}
+}
+
+func (d *Driver) log(format string, args ...any) {
+	d.logMu.Lock()
+	fn := d.logf
+	d.logMu.Unlock()
+	if fn != nil {
+		fn(format, args...)
+	}
+}
+
+func (d *Driver) recoverPanic(where string) {
+	if r := recover(); r != nil {
+		d.log("[channel:%s] recovered panic in %s: %v", d.cfg.Name, where, r)
 	}
 }
 
@@ -70,22 +170,50 @@ func (d *Driver) RegisterHTTP(mux *http.ServeMux) {
 }
 
 func (d *Driver) Start(ctx context.Context, onMessage func(context.Context, channel.InboundMessage)) error {
+	runCtx, runCancel := context.WithCancel(ctx)
 	d.mu.Lock()
 	d.onMsg = onMessage
+	d.runCtx = runCtx
+	d.runCancel = runCancel
+	d.closing = false
 	d.mu.Unlock()
 
+	defer func() {
+		d.mu.Lock()
+		d.closing = true
+		d.mu.Unlock()
+		runCancel()
+		d.wg.Wait()
+	}()
+
 	if d.cfg.EffectiveMode() == config.ChannelModeWebhook {
-		<-ctx.Done()
+		if strings.TrimSpace(d.cfg.VerifyToken) == "" && strings.TrimSpace(d.cfg.EncryptKey) == "" {
+			d.log("[channel:%s] WARNING: feishu webhook mode has neither verify_token nor encrypt_key configured", d.cfg.Name)
+		}
+		<-runCtx.Done()
 		return nil
 	}
-	return d.ws.Run(ctx)
+	return d.ws.Run(runCtx)
 }
 
 func (d *Driver) Close() error {
-	if d.ws != nil {
-		return d.ws.Close()
+	d.mu.Lock()
+	d.closing = true
+	cancel := d.runCancel
+	d.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
 	}
-	return nil
+	var err error
+	if d.ws != nil {
+		err = d.ws.Close()
+	}
+	if d.api != nil {
+		d.api.Close()
+	}
+	d.wg.Wait()
+	return err
 }
 
 func (d *Driver) OnSessionReset(sessionKey string) {
@@ -96,13 +224,19 @@ func (d *Driver) AttachStateStore(st *channel.StateStore) {
 	d.broker.AttachStateStore(st)
 }
 
+// NewResponder returns a lazy TurnResponder; streaming cards and reactions are deferred
+// until OnRunStart or the first streaming/tool event so slash commands send one clean card.
 func (d *Driver) NewResponder(ctx context.Context, inbound channel.InboundMessage) (channel.TurnResponder, error) {
-	r := &feishuResponder{
-		driver:  d,
-		inbound: inbound,
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	r.startTurn(ctx)
-	return r, nil
+	return &feishuResponder{
+		driver:       d,
+		inbound:      inbound,
+		turnCtx:      ctx,
+		stream:       channel.NewStreamBuffer(),
+		approvalMsgs: make(map[string]string),
+	}, nil
 }
 
 // ToolsForTurn exposes both common capability tools (send_file, send_image, read_history, react)
@@ -123,12 +257,181 @@ func (d *Driver) ToolsForTurn(inbound channel.InboundMessage, _ channel.TurnResp
 	return list
 }
 
-// handleWSData dispatches incoming pbbp2 data frames ("event" or "card").
-func (d *Driver) handleWSData(ctx context.Context, msgType string, payload []byte) ([]byte, error) {
-	if msgType == "card" {
-		return d.handleCardAction(payload)
+func (d *Driver) getBotOpenID(ctx context.Context) string {
+	d.botMu.Lock()
+	if d.botOpenID != "" {
+		id := d.botOpenID
+		d.botMu.Unlock()
+		return id
 	}
-	// Standard event envelope (schema 2.0).
+	if !d.botFetchFailedAt.IsZero() && time.Since(d.botFetchFailedAt) < botInfoNegativeCacheTTL {
+		d.botMu.Unlock()
+		return ""
+	}
+	d.botMu.Unlock()
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	id, err := d.api.GetBotInfo(fetchCtx)
+
+	d.botMu.Lock()
+	defer d.botMu.Unlock()
+	if err == nil && id != "" {
+		d.botOpenID = id
+		d.botFetchFailedAt = time.Time{}
+		return id
+	}
+	if d.botOpenID != "" {
+		return d.botOpenID
+	}
+	d.botFetchFailedAt = time.Now()
+	if err != nil {
+		d.log("[channel:%s] fetch bot open_id failed (falling back to mention heuristic): %v", d.cfg.Name, err)
+	}
+	return ""
+}
+
+func (d *Driver) markEventSeen(eventID string) bool {
+	if eventID == "" {
+		return true
+	}
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ts, ok := d.eventDedup[eventID]; ok && now.Sub(ts) < eventDedupTTL {
+		return false
+	}
+	if len(d.eventDedup) >= maxEventDedupEntries {
+		cutoff := now.Add(-eventDedupTTL)
+		for k, ts := range d.eventDedup {
+			if ts.Before(cutoff) {
+				delete(d.eventDedup, k)
+			}
+		}
+		if len(d.eventDedup) >= maxEventDedupEntries {
+			var oldestKey string
+			var oldestTS time.Time
+			for k, ts := range d.eventDedup {
+				if oldestKey == "" || ts.Before(oldestTS) {
+					oldestKey = k
+					oldestTS = ts
+				}
+			}
+			if oldestKey != "" {
+				delete(d.eventDedup, oldestKey)
+			}
+		}
+	}
+	d.eventDedup[eventID] = now
+	return true
+}
+
+func (d *Driver) getCachedCardEvent(eventID string) ([]byte, bool) {
+	if eventID == "" {
+		return nil, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entry, ok := d.cardEventCache[eventID]
+	if !ok || time.Since(entry.updatedAt) >= cardCacheTTL {
+		return nil, false
+	}
+	return append([]byte(nil), entry.data...), true
+}
+
+func (d *Driver) putCachedCardEvent(eventID string, data []byte) {
+	if eventID == "" || len(data) == 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	pruneCardCacheLocked(d.cardEventCache)
+	d.cardEventCache[eventID] = cachedCardResp{
+		data:      append([]byte(nil), data...),
+		updatedAt: time.Now(),
+	}
+}
+
+func (d *Driver) getCachedApprovalOutcome(aprID string) ([]byte, bool) {
+	if aprID == "" {
+		return nil, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entry, ok := d.approvalCache[aprID]
+	if !ok || time.Since(entry.updatedAt) >= cardCacheTTL {
+		return nil, false
+	}
+	return append([]byte(nil), entry.data...), true
+}
+
+func (d *Driver) putCachedApprovalOutcome(aprID string, data []byte) {
+	if aprID == "" || len(data) == 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	pruneCardCacheLocked(d.approvalCache)
+	d.approvalCache[aprID] = cachedCardResp{
+		data:      append([]byte(nil), data...),
+		updatedAt: time.Now(),
+	}
+}
+
+func pruneCardCacheLocked(cache map[string]cachedCardResp) {
+	if len(cache) < maxCardCacheEntries {
+		return
+	}
+	cutoff := time.Now().Add(-cardCacheTTL)
+	for k, v := range cache {
+		if v.updatedAt.Before(cutoff) {
+			delete(cache, k)
+		}
+	}
+	if len(cache) >= maxCardCacheEntries {
+		var oldestKey string
+		var oldestTS time.Time
+		for k, v := range cache {
+			if oldestKey == "" || v.updatedAt.Before(oldestTS) {
+				oldestKey = k
+				oldestTS = v.updatedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(cache, oldestKey)
+		}
+	}
+}
+
+func (d *Driver) dispatchMessageEvent(rawEvent json.RawMessage) {
+	d.mu.Lock()
+	if d.closing {
+		d.mu.Unlock()
+		return
+	}
+	ctx := d.runCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.wg.Add(1)
+	d.mu.Unlock()
+
+	eventCopy := append(json.RawMessage(nil), rawEvent...)
+	go func() {
+		defer d.wg.Done()
+		defer d.recoverPanic("processMessageEvent")
+		select {
+		case d.procSem <- struct{}{}:
+			defer func() { <-d.procSem }()
+		case <-ctx.Done():
+			return
+		}
+		d.processMessageEvent(ctx, eventCopy)
+	}()
+}
+
+// handleWSData dispatches incoming pbbp2 data frames ("event" or "card") and webhook events.
+func (d *Driver) handleWSData(ctx context.Context, msgType string, payload []byte) ([]byte, error) {
 	var env struct {
 		Schema string `json:"schema"`
 		Header struct {
@@ -137,52 +440,184 @@ func (d *Driver) handleWSData(ctx context.Context, msgType string, payload []byt
 		} `json:"header"`
 		Event json.RawMessage `json:"event"`
 	}
-	if err := json.Unmarshal(payload, &env); err != nil {
-		return nil, nil
+	_ = json.Unmarshal(payload, &env)
+
+	if msgType == "card" || env.Header.EventType == "card.action.trigger" {
+		return d.handleCardAction(env.Header.EventID, payload)
 	}
-	switch env.Header.EventType {
-	case "im.message.receive_v1":
-		go d.processMessageEvent(context.Background(), env.Event)
-	case "card.action.trigger":
-		return d.handleCardAction(payload)
+	if env.Header.EventType == "im.message.receive_v1" {
+		if !d.markEventSeen(env.Header.EventID) {
+			return nil, nil
+		}
+		d.dispatchMessageEvent(env.Event)
 	}
 	return nil, nil
 }
 
-// handleWebhookHTTP handles optional Feishu HTTP webhook callbacks (URL challenge + events + card actions).
+// handleWebhookHTTP handles optional Feishu HTTP webhook callbacks (URL challenge + events + card actions),
+// verifying X-Lark-Signature, decrypting AES-256-CBC EncryptKey payloads, and checking VerifyToken.
 func (d *Driver) handleWebhookHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	var raw map[string]any
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&raw); err != nil {
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if token := strings.TrimSpace(d.cfg.VerifyToken); token != "" {
-		got, _ := raw["token"].(string)
-		if hdr, ok := raw["header"].(map[string]any); ok && got == "" {
-			got, _ = hdr["token"].(string)
+
+	payload := rawBody
+	encKey := strings.TrimSpace(d.cfg.EncryptKey)
+	hasSig := false
+	if encKey != "" {
+		sig := strings.TrimSpace(r.Header.Get("X-Lark-Signature"))
+		if sig != "" {
+			ts := r.Header.Get("X-Lark-Request-Timestamp")
+			nonce := r.Header.Get("X-Lark-Request-Nonce")
+			if !verifyFeishuSignature(ts, nonce, encKey, rawBody, sig) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			hasSig = true
 		}
-		if got != token {
+
+		var encWrap struct {
+			Encrypt string `json:"encrypt"`
+		}
+		if json.Unmarshal(rawBody, &encWrap) != nil || encWrap.Encrypt == "" {
+			// Do not permit plaintext downgrade when EncryptKey is configured.
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		plain, derr := decryptFeishuPayload(encWrap.Encrypt, encKey)
+		if derr != nil {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		payload = plain
+	}
+
+	var meta struct {
+		Type      string `json:"type"`
+		Challenge string `json:"challenge"`
+		Token     string `json:"token"`
+		Header    struct {
+			Token string `json:"token"`
+		} `json:"header"`
+	}
+	if err := json.Unmarshal(payload, &meta); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	// Feishu omits X-Lark-Signature on initial url_verification requests, but requires
+	// signature verification on all subsequent event/card callbacks when EncryptKey is set.
+	isChallenge := meta.Type == "url_verification" && meta.Challenge != ""
+	if encKey != "" && !hasSig && !isChallenge {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	if token := strings.TrimSpace(d.cfg.VerifyToken); token != "" {
+		got := meta.Token
+		if got == "" {
+			got = meta.Header.Token
+		}
+		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 	}
-	if challenge, ok := raw["challenge"].(string); ok && challenge != "" {
+
+	if meta.Challenge != "" {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"challenge": challenge})
+		_ = json.NewEncoder(w).Encode(map[string]string{"challenge": meta.Challenge})
 		return
 	}
-	payload, _ := json.Marshal(raw)
-	respData, _ := d.handleWSData(r.Context(), "", payload)
+
+	respData, herr := d.handleWSData(r.Context(), "", payload)
+	if herr != nil {
+		d.log("[channel:%s] webhook handler error: %v", d.cfg.Name, herr)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if len(respData) > 0 {
 		_, _ = w.Write(respData)
 		return
 	}
 	_, _ = w.Write([]byte(`{"ok":true}`))
+}
+
+// verifyFeishuSignature checks X-Lark-Signature = hex(SHA256(timestamp + nonce + encryptKey + rawBody)).
+func verifyFeishuSignature(timestamp, nonce, encryptKey string, rawBody []byte, gotSig string) bool {
+	if timestamp == "" || nonce == "" || encryptKey == "" || gotSig == "" {
+		return false
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte(timestamp))
+	_, _ = h.Write([]byte(nonce))
+	_, _ = h.Write([]byte(encryptKey))
+	_, _ = h.Write(rawBody)
+	wantHex := hex.EncodeToString(h.Sum(nil))
+	gotLower := strings.ToLower(strings.TrimSpace(gotSig))
+	return subtle.ConstantTimeCompare([]byte(wantHex), []byte(gotLower)) == 1
+}
+
+// decryptFeishuPayload decrypts a Feishu webhook {"encrypt":"..."} value using AES-256-CBC
+// with key = SHA256(encryptKey), 16-byte IV prefix, and constant-time PKCS#7 unpadding.
+func decryptFeishuPayload(encB64, encryptKey string) ([]byte, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encB64))
+	if err != nil {
+		return nil, errors.New("invalid base64 payload")
+	}
+	if len(raw) < aes.BlockSize*2 || (len(raw)-aes.BlockSize)%aes.BlockSize != 0 {
+		return nil, errors.New("invalid ciphertext length")
+	}
+	key := sha256.Sum256([]byte(encryptKey))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	iv := raw[:aes.BlockSize]
+	ciphertext := raw[aes.BlockSize:]
+	plain := make([]byte, len(ciphertext))
+	cipher.NewCBCDecrypter(block, iv).CryptBlocks(plain, ciphertext)
+	return pkcs7Unpad(plain, aes.BlockSize)
+}
+
+func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
+	if len(data) == 0 || len(data)%blockSize != 0 {
+		return nil, errors.New("invalid ciphertext padding")
+	}
+	padByte := data[len(data)-1]
+	pad := int(padByte)
+	valid := subtle.ConstantTimeLessOrEq(1, pad) & subtle.ConstantTimeLessOrEq(pad, blockSize)
+	start := len(data) - blockSize
+	for i := 0; i < blockSize; i++ {
+		inPad := subtle.ConstantTimeLessOrEq(blockSize-i, pad)
+		eq := subtle.ConstantTimeByteEq(data[start+i], padByte)
+		valid &= (1 - inPad) | eq
+	}
+	if valid != 1 {
+		return nil, errors.New("invalid ciphertext padding")
+	}
+	return data[:len(data)-pad], nil
+}
+
+type feishuMention struct {
+	Key string `json:"key"`
+	ID  struct {
+		OpenID string `json:"open_id"`
+	} `json:"id"`
+	Name string `json:"name"`
 }
 
 type feishuReceiveEvent struct {
@@ -195,20 +630,15 @@ type feishuReceiveEvent struct {
 		SenderType string `json:"sender_type"`
 	} `json:"sender"`
 	Message struct {
-		MessageID   string `json:"message_id"`
-		RootID      string `json:"root_id"`
-		ParentID    string `json:"parent_id"`
-		ChatID      string `json:"chat_id"`
-		ChatType    string `json:"chat_type"` // "p2p" | "group"
-		MessageType string `json:"message_type"`
-		Content     string `json:"content"`
-		Mentions    []struct {
-			Key  string `json:"key"`
-			ID   struct {
-				OpenID string `json:"open_id"`
-			} `json:"id"`
-			Name string `json:"name"`
-		} `json:"mentions"`
+		MessageID   string          `json:"message_id"`
+		RootID      string          `json:"root_id"`
+		ParentID    string          `json:"parent_id"`
+		ThreadID    string          `json:"thread_id"`
+		ChatID      string          `json:"chat_id"`
+		ChatType    string          `json:"chat_type"` // "p2p" | "group"
+		MessageType string          `json:"message_type"`
+		Content     string          `json:"content"`
+		Mentions    []feishuMention `json:"mentions"`
 	} `json:"message"`
 }
 
@@ -227,26 +657,104 @@ func (d *Driver) processMessageEvent(ctx context.Context, rawEvent json.RawMessa
 	}
 
 	isGroup := msg.ChatType != "p2p" && msg.ChatType != ""
-	mentionedBot := !isGroup || len(msg.Mentions) > 0
 
-	text := extractFeishuMessageText(msg.MessageType, msg.Content)
-	text = strings.TrimSpace(mentionPlaceholderRe.ReplaceAllString(text, ""))
+	var botOpenID string
+	var mentionedBot bool
+	if !isGroup {
+		mentionedBot = true
+	} else {
+		botOpenID = d.getBotOpenID(ctx)
+		if botOpenID != "" {
+			for _, m := range msg.Mentions {
+				if m.ID.OpenID == botOpenID {
+					mentionedBot = true
+					break
+				}
+			}
+			if !mentionedBot && msg.MessageType == "post" {
+				mentionedBot = postMentionsUserID(msg.Content, botOpenID)
+			}
+		} else {
+			// Fallback when bot/v3/info is unavailable: require at least one specific (non-@all) mention.
+			for _, m := range msg.Mentions {
+				if m.Key != "@_all" {
+					mentionedBot = true
+					break
+				}
+			}
+		}
+	}
 
-	var attachments []channel.InboundAttachment
+	// Skip heavy media/quote downloads when the message will be ignored by group policy or ACL.
+	senderID := ev.Sender.SenderID.OpenID
+	if senderID == "" {
+		senderID = ev.Sender.SenderID.UserID
+	}
+	if !d.cfg.AllowsUser(senderID) {
+		return
+	}
+	if isGroup {
+		if !d.cfg.AllowsChat(msg.ChatID) {
+			return
+		}
+		switch d.cfg.EffectiveGroupPolicy() {
+		case config.GroupPolicyDisabled:
+			return
+		case config.GroupPolicyMention:
+			if !mentionedBot {
+				return
+			}
+		}
+	}
+
+	text := extractFeishuMessageTextForBot(msg.MessageType, msg.Content, botOpenID)
+	text = cleanFeishuMentions(text, msg.Mentions, botOpenID)
+
+	var (
+		attachments []channel.InboundAttachment
+		mediaNotes  []string
+		totalBytes  int
+	)
+	addAttachment := func(kind, rawName, fallbackExt, resType, key string) {
+		data, ct, err := d.api.DownloadResource(ctx, msg.MessageID, key, resType)
+		if err != nil {
+			d.log("[channel:%s] download %s %q failed: %v", d.cfg.Name, kind, key, err)
+			label := rawName
+			if label == "" {
+				label = key
+			}
+			mediaNotes = append(mediaNotes, fmt.Sprintf("[附件下载失败: %s (%v)]", label, err))
+			return
+		}
+		if len(data) == 0 {
+			return
+		}
+		if totalBytes+len(data) > maxInboundTotalBytes {
+			mediaNotes = append(mediaNotes, fmt.Sprintf("[附件已跳过: 超出单条消息总大小限制 (%d MiB)]", maxInboundTotalBytes>>20))
+			return
+		}
+		totalBytes += len(data)
+		ext := fallbackExt
+		if kind == "image" {
+			ext = extFromContentType(ct)
+		}
+		fallbackName := sanitizeAttachmentFilename(key, "attachment") + ext
+		fname := sanitizeAttachmentFilename(rawName, fallbackName)
+		attachments = append(attachments, channel.InboundAttachment{
+			Kind:     kind,
+			Filename: fname,
+			MIMEType: ct,
+			Data:     data,
+		})
+	}
+
 	switch msg.MessageType {
 	case "image":
 		var ic struct {
 			ImageKey string `json:"image_key"`
 		}
 		if json.Unmarshal([]byte(msg.Content), &ic) == nil && ic.ImageKey != "" {
-			if data, ct, err := d.api.DownloadResource(ctx, msg.MessageID, ic.ImageKey, "image"); err == nil && len(data) > 0 {
-				attachments = append(attachments, channel.InboundAttachment{
-					Kind:     "image",
-					Filename: ic.ImageKey + ".png",
-					MIMEType: ct,
-					Data:     data,
-				})
-			}
+			addAttachment("image", "", ".png", "image", ic.ImageKey)
 		}
 	case "file":
 		var fc struct {
@@ -254,29 +762,40 @@ func (d *Driver) processMessageEvent(ctx context.Context, rawEvent json.RawMessa
 			FileName string `json:"file_name"`
 		}
 		if json.Unmarshal([]byte(msg.Content), &fc) == nil && fc.FileKey != "" {
-			if data, ct, err := d.api.DownloadResource(ctx, msg.MessageID, fc.FileKey, "file"); err == nil && len(data) > 0 {
-				fname := fc.FileName
-				if fname == "" {
-					fname = fc.FileKey + ".bin"
-				}
-				attachments = append(attachments, channel.InboundAttachment{
-					Kind:     "file",
-					Filename: fname,
-					MIMEType: ct,
-					Data:     data,
-				})
-			}
+			addAttachment("file", fc.FileName, ".bin", "file", fc.FileKey)
+		}
+	case "audio":
+		var ac struct {
+			FileKey string `json:"file_key"`
+		}
+		if json.Unmarshal([]byte(msg.Content), &ac) == nil && ac.FileKey != "" {
+			addAttachment("file", ac.FileKey+".opus", ".opus", "file", ac.FileKey)
+		}
+	case "media":
+		var mc struct {
+			FileKey  string `json:"file_key"`
+			FileName string `json:"file_name"`
+		}
+		if json.Unmarshal([]byte(msg.Content), &mc) == nil && mc.FileKey != "" {
+			addAttachment("file", mc.FileName, ".mp4", "file", mc.FileKey)
 		}
 	case "post":
-		for _, imgKey := range extractPostImageKeys(msg.Content) {
-			if data, ct, err := d.api.DownloadResource(ctx, msg.MessageID, imgKey, "image"); err == nil && len(data) > 0 {
-				attachments = append(attachments, channel.InboundAttachment{
-					Kind:     "image",
-					Filename: imgKey + ".png",
-					MIMEType: ct,
-					Data:     data,
-				})
-			}
+		imgKeys := extractPostImageKeys(msg.Content)
+		if len(imgKeys) > maxPostImages {
+			mediaNotes = append(mediaNotes, fmt.Sprintf("[富文本包含 %d 张图片，仅下载前 %d 张]", len(imgKeys), maxPostImages))
+			imgKeys = imgKeys[:maxPostImages]
+		}
+		for _, imgKey := range imgKeys {
+			addAttachment("image", "", ".png", "image", imgKey)
+		}
+	}
+
+	if len(mediaNotes) > 0 {
+		notice := strings.Join(mediaNotes, "\n")
+		if text == "" {
+			text = notice
+		} else {
+			text = text + "\n\n" + notice
 		}
 	}
 
@@ -289,16 +808,13 @@ func (d *Driver) processMessageEvent(ctx context.Context, rawEvent json.RawMessa
 
 	threadKey := msg.ChatID
 	if isGroup && d.cfg.EffectiveSessionScope() == config.ChannelSessionScopeThread {
-		if msg.RootID != "" {
+		if msg.ThreadID != "" {
+			threadKey = msg.ChatID + ":" + msg.ThreadID
+		} else if msg.RootID != "" {
 			threadKey = msg.ChatID + ":" + msg.RootID
 		} else {
 			threadKey = msg.ChatID + ":" + msg.MessageID
 		}
-	}
-
-	senderID := ev.Sender.SenderID.OpenID
-	if senderID == "" {
-		senderID = ev.Sender.SenderID.UserID
 	}
 
 	d.mu.Lock()
@@ -308,37 +824,66 @@ func (d *Driver) processMessageEvent(ctx context.Context, rawEvent json.RawMessa
 		return
 	}
 
+	var drvCtx any
+	if msg.ThreadID != "" {
+		drvCtx = feishuThreadMeta{threadID: msg.ThreadID}
+	}
+
 	cb(ctx, channel.InboundMessage{
-		ChannelName:  d.cfg.Name,
-		ChannelType:  config.ChannelTypeFeishu,
-		MessageID:    msg.MessageID,
-		ChatID:       msg.ChatID,
-		ThreadKey:    threadKey,
-		IsGroup:      isGroup,
-		MentionedBot: mentionedBot,
-		SenderID:     senderID,
-		Text:         text,
-		QuotedText:   quotedText,
-		Attachments:  attachments,
-		ReceivedAt:   time.Now().UTC(),
-		DriverContext: feishuMsgAnchor{
-			rootID:    msg.RootID,
-			parentID:  msg.ParentID,
-			messageID: msg.MessageID,
-		},
+		ChannelName:   d.cfg.Name,
+		ChannelType:   config.ChannelTypeFeishu,
+		MessageID:     msg.MessageID,
+		ChatID:        msg.ChatID,
+		ThreadKey:     threadKey,
+		IsGroup:       isGroup,
+		MentionedBot:  mentionedBot,
+		SenderID:      senderID,
+		Text:          text,
+		QuotedText:    quotedText,
+		Attachments:   attachments,
+		ReceivedAt:    time.Now().UTC(),
+		DriverContext: drvCtx,
 	})
 }
 
-type feishuMsgAnchor struct {
-	rootID    string
-	parentID  string
-	messageID string
+func cleanFeishuMentions(text string, mentions []feishuMention, botOpenID string) string {
+	if text == "" {
+		return ""
+	}
+	if botOpenID != "" {
+		for _, m := range mentions {
+			if m.Key == "" {
+				continue
+			}
+			if m.ID.OpenID == botOpenID {
+				text = strings.ReplaceAll(text, m.Key+" ", "")
+				text = strings.ReplaceAll(text, m.Key, "")
+				if m.Name != "" {
+					// Also strip @BotName emitted by "post" `at` elements.
+					text = strings.ReplaceAll(text, "@"+m.Name+" ", "")
+					text = strings.ReplaceAll(text, "@"+m.Name, "")
+				}
+			} else if m.Name != "" {
+				text = strings.ReplaceAll(text, m.Key, "@"+m.Name)
+			}
+		}
+		return strings.TrimSpace(text)
+	}
+	// Fallback when bot open_id is unknown: strip placeholder tokens cleanly.
+	return strings.TrimSpace(mentionPlaceholderRe.ReplaceAllString(text, ""))
 }
 
 // handleCardAction handles Feishu card.action.trigger button clicks synchronously (<3s)
-// to resolve pending tool approvals and return immediate Toast + updated card JSON.
-func (d *Driver) handleCardAction(payload []byte) ([]byte, error) {
+// to resolve pending tool approvals and return immediate Toast + updated Card JSON 2.0.
+func (d *Driver) handleCardAction(eventID string, payload []byte) ([]byte, error) {
+	if cached, ok := d.getCachedCardEvent(eventID); ok {
+		return cached, nil
+	}
+
 	var ev struct {
+		Header struct {
+			EventID string `json:"event_id"`
+		} `json:"header"`
 		Event struct {
 			Operator struct {
 				OpenID string `json:"open_id"`
@@ -351,6 +896,12 @@ func (d *Driver) handleCardAction(payload []byte) ([]byte, error) {
 	}
 	if err := json.Unmarshal(payload, &ev); err != nil {
 		return nil, nil
+	}
+	if eventID == "" {
+		eventID = ev.Header.EventID
+		if cached, ok := d.getCachedCardEvent(eventID); ok {
+			return cached, nil
+		}
 	}
 	val := ev.Event.Action.Value
 	aprID, _ := val["weft_approval_id"].(string)
@@ -365,20 +916,25 @@ func (d *Driver) handleCardAction(payload []byte) ([]byte, error) {
 	}
 	dec, err := channel.ParseApprovalDecision(decRaw)
 	if err != nil {
-		return marshalCardToast("error", "无效的审批操作", ""), nil
+		return marshalCardToast("error", "无效的审批操作"), nil
 	}
 	pending, err := d.broker.Resolve(aprID, dec, operator, d.cfg, true)
 	if err != nil {
-		return marshalCardToast("warning", err.Error(), ""), nil
+		if errors.Is(err, channel.ErrUnauthorizedApprover) {
+			return marshalCardToast("warning", "无权执行此审批操作"), nil
+		}
+		if errors.Is(err, channel.ErrApprovalNotFound) {
+			if cached, ok := d.getCachedApprovalOutcome(aprID); ok {
+				return cached, nil
+			}
+			return marshalCardToast("info", "该审批已处理或已过期"), nil
+		}
+		return marshalCardToast("warning", channel.FormatUserError(err)), nil
 	}
 
-	label := "✅ 已批准（本次）"
+	label := dec.Label()
 	templateColor := "green"
-	switch dec {
-	case channel.DecisionSession:
-		label = "✅ 已批准（本会话始终允许）"
-	case channel.DecisionDeny:
-		label = "❌ 已拒绝"
+	if dec == channel.DecisionDeny {
 		templateColor = "red"
 	}
 
@@ -398,10 +954,12 @@ func (d *Driver) handleCardAction(payload []byte) ([]byte, error) {
 		},
 	}
 	b, _ := json.Marshal(resp)
+	d.putCachedCardEvent(eventID, b)
+	d.putCachedApprovalOutcome(aprID, b)
 	return b, nil
 }
 
-func marshalCardToast(kind, msg, _ string) []byte {
+func marshalCardToast(kind, msg string) []byte {
 	b, _ := json.Marshal(map[string]any{
 		"toast": map[string]any{
 			"type":    kind,
@@ -411,34 +969,73 @@ func marshalCardToast(kind, msg, _ string) []byte {
 	return b
 }
 
+func (d *Driver) sendOrReply(ctx context.Context, inbound channel.InboundMessage, msgType, contentJSON string) (string, error) {
+	if inbound.MessageID != "" {
+		inThread := inbound.IsGroup && d.cfg.EffectiveSessionScope() == config.ChannelSessionScopeThread
+		msgID, err := d.api.ReplyMessage(ctx, inbound.MessageID, msgType, contentJSON, inThread)
+		if err == nil {
+			return msgID, nil
+		}
+		if isNotFoundOrRecalled(err) && inbound.ChatID != "" {
+			d.log("[channel:%s] reply target %s unavailable (%v); falling back to chat send", d.cfg.Name, inbound.MessageID, err)
+			return d.api.SendMessage(ctx, inbound.ChatID, msgType, contentJSON)
+		}
+		return "", err
+	}
+	return d.api.SendMessage(ctx, inbound.ChatID, msgType, contentJSON)
+}
+
+func (d *Driver) sendToolMessage(ctx context.Context, inbound channel.InboundMessage, msgType, contentJSON string) (string, error) {
+	inThread := inbound.IsGroup && d.cfg.EffectiveSessionScope() == config.ChannelSessionScopeThread
+	if inThread && inbound.MessageID != "" {
+		return d.sendOrReply(ctx, inbound, msgType, contentJSON)
+	}
+	return d.api.SendMessage(ctx, inbound.ChatID, msgType, contentJSON)
+}
+
 // feishuResponder renders streaming CardKit v1 cards (with automatic classic card fallback),
-// live tool status indicators, 👀/✅ reactions, and interactive approval cards.
+// live tool status indicators, 👀/✅ reactions, 30 KB multi-card splitting, and Card 2.0 approvals.
 type feishuResponder struct {
 	driver  *Driver
 	inbound channel.InboundMessage
+	turnCtx context.Context
+	stream  *channel.StreamBuffer
 
-	mu           sync.Mutex
-	eyesReactID  string
-	cardID       string // CardKit v1 card entity ID (non-empty when streaming via CardKit)
-	replyMsgID   string // Message ID of the bot's reply card (for PATCH fallback)
-	useFallback  bool
-	seq          int
-	bodyBuf      strings.Builder
-	activeTool   string
-	thinkingLen  int
-	lastFlush    time.Time
-	finished     bool
+	// apiMu serializes all card creation, streaming updates, and Finish calls so CardKit
+	// sequence numbers are strictly ordered and classic PATCH updates never overwrite Finish.
+	apiMu       sync.Mutex
+	started     bool
+	eyesReactID string
+	cardID      string // CardKit v1 card entity ID (non-empty when streaming via CardKit)
+	replyMsgID  string // Message ID of the bot's reply card (for PATCH fallback)
+	useFallback bool
+	seq         int
+
+	aprMu        sync.Mutex
+	approvalMsgs map[string]string // approval_id -> Feishu message_id
 }
 
-const feishuStreamElemID = "weft_md_body"
+// OnRunStart implements channel.SessionAwareResponder. Called by Runtime only for real LLM turns
+// (never for slash commands or pre-flight failures), triggering eager 👀 + streaming card creation.
+func (r *feishuResponder) OnRunStart(_, _, _, _, _ string) {
+	r.ensureStarted()
+}
 
-func (r *feishuResponder) startTurn(ctx context.Context) {
-	// Best-effort 👀 reaction to acknowledge receipt immediately.
+func (r *feishuResponder) ensureStarted() {
+	r.apiMu.Lock()
+	defer r.apiMu.Unlock()
+	if r.started || r.stream.IsFinished() {
+		return
+	}
+	r.started = true
+
+	startCtx, cancel := context.WithTimeout(r.turnCtx, 10*time.Second)
+	defer cancel()
+
+	// Best-effort 👀 reaction to acknowledge receipt immediately on real LLM turns.
 	if r.inbound.MessageID != "" {
-		if rid, err := r.driver.api.AddReaction(ctx, r.inbound.MessageID, "EYES"); err == nil {
-			r.mu.Lock()
+		if rid, err := r.driver.api.AddReaction(startCtx, r.inbound.MessageID, "EYES"); err == nil {
 			r.eyesReactID = rid
-			r.mu.Unlock()
 		}
 	}
 	if !r.driver.cfg.Streaming {
@@ -447,49 +1044,44 @@ func (r *feishuResponder) startTurn(ctx context.Context) {
 
 	// Attempt CardKit v1 streaming card first; gracefully degrade if app lacks cardkit:card:write.
 	initialCard := buildStreamingCard2("思考中…")
-	cardID, err := r.driver.api.CreateCardKitEntity(ctx, initialCard)
+	cardID, err := r.driver.api.CreateCardKitEntity(startCtx, initialCard)
 	if err == nil && cardID != "" {
 		contentBytes, _ := json.Marshal(map[string]any{
 			"type": "card",
 			"data": map[string]string{"card_id": cardID},
 		})
-		msgID, serr := r.sendOrReply(ctx, "interactive", string(contentBytes))
+		msgID, serr := r.driver.sendOrReply(startCtx, r.inbound, "interactive", string(contentBytes))
 		if serr == nil {
-			r.mu.Lock()
 			r.cardID = cardID
 			r.replyMsgID = msgID
 			r.seq = 1
-			r.lastFlush = time.Now()
-			r.mu.Unlock()
 			return
 		}
+		r.driver.log("[channel:%s] send CardKit entity failed (%v); falling back to static card PATCH", r.driver.cfg.Name, serr)
+	} else if err != nil {
+		r.driver.log("[channel:%s] create CardKit entity failed (%v); falling back to static card PATCH", r.driver.cfg.Name, err)
 	}
 
 	// Fallback: send classic interactive card and PATCH-update throttled.
 	classic := buildStaticCard2JSON("", "blue", "思考中…")
-	if msgID, serr := r.sendOrReply(ctx, "interactive", classic); serr == nil {
-		r.mu.Lock()
+	if msgID, serr := r.driver.sendOrReply(startCtx, r.inbound, "interactive", classic); serr == nil {
 		r.replyMsgID = msgID
 		r.useFallback = true
-		r.lastFlush = time.Now()
-		r.mu.Unlock()
 	}
-}
-
-func (r *feishuResponder) sendOrReply(ctx context.Context, msgType, contentJSON string) (string, error) {
-	if r.inbound.MessageID != "" {
-		inThread := r.inbound.IsGroup && r.driver.cfg.EffectiveSessionScope() == config.ChannelSessionScopeThread
-		return r.driver.api.ReplyMessage(ctx, r.inbound.MessageID, msgType, contentJSON, inThread)
-	}
-	return r.driver.api.SendMessage(ctx, r.inbound.ChatID, msgType, contentJSON)
 }
 
 func (r *feishuResponder) OnThinkingDelta(text string) {
-	r.mu.Lock()
-	r.thinkingLen += len([]rune(text))
-	shouldFlush := r.bodyBuf.Len() == 0 && time.Since(r.lastFlush) > 500*time.Millisecond
-	r.mu.Unlock()
-	if shouldFlush {
+	if text == "" {
+		return
+	}
+	r.ensureStarted()
+	r.apiMu.Lock()
+	minGap := 500 * time.Millisecond
+	if r.useFallback {
+		minGap = 700 * time.Millisecond
+	}
+	r.apiMu.Unlock()
+	if r.stream.OnThinkingDelta(text, minGap) {
 		r.flushStream(false)
 	}
 }
@@ -498,154 +1090,191 @@ func (r *feishuResponder) OnTextDelta(text string) {
 	if text == "" {
 		return
 	}
-	r.mu.Lock()
-	r.bodyBuf.WriteString(text)
+	r.ensureStarted()
+	r.apiMu.Lock()
 	minGap := 150 * time.Millisecond
 	if r.useFallback {
 		minGap = 700 * time.Millisecond
 	}
-	shouldFlush := time.Since(r.lastFlush) >= minGap
-	r.mu.Unlock()
-	if shouldFlush {
+	r.apiMu.Unlock()
+	if r.stream.OnTextDelta(text, minGap) {
 		r.flushStream(false)
 	}
 }
 
 func (r *feishuResponder) OnToolCallStart(_, _, summary string) {
-	r.mu.Lock()
-	r.activeTool = summary
-	r.mu.Unlock()
-	r.flushStream(false)
+	r.ensureStarted()
+	r.stream.OnToolCallStart(summary)
+	r.flushStream(true)
 }
 
 func (r *feishuResponder) OnToolCallResult(_, _ string, _ tools.Result) {
-	r.mu.Lock()
-	r.activeTool = ""
-	r.mu.Unlock()
+	r.stream.OnToolCallResult()
 }
 
 func (r *feishuResponder) OnSubagentStart(targetAgent, _ string, _ int) {
-	r.mu.Lock()
-	r.activeTool = "delegate_agent " + targetAgent
-	r.mu.Unlock()
-	r.flushStream(false)
+	r.ensureStarted()
+	r.stream.OnSubagentStart(targetAgent)
+	r.flushStream(true)
 }
 
 func (r *feishuResponder) OnSubagentEnd(string, error) {
-	r.mu.Lock()
-	r.activeTool = ""
-	r.mu.Unlock()
+	r.stream.OnSubagentEnd()
 }
 
-func (r *feishuResponder) OnUsage(llm.Usage)   {}
-func (r *feishuResponder) OnTurnEnd(string)    {}
-
-func (r *feishuResponder) renderStreamMarkdownLocked() string {
-	body := r.bodyBuf.String()
-	if r.activeTool != "" {
-		status := fmt.Sprintf("\n\n> ⏳ *正在执行: `%s`*", r.activeTool)
-		if body == "" {
-			return strings.TrimSpace(status)
-		}
-		return body + status
-	}
-	if body == "" {
-		if r.thinkingLen > 0 {
-			return fmt.Sprintf("💭 *思考中（已生成 %d 字）…*", r.thinkingLen)
-		}
-		return "思考中…"
-	}
-	return body
-}
+func (r *feishuResponder) OnUsage(llm.Usage) {}
+func (r *feishuResponder) OnTurnEnd(string)  {}
 
 func (r *feishuResponder) flushStream(force bool) {
-	r.mu.Lock()
-	if r.finished || (r.cardID == "" && !r.useFallback) {
-		r.mu.Unlock()
-		return
-	}
-	if !force && time.Since(r.lastFlush) < 120*time.Millisecond {
-		r.mu.Unlock()
-		return
-	}
-	content := r.renderStreamMarkdownLocked()
-	cardID := r.cardID
-	msgID := r.replyMsgID
-	fallback := r.useFallback
-	r.seq++
-	seq := r.seq
-	r.lastFlush = time.Now()
-	r.mu.Unlock()
+	r.apiMu.Lock()
+	defer r.apiMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if r.cardID == "" && !r.useFallback {
+		return
+	}
+	minGap := 120 * time.Millisecond
+	if r.useFallback {
+		minGap = 700 * time.Millisecond
+	}
+	content, ok := r.stream.BeginFlush(force, minGap)
+	if !ok {
+		return
+	}
+	content = truncateStreamingMarkdown(content, feishuMaxCardBodyBytes)
+
+	fCtx, cancel := context.WithTimeout(r.turnCtx, 5*time.Second)
 	defer cancel()
-	if cardID != "" {
-		_ = r.driver.api.StreamCardElement(ctx, cardID, feishuStreamElemID, content, seq)
-	} else if fallback && msgID != "" {
-		_ = r.driver.api.PatchMessage(ctx, msgID, buildStaticCard2JSON("", "blue", content))
+
+	if r.cardID != "" {
+		r.seq++
+		if err := r.driver.api.StreamCardElement(fCtx, r.cardID, feishuStreamElemID, content, r.seq); err != nil && fCtx.Err() == nil {
+			r.driver.log("[channel:%s] CardKit stream update error: %v", r.driver.cfg.Name, err)
+		}
+	} else if r.useFallback && r.replyMsgID != "" {
+		if err := r.driver.api.PatchMessage(fCtx, r.replyMsgID, buildStaticCard2JSON("", "blue", content)); err != nil && fCtx.Err() == nil {
+			r.driver.log("[channel:%s] card PATCH stream update error: %v", r.driver.cfg.Name, err)
+		}
 	}
 }
 
 func (r *feishuResponder) Finish(ctx context.Context, finalText string, turnErr error) error {
-	r.mu.Lock()
-	r.finished = true
-	eyesID := r.eyesReactID
-	cardID := r.cardID
-	msgID := r.replyMsgID
-	fallback := r.useFallback
-	if finalText == "" {
-		finalText = r.bodyBuf.String()
-	}
-	r.mu.Unlock()
+	finalText = r.stream.MarkFinished(finalText)
 
-	// Swap 👀 reaction for ✅ (or leave clean on error).
-	if eyesID != "" && r.inbound.MessageID != "" {
-		_ = r.driver.api.DeleteReaction(ctx, r.inbound.MessageID, eyesID)
-	}
-	if turnErr == nil && r.inbound.MessageID != "" {
-		_, _ = r.driver.api.AddReaction(ctx, r.inbound.MessageID, "DONE")
-	}
+	r.apiMu.Lock()
+	defer r.apiMu.Unlock()
 
-	rendered := strings.TrimSpace(finalText)
-	if turnErr != nil {
-		if rendered != "" {
-			rendered += "\n\n"
-		}
-		rendered += fmt.Sprintf("⚠️ **执行中断**: %v", turnErr)
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if rendered == "" {
-		rendered = "（无文本输出）"
-	}
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
 
-	if cardID != "" {
-		r.mu.Lock()
-		r.seq++
-		seq1 := r.seq
-		r.seq++
-		seq2 := r.seq
-		r.mu.Unlock()
-		_ = r.driver.api.StreamCardElement(ctx, cardID, feishuStreamElemID, rendered, seq1)
-		_ = r.driver.api.UpdateCardSettings(ctx, cardID, `{"config":{"streaming_mode":false}}`, seq2)
-		return nil
-	}
-	if fallback && msgID != "" {
-		color := "blue"
-		if turnErr != nil {
-			color = "orange"
-		}
-		return r.driver.api.PatchMessage(ctx, msgID, buildStaticCard2JSON("", color, rendered))
-	}
-
-	// Non-streaming path (or slash commands where no streaming card was created).
+	rendered := channel.FormatFinalText(finalText, turnErr)
+	chunks := channel.SplitUTF8Chunks(rendered, feishuMaxCardBodyBytes)
 	color := "blue"
 	if turnErr != nil {
 		color = "orange"
 	}
-	_, err := r.sendOrReply(ctx, "interactive", buildStaticCard2JSON("", color, rendered))
-	return err
+
+	var deliveryErr error
+	switch {
+	case r.cardID != "":
+		r.seq++
+		seq1 := r.seq
+		streamErr := r.driver.api.StreamCardElement(cleanCtx, r.cardID, feishuStreamElemID, chunks[0], seq1)
+		r.seq++
+		seq2 := r.seq
+		settingsErr := r.driver.api.UpdateCardSettings(cleanCtx, r.cardID, buildCardCloseSettingsJSON(rendered), seq2)
+		if streamErr != nil || settingsErr != nil {
+			r.driver.log("[channel:%s] CardKit finalize failed (stream=%v settings=%v); attempting UpdateCardFull fallback",
+				r.driver.cfg.Name, streamErr, settingsErr)
+			r.seq++
+			seq3 := r.seq
+			if fullErr := r.driver.api.UpdateCardFull(cleanCtx, r.cardID, buildStaticCard2JSON("", color, chunks[0]), seq3); fullErr != nil {
+				r.driver.log("[channel:%s] CardKit UpdateCardFull failed (%v); sending new card", r.driver.cfg.Name, fullErr)
+				if _, serr := r.driver.sendOrReply(cleanCtx, r.inbound, "interactive", buildStaticCard2JSON("", color, chunks[0])); serr != nil {
+					deliveryErr = serr
+				}
+			}
+		}
+		if deliveryErr == nil && len(chunks) > 1 {
+			deliveryErr = r.sendContinuationCards(cleanCtx, color, chunks[1:])
+		}
+
+	case r.useFallback && r.replyMsgID != "":
+		if err := r.driver.api.PatchMessage(cleanCtx, r.replyMsgID, buildStaticCard2JSON("", color, chunks[0])); err != nil {
+			r.driver.log("[channel:%s] card PATCH finalize failed (%v); sending new card", r.driver.cfg.Name, err)
+			if _, serr := r.driver.sendOrReply(cleanCtx, r.inbound, "interactive", buildStaticCard2JSON("", color, chunks[0])); serr != nil {
+				deliveryErr = serr
+			}
+		}
+		if deliveryErr == nil && len(chunks) > 1 {
+			deliveryErr = r.sendContinuationCards(cleanCtx, color, chunks[1:])
+		}
+
+	default:
+		// Non-streaming path or instant slash commands (no streaming card created).
+		for _, chunk := range chunks {
+			if _, err := r.driver.sendOrReply(cleanCtx, r.inbound, "interactive", buildStaticCard2JSON("", color, chunk)); err != nil {
+				deliveryErr = err
+				break
+			}
+		}
+	}
+
+	// Swap 👀 reaction for ✅ AFTER delivering the final reply so user latency is minimized.
+	if r.started && r.inbound.MessageID != "" {
+		if r.eyesReactID != "" {
+			_ = r.driver.api.DeleteReaction(cleanCtx, r.inbound.MessageID, r.eyesReactID)
+		}
+		if turnErr == nil && deliveryErr == nil {
+			_, _ = r.driver.api.AddReaction(cleanCtx, r.inbound.MessageID, "DONE")
+		}
+	}
+	return deliveryErr
+}
+
+func (r *feishuResponder) sendContinuationCards(ctx context.Context, color string, rest []string) error {
+	for _, chunk := range rest {
+		if _, err := r.driver.sendOrReply(ctx, r.inbound, "interactive", buildStaticCard2JSON("", color, chunk)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *feishuResponder) Approver(sessionKey, requesterID string, isGroup bool) tools.Approver {
+	patchStaleCard := func(ctx context.Context, p *channel.PendingApproval, statusTitle, toastMsg string) {
+		r.aprMu.Lock()
+		msgID := r.approvalMsgs[p.ID]
+		delete(r.approvalMsgs, p.ID)
+		r.aprMu.Unlock()
+
+		updatedCard := buildStaticCard2(
+			"工具执行审批 — "+statusTitle,
+			"grey",
+			fmt.Sprintf("**工具**: `%s`\n**操作**: %s\n**状态**: %s", p.Request.ToolName, p.Request.Summary, statusTitle),
+		)
+		respBytes, _ := json.Marshal(map[string]any{
+			"toast": map[string]any{
+				"type":    "info",
+				"content": toastMsg,
+			},
+			"card": map[string]any{
+				"type": "raw",
+				"data": updatedCard,
+			},
+		})
+		r.driver.putCachedApprovalOutcome(p.ID, respBytes)
+
+		if msgID != "" {
+			cardJSON, _ := json.Marshal(updatedCard)
+			if err := r.driver.api.PatchMessage(ctx, msgID, string(cardJSON)); err != nil {
+				r.driver.log("[channel:%s] patch expired/canceled approval card %s failed: %v", r.driver.cfg.Name, msgID, err)
+			}
+		}
+	}
+
 	return &channel.BrokerApprover{
 		Broker:      r.driver.broker,
 		SessionKey:  sessionKey,
@@ -654,8 +1283,22 @@ func (r *feishuResponder) Approver(sessionKey, requesterID string, isGroup bool)
 		Timeout:     r.driver.cfg.EffectiveApprovalTimeout(),
 		SendPrompt: func(ctx context.Context, p *channel.PendingApproval) error {
 			card := buildApprovalCardJSON(p)
-			_, err := r.sendOrReply(ctx, "interactive", card)
-			return err
+			msgID, err := r.driver.sendOrReply(ctx, r.inbound, "interactive", card)
+			if err != nil {
+				return err
+			}
+			if msgID != "" {
+				r.aprMu.Lock()
+				r.approvalMsgs[p.ID] = msgID
+				r.aprMu.Unlock()
+			}
+			return nil
+		},
+		OnTimeout: func(ctx context.Context, p *channel.PendingApproval) {
+			patchStaleCard(ctx, p, "⏱️ 已超时", "该审批已超时")
+		},
+		OnCancel: func(ctx context.Context, p *channel.PendingApproval) {
+			patchStaleCard(ctx, p, "🚫 已取消", "该审批已取消")
 		},
 	}
 }
@@ -672,7 +1315,7 @@ func (h *feishuTurnHandles) SendFile(ctx context.Context, filename string, data 
 		return "", err
 	}
 	content, _ := json.Marshal(map[string]string{"file_key": fileKey})
-	if _, err := h.driver.api.SendMessage(ctx, h.inbound.ChatID, "file", string(content)); err != nil {
+	if _, err := h.driver.sendToolMessage(ctx, h.inbound, "file", string(content)); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Uploaded and sent file %s to Feishu chat (file_key=%s).", filename, fileKey), nil
@@ -684,13 +1327,18 @@ func (h *feishuTurnHandles) SendImage(ctx context.Context, filename string, data
 		return "", err
 	}
 	content, _ := json.Marshal(map[string]string{"image_key": imgKey})
-	if _, err := h.driver.api.SendMessage(ctx, h.inbound.ChatID, "image", string(content)); err != nil {
+	if _, err := h.driver.sendToolMessage(ctx, h.inbound, "image", string(content)); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Uploaded and sent image %s to Feishu chat (image_key=%s).", filename, imgKey), nil
 }
 
 func (h *feishuTurnHandles) ReadHistory(ctx context.Context, limit int) ([]channel.HistoryMessage, error) {
+	if h.inbound.IsGroup && h.driver.cfg.EffectiveSessionScope() == config.ChannelSessionScopeThread {
+		if meta, ok := h.inbound.DriverContext.(feishuThreadMeta); ok && meta.threadID != "" {
+			return h.driver.api.ListHistory(ctx, "thread", meta.threadID, limit)
+		}
+	}
 	return h.driver.api.ListHistory(ctx, "chat", h.inbound.ChatID, limit)
 }
 
@@ -740,16 +1388,25 @@ func (t *feishuSendCardTool) Execute(ctx context.Context, _ *tools.ExecContext, 
 	if strings.TrimSpace(in.Title) == "" || strings.TrimSpace(in.Markdown) == "" {
 		return tools.ErrorResult("title and markdown are required"), nil
 	}
-	color := strings.TrimSpace(in.Color)
-	if color == "" {
-		color = "blue"
+	color := normalizeCardColor(in.Color)
+	chunks := channel.SplitUTF8Chunks(in.Markdown, feishuMaxCardBodyBytes)
+	var lastMsgID string
+	for i, chunk := range chunks {
+		title := in.Title
+		if len(chunks) > 1 {
+			title = fmt.Sprintf("%s (%d/%d)", in.Title, i+1, len(chunks))
+		}
+		cardJSON := buildStaticCard2JSON(title, color, chunk)
+		msgID, err := t.driver.sendToolMessage(ctx, t.inbound, "interactive", cardJSON)
+		if err != nil {
+			return tools.ErrorResult(fmt.Sprintf("send feishu card: %v", err)), nil
+		}
+		lastMsgID = msgID
 	}
-	cardJSON := buildStaticCard2JSON(in.Title, color, in.Markdown)
-	msgID, err := t.driver.api.SendMessage(ctx, t.inbound.ChatID, "interactive", cardJSON)
-	if err != nil {
-		return tools.ErrorResult(fmt.Sprintf("send feishu card: %v", err)), nil
+	if len(chunks) > 1 {
+		return tools.TextResult(fmt.Sprintf("Sent Feishu card %q in %d parts (last message_id=%s).", in.Title, len(chunks), lastMsgID)), nil
 	}
-	return tools.TextResult(fmt.Sprintf("Sent Feishu card %q (message_id=%s).", in.Title, msgID)), nil
+	return tools.TextResult(fmt.Sprintf("Sent Feishu card %q (message_id=%s).", in.Title, lastMsgID)), nil
 }
 
 // feishuListMembersTool is a Feishu-exclusive dynamic tool registered only in group chats.
@@ -802,6 +1459,17 @@ func (t *feishuListMembersTool) Execute(ctx context.Context, _ *tools.ExecContex
 
 // --- Feishu Card JSON 2.0 builders & content parsers ---
 
+func normalizeCardColor(raw string) string {
+	c := strings.ToLower(strings.TrimSpace(raw))
+	if c == "gray" {
+		c = "grey"
+	}
+	if validCardColors[c] {
+		return c
+	}
+	return "blue"
+}
+
 func buildStreamingCard2(initialMD string) string {
 	card := map[string]any{
 		"schema": "2.0",
@@ -826,6 +1494,45 @@ func buildStreamingCard2(initialMD string) string {
 	return string(b)
 }
 
+func buildCardCloseSettingsJSON(finalText string) string {
+	summary := buildCardSummary(finalText)
+	settings := map[string]any{
+		"config": map[string]any{
+			"streaming_mode": false,
+			"summary": map[string]string{
+				"content": summary,
+			},
+		},
+	}
+	b, _ := json.Marshal(settings)
+	return string(b)
+}
+
+func buildCardSummary(md string) string {
+	s := strings.ReplaceAll(md, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return "回复已完成"
+	}
+	if len(s) > 120 {
+		s = channel.TruncateUTF8Bytes(s, 117) + "…"
+	}
+	return s
+}
+
+func truncateStreamingMarkdown(md string, maxBytes int) string {
+	if maxBytes <= 0 || len(md) <= maxBytes {
+		return md
+	}
+	const suffix = "\n\n…（内容较长，完成后将自动分段发送）"
+	headMax := maxBytes - len(suffix)
+	if headMax < 64 {
+		return channel.TruncateUTF8Bytes(md, maxBytes)
+	}
+	return channel.TruncateUTF8Bytes(md, headMax) + suffix
+}
+
 func buildStaticCard2(title, templateColor, md string) map[string]any {
 	card := map[string]any{
 		"schema": "2.0",
@@ -843,7 +1550,7 @@ func buildStaticCard2(title, templateColor, md string) map[string]any {
 	}
 	if title != "" {
 		card["header"] = map[string]any{
-			"template": templateColor,
+			"template": normalizeCardColor(templateColor),
 			"title": map[string]string{
 				"tag":     "plain_text",
 				"content": title,
@@ -858,6 +1565,9 @@ func buildStaticCard2JSON(title, templateColor, md string) string {
 	return string(b)
 }
 
+// buildApprovalCardJSON builds a valid Feishu Card JSON 2.0 approval card using
+// column_set + button elements with element_id and behaviors callback arrays
+// (Card 1.0 "tag": "action" is deprecated/rejected in schema 2.0).
 func buildApprovalCardJSON(p *channel.PendingApproval) string {
 	var body strings.Builder
 	fmt.Fprintf(&body, "**工具**: `%s`\n**操作**: %s", p.Request.ToolName, p.Request.Summary)
@@ -866,8 +1576,33 @@ func buildApprovalCardJSON(p *channel.PendingApproval) string {
 		if len(runes) > 600 {
 			d = string(runes[:600]) + "…"
 		}
-		fmt.Fprintf(&body, "\n\n```\n%s\n```", d)
+		fmt.Fprintf(&body, "\n\n%s", fencedCodeBlock(d))
 	}
+
+	makeBtn := func(elemID, btnType, text string, dec channel.ApprovalDecision) map[string]any {
+		return map[string]any{
+			"tag":   "column",
+			"width": "auto",
+			"elements": []any{
+				map[string]any{
+					"tag":        "button",
+					"element_id": elemID,
+					"type":       btnType,
+					"text":       map[string]string{"tag": "plain_text", "content": text},
+					"behaviors": []any{
+						map[string]any{
+							"type": "callback",
+							"value": map[string]string{
+								"weft_approval_id": p.ID,
+								"decision":         string(dec),
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
 	card := map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{"update_multi": true},
@@ -882,35 +1617,13 @@ func buildApprovalCardJSON(p *channel.PendingApproval) string {
 			"elements": []any{
 				map[string]any{"tag": "markdown", "content": body.String()},
 				map[string]any{
-					"tag": "action",
-					"actions": []any{
-						map[string]any{
-							"tag":  "button",
-							"type": "primary",
-							"text": map[string]string{"tag": "plain_text", "content": "同意一次"},
-							"value": map[string]string{
-								"weft_approval_id": p.ID,
-								"decision":         string(channel.DecisionOnce),
-							},
-						},
-						map[string]any{
-							"tag":  "button",
-							"type": "default",
-							"text": map[string]string{"tag": "plain_text", "content": "本会话允许"},
-							"value": map[string]string{
-								"weft_approval_id": p.ID,
-								"decision":         string(channel.DecisionSession),
-							},
-						},
-						map[string]any{
-							"tag":  "button",
-							"type": "danger",
-							"text": map[string]string{"tag": "plain_text", "content": "拒绝"},
-							"value": map[string]string{
-								"weft_approval_id": p.ID,
-								"decision":         string(channel.DecisionDeny),
-							},
-						},
+					"tag":                "column_set",
+					"flex_mode":          "none",
+					"horizontal_spacing": "small",
+					"columns": []any{
+						makeBtn("btn_approve_once", "primary", "同意一次", channel.DecisionOnce),
+						makeBtn("btn_approve_session", "default", "本会话允许", channel.DecisionSession),
+						makeBtn("btn_approve_deny", "danger", "拒绝", channel.DecisionDeny),
 					},
 				},
 			},
@@ -920,7 +1633,62 @@ func buildApprovalCardJSON(p *channel.PendingApproval) string {
 	return string(b)
 }
 
+func fencedCodeBlock(s string) string {
+	maxRun, cur := 0, 0
+	for _, r := range s {
+		if r == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	fenceLen := 3
+	if maxRun >= 3 {
+		fenceLen = maxRun + 1
+	}
+	fence := strings.Repeat("`", fenceLen)
+	return fence + "\n" + s + "\n" + fence
+}
+
+func unwrapPostContent(contentJSON string) map[string]any {
+	var post map[string]any
+	if json.Unmarshal([]byte(contentJSON), &post) != nil || post == nil {
+		return nil
+	}
+	if _, hasContent := post["content"]; hasContent {
+		return post
+	}
+	// Deterministic locale preference before falling back to lexicographically sorted keys.
+	for _, loc := range []string{"zh_cn", "en_us", "ja_jp"} {
+		if sub, ok := post[loc].(map[string]any); ok {
+			if _, ok2 := sub["content"]; ok2 {
+				return sub
+			}
+		}
+	}
+	keys := make([]string, 0, len(post))
+	for k := range post {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if sub, ok := post[k].(map[string]any); ok {
+			if _, ok2 := sub["content"]; ok2 {
+				return sub
+			}
+		}
+	}
+	return nil
+}
+
 func extractFeishuMessageText(msgType, contentJSON string) string {
+	return extractFeishuMessageTextForBot(msgType, contentJSON, "")
+}
+
+func extractFeishuMessageTextForBot(msgType, contentJSON, botOpenID string) string {
 	switch msgType {
 	case "text":
 		var tc struct {
@@ -930,20 +1698,9 @@ func extractFeishuMessageText(msgType, contentJSON string) string {
 			return strings.TrimSpace(tc.Text)
 		}
 	case "post":
-		var post map[string]any
-		if json.Unmarshal([]byte(contentJSON), &post) != nil {
+		post := unwrapPostContent(contentJSON)
+		if post == nil {
 			return ""
-		}
-		// Post content can be either {"title":...,"content":[[...]]} or localized {"zh_cn":{...}}.
-		if _, hasContent := post["content"]; !hasContent {
-			for _, v := range post {
-				if sub, ok := v.(map[string]any); ok {
-					if _, ok2 := sub["content"]; ok2 {
-						post = sub
-						break
-					}
-				}
-			}
 		}
 		var lines []string
 		if title, _ := post["title"].(string); strings.TrimSpace(title) != "" {
@@ -962,13 +1719,48 @@ func extractFeishuMessageText(msgType, contentJSON string) string {
 						continue
 					}
 					switch m["tag"] {
-					case "text", "a":
+					case "text":
 						if s, _ := m["text"].(string); s != "" {
 							line.WriteString(s)
 						}
+					case "a":
+						txt, _ := m["text"].(string)
+						href, _ := m["href"].(string)
+						txt = strings.TrimSpace(txt)
+						href = strings.TrimSpace(href)
+						switch {
+						case txt != "" && href != "" && txt != href:
+							fmt.Fprintf(&line, "[%s](%s)", txt, href)
+						case txt != "":
+							line.WriteString(txt)
+						case href != "":
+							line.WriteString(href)
+						}
 					case "at":
+						if botOpenID != "" {
+							if uid, _ := m["user_id"].(string); uid == botOpenID {
+								continue
+							}
+						}
 						if s, _ := m["user_name"].(string); s != "" {
 							line.WriteString("@" + s)
+						}
+					case "md":
+						if s, _ := m["text"].(string); s != "" {
+							line.WriteString(s)
+						}
+					case "code_block":
+						code, _ := m["text"].(string)
+						lang, _ := m["language"].(string)
+						if strings.TrimSpace(code) != "" {
+							if line.Len() > 0 {
+								line.WriteByte('\n')
+							}
+							if lang != "" {
+								fmt.Fprintf(&line, "```%s\n%s\n```", strings.TrimSpace(lang), code)
+							} else {
+								line.WriteString(fencedCodeBlock(code))
+							}
 						}
 					}
 				}
@@ -978,24 +1770,134 @@ func extractFeishuMessageText(msgType, contentJSON string) string {
 			}
 		}
 		return strings.Join(lines, "\n")
+	case "interactive":
+		return extractInteractiveCardText(contentJSON)
+	case "merge_forward":
+		return "[合并转发消息]"
+	case "share_chat":
+		var sc struct {
+			ChatID string `json:"chat_id"`
+		}
+		if json.Unmarshal([]byte(contentJSON), &sc) == nil && sc.ChatID != "" {
+			return "[分享群聊: " + sc.ChatID + "]"
+		}
+		return "[分享群聊]"
+	case "share_user":
+		var su struct {
+			UserID string `json:"user_id"`
+		}
+		if json.Unmarshal([]byte(contentJSON), &su) == nil && su.UserID != "" {
+			return "[分享名片: " + su.UserID + "]"
+		}
+		return "[分享名片]"
 	}
 	return ""
 }
 
-func extractPostImageKeys(contentJSON string) []string {
-	var post map[string]any
-	if json.Unmarshal([]byte(contentJSON), &post) != nil {
-		return nil
+// extractFeishuMessageSummary extracts human-readable text for quoted messages and history,
+// including concise labels for pure media/file messages.
+func extractFeishuMessageSummary(msgType, contentJSON string) string {
+	if txt := extractFeishuMessageText(msgType, contentJSON); txt != "" {
+		return txt
 	}
-	if _, hasContent := post["content"]; !hasContent {
-		for _, v := range post {
-			if sub, ok := v.(map[string]any); ok {
-				if _, ok2 := sub["content"]; ok2 {
-					post = sub
-					break
-				}
+	switch msgType {
+	case "file":
+		var fc struct {
+			FileName string `json:"file_name"`
+		}
+		if json.Unmarshal([]byte(contentJSON), &fc) == nil && strings.TrimSpace(fc.FileName) != "" {
+			return "[文件: " + strings.TrimSpace(fc.FileName) + "]"
+		}
+		return "[文件]"
+	case "image":
+		return "[图片]"
+	case "audio":
+		return "[语音消息]"
+	case "media":
+		var mc struct {
+			FileName string `json:"file_name"`
+		}
+		if json.Unmarshal([]byte(contentJSON), &mc) == nil && strings.TrimSpace(mc.FileName) != "" {
+			return "[视频: " + strings.TrimSpace(mc.FileName) + "]"
+		}
+		return "[视频]"
+	}
+	return ""
+}
+
+func extractInteractiveCardText(contentJSON string) string {
+	var card map[string]any
+	if json.Unmarshal([]byte(contentJSON), &card) != nil || card == nil {
+		return ""
+	}
+	var parts []string
+	if title, ok := card["title"].(string); ok && strings.TrimSpace(title) != "" {
+		parts = append(parts, strings.TrimSpace(title))
+	}
+	if hdr, ok := card["header"].(map[string]any); ok {
+		if tObj, ok := hdr["title"].(map[string]any); ok {
+			if c, _ := tObj["content"].(string); strings.TrimSpace(c) != "" {
+				parts = append(parts, strings.TrimSpace(c))
 			}
 		}
+	}
+	if body, ok := card["body"].(map[string]any); ok {
+		collectCardElementsText(body["elements"], &parts)
+	}
+	collectCardElementsText(card["elements"], &parts)
+	return strings.TrimSpace(strings.Join(parts, "\n"))
+}
+
+func collectCardElementsText(node any, parts *[]string) {
+	switch v := node.(type) {
+	case []any:
+		for _, item := range v {
+			collectCardElementsText(item, parts)
+		}
+	case map[string]any:
+		tag, _ := v["tag"].(string)
+		switch tag {
+		case "markdown", "lark_md", "plain_text", "text":
+			if c, _ := v["content"].(string); strings.TrimSpace(c) != "" {
+				*parts = append(*parts, strings.TrimSpace(c))
+			} else if t, _ := v["text"].(string); strings.TrimSpace(t) != "" {
+				*parts = append(*parts, strings.TrimSpace(t))
+			}
+		case "div":
+			if textObj, ok := v["text"].(map[string]any); ok {
+				if c, _ := textObj["content"].(string); strings.TrimSpace(c) != "" {
+					*parts = append(*parts, strings.TrimSpace(c))
+				}
+			}
+			if fields, ok := v["fields"].([]any); ok {
+				for _, f := range fields {
+					if fm, ok := f.(map[string]any); ok {
+						if to, ok := fm["text"].(map[string]any); ok {
+							if c, _ := to["content"].(string); strings.TrimSpace(c) != "" {
+								*parts = append(*parts, strings.TrimSpace(c))
+							}
+						}
+					}
+				}
+			}
+		case "column_set":
+			collectCardElementsText(v["columns"], parts)
+		case "column", "collapsible_panel", "form":
+			collectCardElementsText(v["elements"], parts)
+		case "note":
+			collectCardElementsText(v["elements"], parts)
+		default:
+			if elems, ok := v["elements"]; ok {
+				collectCardElementsText(elems, parts)
+			}
+		}
+	}
+}
+
+func extractPostImageKeys(contentJSON string) []string {
+	post := unwrapPostContent(contentJSON)
+	if post == nil {
+		return nil
 	}
 	var keys []string
 	if rows, ok := post["content"].([]any); ok {
@@ -1014,4 +1916,77 @@ func extractPostImageKeys(contentJSON string) []string {
 		}
 	}
 	return keys
+}
+
+func postMentionsUserID(contentJSON, openID string) bool {
+	if openID == "" {
+		return false
+	}
+	post := unwrapPostContent(contentJSON)
+	if post == nil {
+		return false
+	}
+	rows, ok := post["content"].([]any)
+	if !ok {
+		return false
+	}
+	for _, row := range rows {
+		items, ok := row.([]any)
+		if !ok {
+			continue
+		}
+		for _, it := range items {
+			m, ok := it.(map[string]any)
+			if !ok || m["tag"] != "at" {
+				continue
+			}
+			if uid, _ := m["user_id"].(string); uid == openID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extFromContentType(ct string) string {
+	mt := strings.ToLower(strings.TrimSpace(ct))
+	if parsed, _, err := mime.ParseMediaType(mt); err == nil {
+		mt = parsed
+	}
+	switch mt {
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	case "image/bmp":
+		return ".bmp"
+	case "image/png":
+		return ".png"
+	default:
+		return ".png"
+	}
+}
+
+func sanitizeAttachmentFilename(raw, fallback string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	s = path.Base(s)
+	if s == "" || s == "." || s == ".." || s == "/" {
+		return fallback
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' || r == 0 {
+			sb.WriteByte('_')
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	out := strings.TrimLeft(strings.TrimSpace(sb.String()), ".")
+	if out == "" {
+		return fallback
+	}
+	return out
 }

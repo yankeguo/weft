@@ -54,20 +54,15 @@ func (f *Frame) SetHeader(key, value string) {
 }
 
 // Marshal encodes Frame into standard Protobuf binary wire format.
+// Proto2 required fields (SeqID, LogID, Service, Method, Header.Key, Header.Value)
+// are always emitted even when zero/empty, which is wire-compatible with both
+// proto2 and proto3 decoders.
 func (f *Frame) Marshal() []byte {
 	var b []byte
-	if f.SeqID != 0 {
-		b = appendVarintField(b, 1, f.SeqID)
-	}
-	if f.LogID != 0 {
-		b = appendVarintField(b, 2, f.LogID)
-	}
-	if f.Service != 0 {
-		b = appendVarintField(b, 3, uint64(f.Service))
-	}
-	if f.Method != 0 {
-		b = appendVarintField(b, 4, uint64(f.Method))
-	}
+	b = appendVarintField(b, 1, f.SeqID)
+	b = appendVarintField(b, 2, f.LogID)
+	b = appendVarintField(b, 3, uint64(f.Service))
+	b = appendVarintField(b, 4, uint64(f.Method))
 	for _, h := range f.Headers {
 		hb := marshalHeader(h)
 		b = appendBytesField(b, 5, hb)
@@ -99,6 +94,9 @@ func UnmarshalFrame(raw []byte) (*Frame, error) {
 		}
 		i += n
 		fieldNum := tag >> 3
+		if fieldNum == 0 {
+			return nil, errors.New("pbbp2: invalid field number 0")
+		}
 		wireType := tag & 0x7
 
 		switch wireType {
@@ -161,12 +159,8 @@ func UnmarshalFrame(raw []byte) (*Frame, error) {
 
 func marshalHeader(h Header) []byte {
 	var b []byte
-	if h.Key != "" {
-		b = appendBytesField(b, 1, []byte(h.Key))
-	}
-	if h.Value != "" {
-		b = appendBytesField(b, 2, []byte(h.Value))
-	}
+	b = appendBytesField(b, 1, []byte(h.Key))
+	b = appendBytesField(b, 2, []byte(h.Value))
 	return b
 }
 
@@ -180,6 +174,9 @@ func unmarshalHeader(raw []byte) (Header, error) {
 		}
 		i += n
 		fieldNum := tag >> 3
+		if fieldNum == 0 {
+			return h, errors.New("pbbp2 header: invalid field number 0")
+		}
 		wireType := tag & 0x7
 		switch wireType {
 		case 0:
