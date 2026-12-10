@@ -13,8 +13,10 @@ Every `weft` root directory follows a strict, container-friendly layout:
 
 ```text
 <weft-root>/
-├── .env                          # Local secrets (KEY=VALUE). Never committed to git.
+├── .env                          # Local secrets (KEY=VALUE). Never committed to git or baked into images.
 ├── .gitignore                    # Should ignore .env, data/, bin/
+├── .dockerignore                 # Should ignore .git, .gitignore, .dockerignore, .env, .env.*, data/, bin/, Dockerfile
+├── Dockerfile                    # Multi-stage example pulling static weft binary into your runtime image
 ├── models/                       # Model definitions: relative path without .md = model name.
 │   ├── claude-sonnet-4-6.md      #   -> model name: "claude-sonnet-4-6"
 │   └── openai/gpt-5.md           #   -> model name: "openai/gpt-5"
@@ -100,14 +102,19 @@ Every `weft` root directory follows a strict, container-friendly layout:
 
 ## 5. Secret & Container Best Practices
 
-- Never commit `.env` or `./data/` to Git. Keep `.gitignore` covering `.env`, `data/`, `bin/`.
+- Never commit `.env` or `./data/` to Git, and never bake them into Docker images. Keep `.gitignore` covering `.env`, `data/`, `bin/` and `.dockerignore` covering `.git`, `.gitignore`, `.dockerignore`, `.env`, `.env.*`, `data/`, `bin/`, `Dockerfile`.
 - `.env` is read only into weft's isolated config lookup map and is never leaked into `bash` tool subprocesses. Real OS environment variables always take precedence over `.env` (ideal for Docker/Kubernetes).
-- Typical container layout:
+- Typical container layout (multi-stage fat image with `weft` as main process):
   ```dockerfile
-  FROM your-registry/weft:latest
+  FROM ghcr.io/yankeguo/weft:latest AS weft
+  FROM ubuntu:24.04
+  COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft
   WORKDIR /weft
-  ADD . .
+  COPY models/ ./models/
+  COPY agents/ ./agents/
+  COPY skills/ ./skills/
   VOLUME ["/weft/data"]
+  ENTRYPOINT ["/usr/local/bin/weft"]
   ```
 
 ## 6. How to Assist the User in Setup Mode

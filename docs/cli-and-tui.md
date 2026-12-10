@@ -126,7 +126,7 @@ When stdin is a TTY, both `weft` (`chat`) and `weft setup` launch a shared full-
 
 Running `weft setup` inside an empty or existing weft directory executes four steps:
 
-1. **Bootstrap**: Ensures `./models/`, `./agents/`, and `./skills/` exist. If all three are empty, writes minimal starter `.gitignore` and `./agents/default.md` (keeping `./models/` empty for the wizard).
+1. **Bootstrap**: Ensures `./models/`, `./agents/`, and `./skills/` exist. If all three are empty, writes minimal starter files: `.gitignore`, `.dockerignore` (ignoring `.git`, `.gitignore`, `.env`, `data/`, etc.), a multi-stage `Dockerfile` example, and `./agents/default.md` (keeping `./models/` empty for the wizard). Existing files are never overwritten.
 2. **Unified Model Selector & `models.dev` Wizard**:
    - Displays all existing models with `default: true` models pinned first (marking any models with unset API key variables), plus `+ Configure a new model (models.dev wizard)` at the bottom.
    - Choosing the wizard fetches the live `models.dev` catalog (automatically falling back to the build-time embedded snapshot if live fetch fails, or to Custom/Manual endpoints if no snapshot was embedded), lets you filter providers and models, tune parameters (`protocol`, `url`, `default`, `vision`, `thinking`), enter an optional API key (written strictly to `./.env` with mode `0600`, never into `.md`), and preview the generated file before saving.

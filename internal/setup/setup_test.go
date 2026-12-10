@@ -43,13 +43,53 @@ func TestBootstrapRoot(t *testing.T) {
 		if len(skillEntries) != 0 {
 			t.Fatalf("expected skills/ to stay empty, got %d entries", len(skillEntries))
 		}
-		for _, rel := range []string{".gitignore", "agents/default.md"} {
+		for _, rel := range []string{".gitignore", ".dockerignore", "Dockerfile", "agents/default.md"} {
 			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
 				t.Fatalf("expected %s to exist: %v", rel, err)
 			}
 		}
-		if len(res.CreatedFiles) != 2 {
-			t.Fatalf("expected exactly 2 starter files (.gitignore and agents/default.md), got %v", res.CreatedFiles)
+		if len(res.CreatedFiles) != 4 {
+			t.Fatalf("expected 4 starter files (.gitignore, .dockerignore, Dockerfile, agents/default.md), got %v", res.CreatedFiles)
+		}
+		dockerignoreBytes, err := os.ReadFile(filepath.Join(root, ".dockerignore"))
+		if err != nil {
+			t.Fatalf("read .dockerignore: %v", err)
+		}
+		for _, entry := range []string{".env", ".env.*", ".git", ".gitignore", ".dockerignore", "data/", "Dockerfile"} {
+			if !strings.Contains(string(dockerignoreBytes), entry) {
+				t.Fatalf("expected .dockerignore to contain %q:\n%s", entry, string(dockerignoreBytes))
+			}
+		}
+		dockerfileBytes, err := os.ReadFile(filepath.Join(root, "Dockerfile"))
+		if err != nil {
+			t.Fatalf("read Dockerfile: %v", err)
+		}
+		for _, want := range []string{"ghcr.io/yankeguo/weft:latest AS weft", "COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft", `ENTRYPOINT ["/usr/local/bin/weft"]`} {
+			if !strings.Contains(string(dockerfileBytes), want) {
+				t.Fatalf("expected Dockerfile to contain %q:\n%s", want, string(dockerfileBytes))
+			}
+		}
+	})
+
+	t.Run("existing root starter files are preserved", func(t *testing.T) {
+		root := t.TempDir()
+		customDockerfile := "FROM scratch\n"
+		if err := os.WriteFile(filepath.Join(root, "Dockerfile"), []byte(customDockerfile), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := BootstrapRoot(root)
+		if err != nil {
+			t.Fatalf("BootstrapRoot failed: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(root, "Dockerfile"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != customDockerfile {
+			t.Fatalf("expected existing Dockerfile to be preserved, got %q", string(got))
+		}
+		if len(res.CreatedFiles) != 3 {
+			t.Fatalf("expected remaining 3 starter files created, got %v", res.CreatedFiles)
 		}
 	})
 

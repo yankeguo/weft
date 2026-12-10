@@ -53,6 +53,56 @@ bin/
 `,
 	},
 	{
+		relPath: ".dockerignore",
+		content: `.git
+.gitignore
+.dockerignore
+.env
+.env.*
+.DS_Store
+data/
+bin/
+Dockerfile
+`,
+	},
+	{
+		relPath: "Dockerfile",
+		content: `# syntax=docker/dockerfile:1
+
+# Pull the zero-dependency static weft binary from the lightweight official image.
+# Pin a release tag (e.g. ghcr.io/yankeguo/weft:1.0.0) for reproducible builds.
+FROM ghcr.io/yankeguo/weft:latest AS weft
+
+# Choose any base image containing the runtime tools your agents need
+# (e.g. ubuntu:24.04, debian:bookworm-slim, python:3.12-slim, node:22-slim).
+FROM ubuntu:24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    jq \
+    python3 \
+ && rm -rf /var/lib/apt/lists/*
+
+# Copy the static weft binary (works on both glibc and musl images).
+COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft
+
+WORKDIR /weft
+
+# Bake filesystem configuration into the image.
+# Local secrets (.env) and runtime state (data/) are excluded via .dockerignore;
+# pass API keys at runtime with -e and mount a persistent volume at /weft/data.
+COPY models/ ./models/
+COPY agents/ ./agents/
+COPY skills/ ./skills/
+
+VOLUME ["/weft/data"]
+
+ENTRYPOINT ["/usr/local/bin/weft"]
+`,
+	},
+	{
 		relPath: "agents/default.md",
 		content: `---
 default: true
