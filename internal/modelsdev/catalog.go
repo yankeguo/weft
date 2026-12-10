@@ -3,7 +3,9 @@ package modelsdev
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -184,39 +186,15 @@ func (m Model) SuggestedLocalName() string {
 
 // Catalog holds the parsed models.dev registry.
 type Catalog struct {
-	Providers map[string]Provider
+	Providers    map[string]Provider
+	FromFallback bool   // True when loaded from the build-time embedded snapshot
+	FetchError   string // Non-empty when FromFallback is true, describing why live fetch failed
 }
 
-// Fetch downloads and parses models.dev/api.json.
-func Fetch(ctx context.Context, client *http.Client, apiURL string) (*Catalog, error) {
-	if strings.TrimSpace(apiURL) == "" {
-		apiURL = DefaultAPIURL
-	}
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("build models.dev request: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "weft-setup")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetch %s: %w", apiURL, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("fetch %s: HTTP %d", apiURL, resp.StatusCode)
-	}
-
+// Parse decodes and normalizes a models.dev JSON stream into a Catalog.
+func Parse(r io.Reader) (*Catalog, error) {
 	var raw map[string]Provider
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.NewDecoder(r).Decode(&raw); err != nil {
 		return nil, fmt.Errorf("decode models.dev catalog: %w", err)
 	}
 
@@ -243,6 +221,57 @@ func Fetch(ctx context.Context, client *http.Client, apiURL string) (*Catalog, e
 		cleaned[pid] = p
 	}
 	return &Catalog{Providers: cleaned}, nil
+}
+
+// Fetch downloads and parses models.dev/api.json.
+// When the live fetch fails (excluding explicit caller context cancellation) and a
+// build-time embedded snapshot is available, Fetch automatically returns the embedded
+// catalog with FromFallback=true and FetchError populated.
+func Fetch(ctx context.Context, client *http.Client, apiURL string) (*Catalog, error) {
+	cat, fetchErr := fetchRemote(ctx, client, apiURL)
+	if fetchErr == nil {
+		return cat, nil
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil, fetchErr
+	}
+	fallback, embErr := LoadEmbedded()
+	if embErr != nil {
+		return nil, fetchErr
+	}
+	fallback.FromFallback = true
+	fallback.FetchError = fetchErr.Error()
+	return fallback, nil
+}
+
+func fetchRemote(ctx context.Context, client *http.Client, apiURL string) (*Catalog, error) {
+	if strings.TrimSpace(apiURL) == "" {
+		apiURL = DefaultAPIURL
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build models.dev request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "weft-setup")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch %s: %w", apiURL, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("fetch %s: HTTP %d", apiURL, resp.StatusCode)
+	}
+
+	return Parse(resp.Body)
 }
 
 var popularProviderOrder = map[string]int{

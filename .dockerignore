@@ -10,3 +10,5 @@ README.md
 README.zh.md
 Dockerfile
 .dockerignore
+internal/modelsdev/embedded/api.json*
+internal/modelsdev/embedded/.api.json*

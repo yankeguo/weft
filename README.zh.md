@@ -33,7 +33,8 @@
 ## 快速开始
 
 ```bash
-# 1. 构建可执行文件
+# 1. 构建可执行文件（可选先内嵌一份 models.dev 离线快照作为 fallback；Docker 镜像构建会自动执行）
+go generate ./internal/modelsdev
 go build -o ./bin/weft ./cmd/weft
 
 # 2. 初始化并交互式配置 weft 根目录

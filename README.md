@@ -33,7 +33,8 @@ Every model endpoint, agent persona, thinking policy, multimodal capability, and
 ## Quick Start
 
 ```bash
-# 1. Build the binary
+# 1. Build the binary (optionally embed a models.dev fallback snapshot first; Docker builds do this automatically)
+go generate ./internal/modelsdev
 go build -o ./bin/weft ./cmd/weft
 
 # 2. Initialize and interactively configure a weft root directory

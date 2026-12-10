@@ -423,4 +423,23 @@ func TestSearchModelsDevTool(t *testing.T) {
 	if !strings.Contains(res.Parts[0].Text, "model_id=gpt-5") || !strings.Contains(res.Parts[0].Text, "OPENAI_API_KEY") {
 		t.Fatalf("unexpected tool output:\n%s", res.Parts[0].Text)
 	}
+
+	cat.FromFallback = true
+	cat.FetchError = "dial tcp: network unreachable"
+	resFallback, err := tool.Execute(context.Background(), &tools.ExecContext{}, json.RawMessage(`{"provider":"openai","query":"gpt-5"}`))
+	if err != nil || resFallback.IsError {
+		t.Fatalf("search_models_dev fallback failed: err=%v res=%+v", err, resFallback)
+	}
+	if !strings.Contains(resFallback.Parts[0].Text, "built-in models.dev snapshot") {
+		t.Fatalf("expected fallback source label in tool output:\n%s", resFallback.Parts[0].Text)
+	}
+
+	wiz := newModelWizard(context.Background(), t.TempDir(), nil, nil, "")
+	wiz.width = 100
+	wiz.height = 30
+	wiz.Update(catalogLoadedMsg{catalog: cat})
+	view := wiz.View().Content
+	if !strings.Contains(view, "built-in snapshot") || !strings.Contains(view, "OpenAI") {
+		t.Fatalf("expected wizard to show fallback notice and embedded provider, got:\n%s", view)
+	}
 }

@@ -129,7 +129,8 @@ weft sessions --all-users
 1. **目录引导初始化**：确保 `./models/`、`./agents/`、`./skills/` 存在；当三者均为空时，仅创建 `.gitignore` 与默认 `./agents/default.md`（保留 `./models/` 为空交由向导配置）。
 2. **统一模型选择器与 `models.dev` 向导**：
    - 列出已有模型并将 `default: true` 模型置顶（缺失密钥的模型会标注 `⚠ unset key`），底部常驻 `+ Configure a new model (models.dev wizard)` 入口。
-   - 进入向导后实时拉取 `models.dev` 模型目录（离线时自动降级为 Custom / Manual 手动配置），支持模糊检索服务商与模型、调整协议/URL/默认标记/视觉/思考强度、录入可选 API Key（以 `0600` 权限原子写入 `./.env`，绝不写入 `.md`），并在保存前实时预览生成的 Markdown 文件。
+   - 进入向导后实时拉取 `models.dev` 模型目录（拉取失败时自动降级为构建期内嵌的离线快照；若未内嵌则降级为 Custom / Manual 手动配置），支持模糊检索服务商与模型、调整协议/URL/默认标记/视觉/思考强度、录入可选 API Key（以 `0600` 权限原子写入 `./.env`，绝不写入 `.md`），并在保存前实时预览生成的 Markdown 文件。
+   - 官方容器镜像在构建期通过 `go generate ./internal/modelsdev` 自动内嵌一份压缩后的 `models.dev` 快照（该快照文件已加入 `.gitignore`，不会提交到代码仓库）。
 3. **启动前自动诊断**：进入 Setup 对话前自动扫描配置问题，若有错误或警告立即展示诊断卡片。
 4. **隔离式 Setup TUI**：以醒目的橙色外框与 `⚠ SETUP MODE` 标识直接在 weft 根目录运行，仅加载内置 `weft-setup-guide` 规范 Skill 与 `search_models_dev` 检索工具（不加载用户工作区 Skill、不启用 `delegate_agent`，也不在 `./data/users/` 下创建持久化会话）。
 

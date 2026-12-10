@@ -1,9 +1,12 @@
 package modelsdev
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/yankeguo/weft/internal/config"
@@ -118,4 +121,139 @@ func TestFetchAndMapCatalog(t *testing.T) {
 	if len(hits) != 1 || hits[0].Model.ID != "claude-sonnet-4-6" {
 		t.Fatalf("unexpected search hits: %+v", hits)
 	}
+	if cat.FromFallback {
+		t.Fatalf("expected live fetch to have FromFallback=false")
+	}
+}
+
+func gzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(data); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestFetchFallsBackToEmbeddedSnapshot(t *testing.T) {
+	snapshotJSON := []byte(`{
+		"openai": {
+			"id": "openai",
+			"name": "OpenAI",
+			"npm": "@ai-sdk/openai",
+			"env": ["OPENAI_API_KEY"],
+			"models": {
+				"gpt-5": {
+					"id": "gpt-5",
+					"name": "GPT-5",
+					"reasoning": true,
+					"tool_call": true,
+					"modalities": {"input": ["text", "image"], "output": ["text"]},
+					"limit": {"context": 400000, "output": 128000}
+				}
+			}
+		}
+	}`)
+
+	failingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+	}))
+	defer failingSrv.Close()
+
+	origHook := readEmbeddedSnapshot
+	t.Cleanup(func() { readEmbeddedSnapshot = origHook })
+
+	t.Run("gzip snapshot used on HTTP failure", func(t *testing.T) {
+		gzData := gzipBytes(t, snapshotJSON)
+		readEmbeddedSnapshot = func() ([]byte, bool, error) {
+			return gzData, true, nil
+		}
+		if !HasEmbedded() {
+			t.Fatalf("expected HasEmbedded() == true")
+		}
+
+		cat, err := Fetch(context.Background(), failingSrv.Client(), failingSrv.URL)
+		if err != nil {
+			t.Fatalf("expected fallback catalog without error, got %v", err)
+		}
+		if !cat.FromFallback {
+			t.Fatalf("expected FromFallback=true")
+		}
+		if !strings.Contains(cat.FetchError, "HTTP 503") {
+			t.Fatalf("expected FetchError to record HTTP 503, got %q", cat.FetchError)
+		}
+		if _, ok := cat.Providers["openai"].Models["gpt-5"]; !ok {
+			t.Fatalf("expected embedded openai/gpt-5 model, got %+v", cat.Providers)
+		}
+	})
+
+	t.Run("raw json snapshot used on HTTP failure", func(t *testing.T) {
+		readEmbeddedSnapshot = func() ([]byte, bool, error) {
+			return snapshotJSON, false, nil
+		}
+
+		cat, err := Fetch(context.Background(), failingSrv.Client(), failingSrv.URL)
+		if err != nil {
+			t.Fatalf("expected fallback catalog without error, got %v", err)
+		}
+		if !cat.FromFallback || len(cat.Providers) != 1 {
+			t.Fatalf("unexpected fallback catalog: %+v", cat)
+		}
+	})
+
+	t.Run("returns live fetch error when no snapshot embedded", func(t *testing.T) {
+		readEmbeddedSnapshot = func() ([]byte, bool, error) {
+			return nil, false, ErrNoEmbeddedCatalog
+		}
+		if HasEmbedded() {
+			t.Fatalf("expected HasEmbedded() == false")
+		}
+
+		cat, err := Fetch(context.Background(), failingSrv.Client(), failingSrv.URL)
+		if err == nil || cat != nil {
+			t.Fatalf("expected error without embedded snapshot, got cat=%v err=%v", cat, err)
+		}
+		if !strings.Contains(err.Error(), "HTTP 503") {
+			t.Fatalf("expected HTTP 503 error, got %v", err)
+		}
+	})
+
+	t.Run("does not mask explicit context cancellation", func(t *testing.T) {
+		gzData := gzipBytes(t, snapshotJSON)
+		readEmbeddedSnapshot = func() ([]byte, bool, error) {
+			return gzData, true, nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		cat, err := Fetch(ctx, failingSrv.Client(), failingSrv.URL)
+		if err == nil || cat != nil {
+			t.Fatalf("expected canceled fetch to return error, got cat=%v err=%v", cat, err)
+		}
+	})
+}
+
+func TestRealEmbeddedFS(t *testing.T) {
+	if !HasEmbedded() {
+		if _, err := LoadEmbedded(); err != ErrNoEmbeddedCatalog {
+			t.Fatalf("expected ErrNoEmbeddedCatalog when no snapshot is generated, got %v", err)
+		}
+		return
+	}
+	cat, err := LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded failed on generated snapshot: %v", err)
+	}
+	if !cat.FromFallback {
+		t.Fatalf("expected FromFallback=true on LoadEmbedded()")
+	}
+	provs := cat.FilterProviders("")
+	if len(provs) == 0 {
+		t.Fatalf("expected non-empty providers in real embedded snapshot")
+	}
+	t.Logf("verified real embedded models.dev snapshot: %d providers", len(provs))
 }

@@ -463,6 +463,9 @@ func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.catalog = &modelsdev.Catalog{}
 		} else {
 			m.catalog = msg.catalog
+			if msg.catalog != nil && msg.catalog.FromFallback {
+				m.loadErr = "Unable to reach models.dev — using built-in snapshot."
+			}
 		}
 		m.step = stepProvider
 		m.provSearch.Focus()
@@ -841,7 +844,11 @@ func (m *modelWizard) View() tea.View {
 	body.WriteString(m.styles.stepActive.Render("⚠ SETUP MODE"))
 	body.WriteString("  " + m.styles.title.Render("weft setup — Configure Model"))
 	body.WriteString("  ")
-	body.WriteString(m.styles.subtitle.Render("(source: models.dev)"))
+	srcLabel := "(source: models.dev)"
+	if m.catalog != nil && m.catalog.FromFallback {
+		srcLabel = "(source: built-in models.dev snapshot)"
+	}
+	body.WriteString(m.styles.subtitle.Render(srcLabel))
 	body.WriteString("\n")
 	body.WriteString(m.renderStepsHeader())
 	body.WriteString("\n\n")

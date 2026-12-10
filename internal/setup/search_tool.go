@@ -104,11 +104,18 @@ func (t *SearchModelsDevTool) Execute(ctx context.Context, _ *tools.ExecContext,
 
 	hits := cat.SearchModels(in.Provider, in.Query, limit)
 	if len(hits) == 0 {
+		if cat.FromFallback {
+			return tools.TextResult("No matching models found in built-in models.dev snapshot."), nil
+		}
 		return tools.TextResult("No matching models found in models.dev."), nil
 	}
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Found %d match(es) in models.dev:\n\n", len(hits))
+	if cat.FromFallback {
+		fmt.Fprintf(&sb, "Found %d match(es) in built-in models.dev snapshot (live fetch failed):\n\n", len(hits))
+	} else {
+		fmt.Fprintf(&sb, "Found %d match(es) in models.dev:\n\n", len(hits))
+	}
 	for _, h := range hits {
 		p := h.Provider
 		m := h.Model

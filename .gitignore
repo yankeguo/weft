@@ -2,3 +2,6 @@ bin/
 .env
 data/
 *.test
+internal/modelsdev/embedded/api.json
+internal/modelsdev/embedded/api.json.gz
+internal/modelsdev/embedded/.api.json*
