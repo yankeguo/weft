@@ -86,28 +86,47 @@ func buildMarkdownStyle(dark bool) ansi.StyleConfig {
 	return cfg
 }
 
-// closeOpenCodeFence appends a matching closing fence if src has an unclosed ``` or ~~~ block.
+// closeOpenCodeFence appends a matching closing fence if src has an unclosed backtick or tilde block.
+// Supports arbitrary CommonMark fence lengths (3, 4, 5+ chars) so nested markdown examples stay balanced.
 func closeOpenCodeFence(src string) string {
-	var openFence string
+	var (
+		openChar byte
+		openLen  int
+	)
 	for _, line := range strings.Split(src, "\n") {
 		trimmed := strings.TrimLeft(line, " \t")
-		if openFence == "" {
-			if strings.HasPrefix(trimmed, "```") {
-				openFence = "```"
-			} else if strings.HasPrefix(trimmed, "~~~") {
-				openFence = "~~~"
+		if len(trimmed) < 3 {
+			continue
+		}
+		ch := trimmed[0]
+		if ch != '`' && ch != '~' {
+			continue
+		}
+		count := 0
+		for count < len(trimmed) && trimmed[count] == ch {
+			count++
+		}
+		if count < 3 {
+			continue
+		}
+		rest := trimmed[count:]
+		if openLen == 0 {
+			// Backtick info strings may not contain backticks per CommonMark.
+			if ch == '`' && strings.ContainsRune(rest, '`') {
+				continue
 			}
-		} else {
-			if strings.HasPrefix(trimmed, openFence) && strings.TrimSpace(trimmed[len(openFence):]) == "" {
-				openFence = ""
-			}
+			openChar = ch
+			openLen = count
+		} else if ch == openChar && count >= openLen && strings.TrimSpace(rest) == "" {
+			openChar = 0
+			openLen = 0
 		}
 	}
-	if openFence != "" {
+	if openLen > 0 {
 		if !strings.HasSuffix(src, "\n") {
 			src += "\n"
 		}
-		src += openFence
+		src += strings.Repeat(string(openChar), openLen)
 	}
 	return src
 }

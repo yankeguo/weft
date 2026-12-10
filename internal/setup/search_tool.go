@@ -53,7 +53,17 @@ func (t *SearchModelsDevTool) Summarize(args json.RawMessage) (string, string) {
 		Query    string `json:"query"`
 	}
 	_ = json.Unmarshal(args, &in)
-	return fmt.Sprintf("search_models_dev (provider=%q query=%q)", in.Provider, in.Query), ""
+	var filters []string
+	if in.Provider != "" {
+		filters = append(filters, "provider="+in.Provider)
+	}
+	if in.Query != "" {
+		filters = append(filters, fmt.Sprintf("query=%q", in.Query))
+	}
+	if len(filters) == 0 {
+		return "search_models_dev", ""
+	}
+	return "search_models_dev " + strings.Join(filters, " "), ""
 }
 
 func (t *SearchModelsDevTool) getCatalog(ctx context.Context) (*modelsdev.Catalog, error) {

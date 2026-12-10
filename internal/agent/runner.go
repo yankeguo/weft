@@ -312,10 +312,24 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		}
 
 		resultParts := make([]llm.ContentPart, 0, len(toolCalls))
-		for _, tc := range toolCalls {
-			res, execErr := r.executeOneTool(ctx, toolReg, ectx, tc, p.observer)
-			if execErr != nil {
-				return &TurnResult{FinalMessage: lastMsg, Usage: totalUsage, Turns: turn}, execErr
+		var execErr error
+		for i, tc := range toolCalls {
+			res, err := r.executeOneTool(ctx, toolReg, ectx, tc, p.observer)
+			if err != nil {
+				execErr = err
+				// Persist synthetic error tool results for the interrupted call and any remaining calls
+				// so the persisted conversation history remains valid for subsequent API turns.
+				errMsg := "tool execution interrupted before completion"
+				if !errors.Is(err, context.Canceled) {
+					errMsg = fmt.Sprintf("tool execution aborted: %v", err)
+				}
+				for _, rem := range toolCalls[i:] {
+					resultParts = append(resultParts, llm.ToolResultPart(
+						rem.ToolCallID, rem.ToolName,
+						[]llm.ContentPart{llm.TextPart(errMsg)}, true,
+					))
+				}
+				break
 			}
 			resultParts = append(resultParts, llm.ToolResultPart(tc.ToolCallID, tc.ToolName, res.Parts, res.IsError))
 		}
@@ -326,10 +340,16 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		}
 		if p.sess != nil {
 			if err := r.Store.AppendMessage(p.sess, toolMsg); err != nil {
+				if execErr != nil {
+					return &TurnResult{FinalMessage: lastMsg, Usage: totalUsage, Turns: turn}, execErr
+				}
 				return nil, fmt.Errorf("persist tool results: %w", err)
 			}
 		} else {
 			p.messages = append(p.messages, toolMsg)
+		}
+		if execErr != nil {
+			return &TurnResult{FinalMessage: lastMsg, Messages: p.messages, Usage: totalUsage, Turns: turn}, execErr
 		}
 	}
 

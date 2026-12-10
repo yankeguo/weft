@@ -183,7 +183,15 @@ func (t *GrepTool) Summarize(args json.RawMessage) (string, string) {
 		Glob    string `json:"glob"`
 	}
 	_ = json.Unmarshal(args, &in)
-	return fmt.Sprintf("grep %q (path=%s glob=%s)", in.Pattern, in.Path, in.Glob), ""
+	var parts []string
+	parts = append(parts, fmt.Sprintf("grep %q", in.Pattern))
+	if in.Path != "" {
+		parts = append(parts, "in "+in.Path)
+	}
+	if in.Glob != "" {
+		parts = append(parts, "("+in.Glob+")")
+	}
+	return strings.Join(parts, " "), ""
 }
 
 func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.RawMessage) (Result, error) {
@@ -228,6 +236,7 @@ func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 
 	var results []string
 	truncated := false
+	scannerBuf := make([]byte, 0, 64*1024)
 
 	scanFile := func(fullPath, displayPath string) error {
 		f, err := os.Open(fullPath)
@@ -247,7 +256,7 @@ func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 		}
 
 		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		scanner.Buffer(scannerBuf, 1024*1024)
 		lineNum := 0
 		for scanner.Scan() {
 			if ctx.Err() != nil {
@@ -256,8 +265,8 @@ func (t *GrepTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 			lineNum++
 			line := scanner.Text()
 			if re.MatchString(line) {
-				if len(line) > maxGrepLineLen {
-					line = line[:maxGrepLineLen] + "..."
+				if runes := []rune(line); len(runes) > maxGrepLineLen {
+					line = string(runes[:maxGrepLineLen]) + "..."
 				}
 				results = append(results, fmt.Sprintf("%s:%d:%s", displayPath, lineNum, line))
 				if len(results) >= limit {

@@ -3,6 +3,7 @@ package llm
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,11 +29,52 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
-	msg := strings.TrimSpace(e.Body)
-	if len(msg) > 512 {
-		msg = msg[:512] + "..."
+	msg := extractAPIErrorMessage(e.Body)
+	runes := []rune(msg)
+	if len(runes) > 360 {
+		msg = string(runes[:360]) + "..."
+	}
+	if msg == "" {
+		return fmt.Sprintf("%s API error (HTTP %d)", e.Provider, e.StatusCode)
 	}
 	return fmt.Sprintf("%s API error (HTTP %d): %s", e.Provider, e.StatusCode, msg)
+}
+
+// extractAPIErrorMessage parses common provider JSON error envelopes into a concise message.
+func extractAPIErrorMessage(body string) string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return trimmed
+	}
+	var env map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &env); err != nil {
+		return trimmed
+	}
+	if errField, ok := env["error"]; ok {
+		switch v := errField.(type) {
+		case string:
+			if s := strings.TrimSpace(v); s != "" {
+				return s
+			}
+		case map[string]any:
+			var parts []string
+			if typ, _ := v["type"].(string); strings.TrimSpace(typ) != "" {
+				parts = append(parts, strings.TrimSpace(typ))
+			} else if status, _ := v["status"].(string); strings.TrimSpace(status) != "" {
+				parts = append(parts, strings.TrimSpace(status))
+			}
+			if m, _ := v["message"].(string); strings.TrimSpace(m) != "" {
+				if len(parts) > 0 {
+					return parts[0] + ": " + strings.TrimSpace(m)
+				}
+				return strings.TrimSpace(m)
+			}
+		}
+	}
+	if m, _ := env["message"].(string); strings.TrimSpace(m) != "" {
+		return strings.TrimSpace(m)
+	}
+	return trimmed
 }
 
 // Retryable reports whether the error status code warrants an automatic retry.

@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -45,6 +44,10 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 	fs := flag.NewFlagSet("chat", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	base.bindRun(fs)
+	fs.Usage = func() {
+		fmt.Fprintln(a.Stderr, "Usage: weft [chat] [flags]\n\nStart an interactive full-screen terminal session (falls back to line mode if stdin is not a TTY).")
+		fs.PrintDefaults()
+	}
 	if err := parseFlags(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -127,17 +130,7 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 }
 
 func (st *replState) thinkingLabel() string {
-	eff := st.model.EffectiveThinking(st.thinkingOverride)
-	if !eff.Enabled {
-		return "off"
-	}
-	if eff.BudgetTokens > 0 {
-		return fmt.Sprintf("budget:%d", eff.BudgetTokens)
-	}
-	if eff.Effort != "" {
-		return eff.Effort
-	}
-	return "on"
+	return st.model.EffectiveThinking(st.thinkingOverride).Label()
 }
 
 func (st *replState) printBanner() {
@@ -296,14 +289,25 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 			return false, err
 		}
 		st.reg = newReg
+		var warnings []string
 		if ag, err := newReg.ResolveAgent(st.ag.Name); err == nil {
 			st.ag = ag
+		} else {
+			warnings = append(warnings, fmt.Sprintf("active agent %q no longer exists (keeping previous in memory)", st.ag.Name))
 		}
 		if m, err := newReg.ResolveModel(st.ag); err == nil {
 			st.model = m
+		} else {
+			warnings = append(warnings, fmt.Sprintf("bound model could not be resolved: %v", err))
 		}
 		fmt.Fprintf(st.app.Stdout, "Reloaded configs from %s: %d model(s), %d agent(s), %d skill(s).\n",
 			st.rootDir, len(st.reg.Models), len(st.reg.Agents), len(st.reg.Skills))
+		for _, w := range warnings {
+			fmt.Fprintf(st.app.Stdout, "  warning: %s\n", w)
+		}
+		if diags := newReg.Validate(); len(diags) > 0 {
+			fmt.Fprintf(st.app.Stdout, "  config check: %d issue(s) found (run `weft check` for details)\n", len(diags))
+		}
 		return false, nil
 
 	case "/user":
@@ -451,6 +455,9 @@ func (st *replState) executeTurn(ctx context.Context, text string, extraImages [
 		ThinkingOverride: st.thinkingOverride,
 		UserParts:        parts,
 	})
+	if res != nil {
+		st.usage = st.sess.Usage
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			st.renderer.Reset()
@@ -459,7 +466,7 @@ func (st *replState) executeTurn(ctx context.Context, text string, extraImages [
 		}
 		return err
 	}
-	st.usage.Add(res.Usage)
+	st.usage = st.sess.Usage
 	st.pendingImages = nil
 	return nil
 }
@@ -555,21 +562,23 @@ func (c *chatTUIController) CompleteArg(cmd, prefix string) []string {
 	case "/agent":
 		candidates = c.st.reg.AgentNames()
 	case "/skill":
-		candidates = c.st.reg.SkillNames()
+		for _, sk := range agent.PermittedSkills(c.st.reg, c.st.ag) {
+			candidates = append(candidates, sk.Name)
+		}
 	case "/thinking":
 		candidates = thinkingEfforts
 	case "/resume":
+		candidates = append(candidates, "last")
 		if sums, err := c.st.store.List(c.st.uctx.User); err == nil {
 			for _, s := range sums {
 				candidates = append(candidates, s.Meta.ID)
 			}
 		}
-		candidates = append(candidates, "last")
 	}
-	slices.Sort(candidates)
 	var out []string
+	lowPrefix := strings.ToLower(prefix)
 	for _, cand := range candidates {
-		if strings.HasPrefix(cand, prefix) {
+		if strings.HasPrefix(strings.ToLower(cand), lowPrefix) {
 			out = append(out, cand)
 		}
 	}
@@ -603,6 +612,7 @@ func (c *chatTUIController) InitialBlocks() []tui.Block {
 }
 
 func sessionMessagesToBlocks(sess *session.Session) []tui.Block {
+	toolReg := tools.DefaultRegistry()
 	var blocks []tui.Block
 	for _, msg := range sess.Messages {
 		switch msg.Role {
@@ -644,11 +654,18 @@ func sessionMessagesToBlocks(sess *session.Session) []tui.Block {
 						})
 					}
 				case llm.PartToolCall:
+					summary := ""
+					if t, ok := toolReg.Get(p.ToolName); ok {
+						summary, _ = t.Summarize(p.ToolArguments)
+					}
+					if summary == "" {
+						summary = fmt.Sprintf("%s %s", p.ToolName, string(p.ToolArguments))
+					}
 					blocks = append(blocks, tui.Block{
 						Kind:     tui.BlockTool,
 						ToolID:   p.ToolCallID,
 						ToolName: p.ToolName,
-						Summary:  fmt.Sprintf("%s %s", p.ToolName, string(p.ToolArguments)),
+						Summary:  summary,
 						Done:     true,
 					})
 				}
@@ -658,12 +675,7 @@ func sessionMessagesToBlocks(sess *session.Session) []tui.Block {
 				if p.Type != llm.PartToolResult {
 					continue
 				}
-				var preview string
-				for _, rp := range p.ToolResult {
-					if rp.Type == llm.PartText && preview == "" {
-						preview = rp.Text
-					}
-				}
+				preview := tools.SummarizeParts(p.ToolResult, 140)
 				for i := len(blocks) - 1; i >= 0; i-- {
 					if blocks[i].Kind == tui.BlockTool && blocks[i].ToolID == p.ToolCallID {
 						blocks[i].Result = preview
@@ -812,15 +824,28 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 			return tui.CommandResult{Output: err.Error(), IsError: true}
 		}
 		c.st.reg = newReg
+		var notes []string
 		if ag, err := newReg.ResolveAgent(c.st.ag.Name); err == nil {
 			c.st.ag = ag
+		} else {
+			notes = append(notes, fmt.Sprintf("- **Warning**: active agent `%s` no longer exists (keeping previous in memory)", c.st.ag.Name))
 		}
 		if m, err := newReg.ResolveModel(c.st.ag); err == nil {
 			c.st.model = m
+		} else {
+			notes = append(notes, fmt.Sprintf("- **Warning**: bound model could not be resolved: %v", err))
+		}
+		summary := fmt.Sprintf("Reloaded configs from `%s`: **%d** model(s), **%d** agent(s), **%d** skill(s).",
+			c.st.rootDir, len(newReg.Models), len(newReg.Agents), len(newReg.Skills))
+		if diags := newReg.Validate(); len(diags) > 0 {
+			notes = append(notes, fmt.Sprintf("- **Config check**: %d issue(s) found (run `weft check` for details)", len(diags)))
+		}
+		if len(notes) > 0 {
+			return tui.CommandResult{Output: summary + "\n\n" + strings.Join(notes, "\n")}
 		}
 		return tui.CommandResult{
-			Output: fmt.Sprintf("Reloaded configs from `%s`: **%d** model(s), **%d** agent(s), **%d** skill(s).",
-				c.st.rootDir, len(newReg.Models), len(newReg.Agents), len(newReg.Skills)),
+			Output:    fmt.Sprintf("Reloaded configs: %d model(s), %d agent(s), %d skill(s).", len(newReg.Models), len(newReg.Agents), len(newReg.Skills)),
+			IsSuccess: true,
 		}
 
 	case "/user":
@@ -924,14 +949,13 @@ func (c *chatTUIController) RunTurn(ctx context.Context, text string, obs agent.
 	}
 	c.st.mu.Unlock()
 
-	res, err := runner.RunTurn(ctx, req)
-	if err != nil {
-		return err
-	}
+	_, err := runner.RunTurn(ctx, req)
 
 	c.st.mu.Lock()
-	c.st.usage.Add(res.Usage)
-	c.st.pendingImages = nil
+	c.st.usage = c.st.sess.Usage
+	if err == nil {
+		c.st.pendingImages = nil
+	}
 	c.st.mu.Unlock()
-	return nil
+	return err
 }

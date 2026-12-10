@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/term"
 
@@ -40,11 +41,12 @@ type TerminalRenderer struct {
 	Color     bool
 	ShowUsage bool
 
-	mu             sync.Mutex
-	section        renderSection
-	lastCharNewln  bool
-	turnUsage      llm.Usage
-	hasTurnUsage   bool
+	mu            sync.Mutex
+	section       renderSection
+	lastCharNewln bool
+	turnUsage     llm.Usage
+	hasTurnUsage  bool
+	toolStarts    map[string]time.Time
 }
 
 // NewTerminalRenderer creates a renderer auto-detecting TTY color support.
@@ -58,6 +60,7 @@ func NewTerminalRenderer(out, statusOut io.Writer, showUsage bool) *TerminalRend
 		Color:         shouldUseColor(statusOut),
 		ShowUsage:     showUsage,
 		lastCharNewln: true,
+		toolStarts:    make(map[string]time.Time),
 	}
 }
 
@@ -123,25 +126,37 @@ func (r *TerminalRenderer) OnTextDelta(text string) {
 	r.lastCharNewln = strings.HasSuffix(text, "\n")
 }
 
-func (r *TerminalRenderer) OnToolCallStart(_ string, _ string, summary string) {
+func (r *TerminalRenderer) OnToolCallStart(id string, _ string, summary string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.toolStarts == nil {
+		r.toolStarts = make(map[string]time.Time)
+	}
+	r.toolStarts[id] = time.Now()
 	r.ensureNewline(r.StatusOut)
 	r.section = sectionTool
 	fmt.Fprintf(r.StatusOut, "%s %s\n", r.style(ansiCyan+ansiBold, "▸"), r.style(ansiCyan, summary))
 	r.lastCharNewln = true
 }
 
-func (r *TerminalRenderer) OnToolCallResult(_ string, name string, res tools.Result) {
+func (r *TerminalRenderer) OnToolCallResult(id string, _ string, res tools.Result) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	preview := summarizeToolResult(res)
+	var durTag string
+	if started, ok := r.toolStarts[id]; ok {
+		delete(r.toolStarts, id)
+		if d := time.Since(started); d >= 50*time.Millisecond {
+			durTag = " " + r.style(ansiDim, "("+formatDuration(d)+")")
+		}
+	}
+
+	preview := tools.SummarizeParts(res.Parts, 140)
 	if res.IsError {
-		fmt.Fprintf(r.StatusOut, "  %s %s\n", r.style(ansiRed, "✗"), r.style(ansiRed, preview))
+		fmt.Fprintf(r.StatusOut, "  %s %s%s\n", r.style(ansiRed, "✗"), r.style(ansiRed, preview), durTag)
 	} else {
-		fmt.Fprintf(r.StatusOut, "  %s %s\n", r.style(ansiGreen, "✓"), r.style(ansiDim, preview))
+		fmt.Fprintf(r.StatusOut, "  %s %s%s\n", r.style(ansiGreen, "✓"), r.style(ansiDim, preview), durTag)
 	}
 	r.lastCharNewln = true
 }
@@ -203,6 +218,7 @@ func (r *TerminalRenderer) OnTurnEnd(_ string) {
 	r.turnUsage = llm.Usage{}
 	r.hasTurnUsage = false
 	r.lastCharNewln = true
+	clear(r.toolStarts)
 }
 
 // Reset cleans up state after an interrupted turn.
@@ -214,33 +230,19 @@ func (r *TerminalRenderer) Reset() {
 	r.turnUsage = llm.Usage{}
 	r.hasTurnUsage = false
 	r.lastCharNewln = true
+	clear(r.toolStarts)
 }
 
-func summarizeToolResult(res tools.Result) string {
-	var text string
-	imgCount := 0
-	for _, p := range res.Parts {
-		switch p.Type {
-		case llm.PartText:
-			if text == "" {
-				text = p.Text
-			}
-		case llm.PartImage:
-			imgCount++
-		}
+func formatDuration(d time.Duration) string {
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
 	}
-	summary := singleLine(text, 140)
-	if imgCount > 0 {
-		if summary != "" {
-			summary += fmt.Sprintf(" (+%d image)", imgCount)
-		} else {
-			summary = fmt.Sprintf("+%d image", imgCount)
-		}
+	if d < time.Minute {
+		return fmt.Sprintf("%.1fs", d.Seconds())
 	}
-	if summary == "" {
-		summary = "(empty)"
-	}
-	return summary
+	mins := int(d / time.Minute)
+	secs := int((d % time.Minute) / time.Second)
+	return fmt.Sprintf("%dm%02ds", mins, secs)
 }
 
 func singleLine(s string, maxChars int) string {

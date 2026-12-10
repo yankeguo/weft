@@ -151,6 +151,15 @@ func TestStoreLifecycleAssetsAndLazyHydration(t *testing.T) {
 		t.Fatalf("hydrated tool image bytes mismatch")
 	}
 
+	// List uses lightweight summary scanner and must match loaded metadata/counts/usage.
+	sums, err := store.List("cli")
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(sums) != 1 || sums[0].MessageCount != 2 || sums[0].AssetCount != 1 || sums[0].Usage.InputTokens != 100 || sums[0].Meta.Agent != "reviewer" {
+		t.Fatalf("unexpected session summary: %+v", sums)
+	}
+
 	// Delete removes entire session directory atomically
 	if err := store.Delete("cli", sess.Meta.ID); err != nil {
 		t.Fatalf("Delete failed: %v", err)

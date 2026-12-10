@@ -153,11 +153,15 @@ func loadModelsDir(reg *Registry, dir string, lookup func(string) (string, bool)
 		var timeout time.Duration
 		if strings.TrimSpace(fm.Timeout) != "" {
 			d, err := time.ParseDuration(strings.TrimSpace(fm.Timeout))
-			if err != nil {
+			if err != nil || d <= 0 {
+				msg := fmt.Sprintf("invalid timeout %q: must be a positive duration", fm.Timeout)
+				if err != nil {
+					msg = fmt.Sprintf("invalid timeout %q: %v", fm.Timeout, err)
+				}
 				reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
 					Severity: "error",
 					File:     path,
-					Message:  fmt.Sprintf("invalid timeout %q: %v", fm.Timeout, err),
+					Message:  msg,
 				})
 			} else {
 				timeout = d
@@ -209,6 +213,11 @@ func loadModelsDir(reg *Registry, dir string, lookup func(string) (string, bool)
 					Effort:   eff,
 					Explicit: true,
 				}
+			}
+		} else if !thinking.Explicit && fm.Capabilities != nil && fm.Capabilities.Thinking != nil {
+			thinking = ThinkingConfig{
+				Enabled:  *fm.Capabilities.Thinking,
+				Explicit: true,
 			}
 		}
 

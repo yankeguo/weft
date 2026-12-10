@@ -51,7 +51,7 @@ func (a *TerminalApprover) Approve(ctx context.Context, req tools.ApprovalReques
 	}
 	fmt.Fprintf(a.Out, "Allow %s? [y]es / [n]o / [a]lways for session: ", req.ToolName)
 
-	line, err := readLineUnbuffered(a.In)
+	line, err := ReadLineUnbuffered(a.In)
 	if err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -70,9 +70,9 @@ func (a *TerminalApprover) Approve(ctx context.Context, req tools.ApprovalReques
 	}
 }
 
-// readLineUnbuffered reads one line byte-by-byte without read-ahead buffering
-// so stdin can be safely shared with readline.
-func readLineUnbuffered(r io.Reader) (string, error) {
+// ReadLineUnbuffered reads one line byte-by-byte without read-ahead buffering
+// so stdin can be safely shared across interactive prompts and scanners.
+func ReadLineUnbuffered(r io.Reader) (string, error) {
 	var buf []byte
 	var b [1]byte
 	for {

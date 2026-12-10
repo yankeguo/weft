@@ -1,15 +1,16 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -87,9 +88,9 @@ func (t *BashTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 	cmd.Dir = workDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	var output bytes.Buffer
-	cmd.Stdout = &output
-	cmd.Stderr = &output
+	output := newHeadTailBuffer(maxBashOutputBytes)
+	cmd.Stdout = output
+	cmd.Stderr = output
 
 	if err := cmd.Start(); err != nil {
 		return ErrorResult(fmt.Sprintf("failed to start command: %v", err)), nil
@@ -112,7 +113,7 @@ func (t *BashTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 		waitErr = <-doneCh
 	}
 
-	text := truncateHeadTail(output.String(), maxBashOutputBytes)
+	text := output.String()
 	if timedOut {
 		if text != "" {
 			text += "\n"
@@ -148,11 +149,125 @@ func (t *BashTool) Execute(ctx context.Context, ectx *ExecContext, args json.Raw
 	return TextResult(text), nil
 }
 
-func truncateHeadTail(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
+// headTailBuffer captures up to maxBytes of output in constant memory,
+// preserving the first half and a rolling tail of the last half when exceeded.
+type headTailBuffer struct {
+	mu       sync.Mutex
+	maxBytes int
+	half     int
+	head     []byte
+	tail     []byte
+	tailPos  int
+	tailFull bool
+	total    int64
+}
+
+func newHeadTailBuffer(maxBytes int) *headTailBuffer {
 	half := maxBytes / 2
-	omitted := len(s) - maxBytes
-	return s[:half] + fmt.Sprintf("\n... [%d bytes omitted] ...\n", omitted) + s[len(s)-half:]
+	if half < 1 {
+		half = 1
+	}
+	return &headTailBuffer{
+		maxBytes: maxBytes,
+		half:     half,
+		head:     make([]byte, 0, min(maxBytes, 4096)),
+	}
+}
+
+func (b *headTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	origLen := len(p)
+	b.total += int64(origLen)
+
+	// Fill head up to maxBytes initially so non-overflowing output stays contiguous.
+	if len(b.tail) == 0 && len(b.head)+len(p) <= b.maxBytes {
+		b.head = append(b.head, p...)
+		return origLen, nil
+	}
+
+	// Transition from contiguous buffer to head + rolling tail ring.
+	if len(b.tail) == 0 {
+		b.tail = make([]byte, b.half)
+		overflow := b.head[min(len(b.head), b.half):]
+		b.head = append([]byte(nil), b.head[:min(len(b.head), b.half)]...)
+		b.writeTail(overflow)
+	}
+	// Top up head if it wasn't completely full yet (only possible if len(p) > maxBytes on first write).
+	if len(b.head) < b.half {
+		need := b.half - len(b.head)
+		take := min(need, len(p))
+		b.head = append(b.head, p[:take]...)
+		p = p[take:]
+	}
+	if len(p) > 0 {
+		b.writeTail(p)
+	}
+	return origLen, nil
+}
+
+func (b *headTailBuffer) writeTail(p []byte) {
+	if len(p) >= len(b.tail) {
+		copy(b.tail, p[len(p)-len(b.tail):])
+		b.tailPos = 0
+		b.tailFull = true
+		return
+	}
+	n := copy(b.tail[b.tailPos:], p)
+	b.tailPos += n
+	if b.tailPos == len(b.tail) {
+		b.tailPos = 0
+		b.tailFull = true
+	}
+	if n < len(p) {
+		rem := p[n:]
+		copy(b.tail, rem)
+		b.tailPos = len(rem)
+	}
+}
+
+func (b *headTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if len(b.tail) == 0 {
+		return string(b.head)
+	}
+	var tailBytes []byte
+	if b.tailFull {
+		tailBytes = make([]byte, len(b.tail))
+		first := copy(tailBytes, b.tail[b.tailPos:])
+		copy(tailBytes[first:], b.tail[:b.tailPos])
+	} else {
+		tailBytes = b.tail[:b.tailPos]
+	}
+	headStr := trimTrailingInvalidUTF8(b.head)
+	tailStr := trimLeadingInvalidUTF8(tailBytes)
+	omitted := b.total - int64(len(headStr)) - int64(len(tailStr))
+	if omitted < 0 {
+		omitted = 0
+	}
+	return headStr + fmt.Sprintf("\n... [%d bytes omitted] ...\n", omitted) + tailStr
+}
+
+func trimTrailingInvalidUTF8(b []byte) string {
+	for range 3 {
+		if len(b) == 0 {
+			break
+		}
+		if r, size := utf8.DecodeLastRune(b); r == utf8.RuneError && size == 1 {
+			b = b[:len(b)-1]
+			continue
+		}
+		break
+	}
+	return string(b)
+}
+
+func trimLeadingInvalidUTF8(b []byte) string {
+	for len(b) > 0 && !utf8.RuneStart(b[0]) {
+		b = b[1:]
+	}
+	return string(b)
 }

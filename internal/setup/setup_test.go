@@ -218,6 +218,28 @@ func TestOrderedModelsAndUnifiedWizardFlow(t *testing.T) {
 	if d.LocalName != "deepseek-r1" || d.Default || !d.Vision || d.EnvVar != "DEEPSEEK_API_KEY" || d.APIKeyValue != "sk-ds-123" {
 		t.Fatalf("unexpected wizard draft: %+v", d)
 	}
+
+	// Verify selector view shows missing-key warning badge and scrolls cleanly with many models.
+	many := make([]*config.ModelConfig, 0, 16)
+	for i := range 16 {
+		many = append(many, &config.ModelConfig{
+			Name:           fmt.Sprintf("model-%02d", i+1),
+			Provider:       config.ProviderOpenAI,
+			Model:          fmt.Sprintf("gpt-%02d", i+1),
+			Default:        i == 0,
+			MissingEnvVars: []string{"OPENAI_API_KEY"},
+		})
+	}
+	wizMany := newModelWizard(context.Background(), root, many, nil, "")
+	wizMany.Update(tea.WindowSizeMsg{Width: 96, Height: 26})
+	v0 := wizMany.View()
+	if !strings.Contains(v0, "unset key") || !strings.Contains(v0, "↓ more") {
+		t.Fatalf("expected unset key badge and scroll indicator in viewSelectModel:\n%s", v0)
+	}
+	wizMany.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	if wizMany.selectOffset == 0 {
+		t.Fatalf("expected PgDown to scroll selectOffset")
+	}
 }
 
 func TestSetupRunSelectorDiagnosticsAndFixCommand(t *testing.T) {

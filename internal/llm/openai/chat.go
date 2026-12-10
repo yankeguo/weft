@@ -241,6 +241,10 @@ func isOfficialOpenAIURL(u string) bool {
 }
 
 type chatStreamChunk struct {
+	Error *struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+	} `json:"error"`
 	Choices []struct {
 		Delta struct {
 			Content          string `json:"content"`
@@ -295,6 +299,9 @@ func parseChatStream(ctx context.Context, r io.Reader, includeThoughts bool, emi
 		var chunk chatStreamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			return fmt.Errorf("openai decode chunk: %w", err)
+		}
+		if chunk.Error != nil && chunk.Error.Message != "" {
+			return fmt.Errorf("openai stream error: %s", chunk.Error.Message)
 		}
 		if chunk.Usage != nil {
 			usage = llm.Usage{

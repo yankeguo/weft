@@ -51,3 +51,15 @@ func TestReadSSE(t *testing.T) {
 		}
 	})
 }
+
+func TestAPIErrorFormatting(t *testing.T) {
+	err := &APIError{
+		Provider:   "anthropic",
+		StatusCode: 401,
+		Body:       `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`,
+	}
+	got := err.Error()
+	if got != "anthropic API error (HTTP 401): authentication_error: invalid x-api-key" {
+		t.Fatalf("unexpected formatted API error: %q", got)
+	}
+}

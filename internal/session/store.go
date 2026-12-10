@@ -489,16 +489,11 @@ func (st *Store) List(user string) ([]Summary, error) {
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		sess, err := st.Load(user, entry.Name())
+		sum, err := st.loadSummary(user, entry.Name())
 		if err != nil {
 			continue
 		}
-		out = append(out, Summary{
-			Meta:         sess.Meta,
-			MessageCount: len(sess.Messages),
-			AssetCount:   sess.AssetCount(),
-			Usage:        sess.Usage,
-		})
+		out = append(out, sum)
 	}
 
 	slices.SortFunc(out, func(a, b Summary) int {
@@ -519,6 +514,100 @@ func (st *Store) List(user string) ([]Summary, error) {
 		return strings.Compare(b.Meta.ID, a.Meta.ID)
 	})
 	return out, nil
+}
+
+// loadSummary scans session.jsonl extracting only lightweight metadata, counts, and usage
+// without deserializing full message payloads.
+func (st *Store) loadSummary(user, id string) (Summary, error) {
+	if err := ValidateSessionID(id); err != nil {
+		return Summary{}, err
+	}
+	sessDir := filepath.Join(UsersRoot(st.RootDir), user, "sessions", id)
+	logPath := filepath.Join(sessDir, sessionLogFile)
+	f, err := os.Open(logPath)
+	if err != nil {
+		return Summary{}, err
+	}
+	defer f.Close()
+
+	type lightEvent struct {
+		Type      EventType  `json:"type"`
+		Timestamp time.Time  `json:"timestamp"`
+		Meta      *Meta      `json:"meta,omitempty"`
+		Model     string     `json:"model,omitempty"`
+		Agent     string     `json:"agent,omitempty"`
+		Usage     *llm.Usage `json:"usage,omitempty"`
+		Title     string     `json:"title,omitempty"`
+		HasMsg    json.RawMessage `json:"message,omitempty"`
+	}
+
+	sess := Session{
+		Dir: sessDir,
+		Meta: Meta{
+			ID:   id,
+			User: user,
+		},
+	}
+	msgCount := 0
+	br := bufio.NewReaderSize(f, 32*1024)
+	for {
+		lineBytes, err := br.ReadBytes('\n')
+		if len(lineBytes) > 0 {
+			trimmed := strings.TrimSpace(string(lineBytes))
+			if trimmed != "" {
+				var ev lightEvent
+				if jerr := json.Unmarshal([]byte(trimmed), &ev); jerr != nil {
+					return Summary{}, jerr
+				}
+				if !ev.Timestamp.IsZero() && ev.Timestamp.After(sess.Meta.UpdatedAt) {
+					sess.Meta.UpdatedAt = ev.Timestamp
+				}
+				switch ev.Type {
+				case EventMeta:
+					if ev.Meta != nil {
+						sess.Meta = *ev.Meta
+						if sess.Meta.ID == "" {
+							sess.Meta.ID = id
+						}
+						if sess.Meta.User == "" {
+							sess.Meta.User = user
+						}
+					}
+				case EventMessage:
+					if len(ev.HasMsg) > 0 && string(ev.HasMsg) != "null" {
+						msgCount++
+					}
+					if ev.Title != "" && sess.Meta.Title == "" {
+						sess.Meta.Title = ev.Title
+					}
+				case EventAgentSwitch:
+					if ev.Agent != "" {
+						sess.Meta.Agent = ev.Agent
+					}
+					if ev.Model != "" {
+						sess.Meta.Model = ev.Model
+					}
+				case EventUsage:
+					if ev.Usage != nil {
+						sess.Usage.Add(*ev.Usage)
+					}
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return Summary{}, err
+		}
+	}
+
+	return Summary{
+		Meta:         sess.Meta,
+		MessageCount: msgCount,
+		AssetCount:   sess.AssetCount(),
+		Usage:        sess.Usage,
+	}, nil
 }
 
 // ListUsers returns all discovered user directories under <RootDir>/data/users/.

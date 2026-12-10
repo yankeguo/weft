@@ -186,3 +186,92 @@ func TestRunnerToolLoopApprovalAndSubagent(t *testing.T) {
 		t.Fatalf("expected vision error for non-vision model, got %v", err)
 	}
 }
+
+func TestRunnerPersistsSyntheticToolResultsOnCancel(t *testing.T) {
+	rootDir := t.TempDir()
+	model := &config.ModelConfig{
+		Name:     "mock",
+		Provider: config.ProviderOpenAI,
+		Tools:    true,
+	}
+	ag := &config.AgentConfig{Name: "default", Model: "mock", MaxTurns: 5}
+	reg := &config.Registry{
+		RootDir: rootDir,
+		Models:  map[string]*config.ModelConfig{"mock": model},
+		Agents:  map[string]*config.AgentConfig{"default": ag},
+	}
+	store := session.NewStore(rootDir)
+	uctx, err := session.ResolveUserContext(rootDir, "cli")
+	if err != nil {
+		t.Fatalf("ResolveUserContext: %v", err)
+	}
+	sess, err := store.Create(uctx, session.Meta{Agent: "default", Model: "mock"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	prov := &scriptedProvider{
+		script: func(call int, _ *llm.GenerateRequest) (*llm.Response, error) {
+			return &llm.Response{
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					Parts: []llm.ContentPart{
+						llm.ToolCallPart("call_1", "write_file", json.RawMessage(`{"path":"a.txt","content":"1"}`)),
+						llm.ToolCallPart("call_2", "write_file", json.RawMessage(`{"path":"b.txt","content":"2"}`)),
+					},
+				},
+				StopReason: "tool_calls",
+			}, nil
+		},
+	}
+
+	// Cancel context inside approver when first mutating tool asks for confirmation.
+	cancelingApprover := cancelOnApprove{cancel: cancel}
+	runner := &Runner{
+		Registry:     reg,
+		Store:        store,
+		Tools:        tools.DefaultRegistry(),
+		ApprovalMode: tools.ApprovalAsk,
+		Approver:     cancelingApprover,
+		ProviderFactory: func(*config.ModelConfig) (llm.Provider, error) {
+			return prov, nil
+		},
+	}
+
+	_, err = runner.RunTurn(ctx, TurnRequest{
+		Session:     sess,
+		UserContext: uctx,
+		Agent:       ag,
+		Model:       model,
+		UserParts:   []llm.ContentPart{llm.TextPart("write two files")},
+	})
+	if err == nil {
+		t.Fatalf("expected context canceled error")
+	}
+
+	// Reload from disk and verify every assistant tool_call has a matching tool_result so session isn't bricked.
+	reloaded, err := store.Load("cli", sess.Meta.ID)
+	if err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if len(reloaded.Messages) != 3 {
+		t.Fatalf("expected 3 persisted messages (user, assistant, tool), got %d", len(reloaded.Messages))
+	}
+	toolMsg := reloaded.Messages[2]
+	if toolMsg.Role != llm.RoleTool || len(toolMsg.Parts) != 2 {
+		t.Fatalf("expected 2 synthetic tool results, got %+v", toolMsg)
+	}
+	if toolMsg.Parts[0].ToolCallID != "call_1" || toolMsg.Parts[1].ToolCallID != "call_2" || !toolMsg.Parts[0].IsError || !toolMsg.Parts[1].IsError {
+		t.Fatalf("unexpected synthetic tool results: %+v", toolMsg.Parts)
+	}
+}
+
+type cancelOnApprove struct {
+	cancel context.CancelFunc
+}
+
+func (c cancelOnApprove) Approve(ctx context.Context, _ tools.ApprovalRequest) (bool, error) {
+	c.cancel()
+	return false, context.Canceled
+}

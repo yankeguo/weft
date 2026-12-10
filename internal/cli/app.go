@@ -138,7 +138,7 @@ func (a *App) Run(ctx context.Context, args []string) error {
 			a.printUsage()
 			return nil
 		}
-		if arg == "--version" {
+		if arg == "--version" || arg == "-v" {
 			fmt.Fprintf(a.Stdout, "weft %s\n", a.version())
 			return nil
 		}

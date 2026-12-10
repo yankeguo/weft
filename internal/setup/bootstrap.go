@@ -221,13 +221,13 @@ func RenderModelMarkdown(d ModelDraft) (string, error) {
 	return sb.String(), nil
 }
 
-// WriteModelDraft writes ./models/<LocalName>.md, updates .env.example if needed,
-// and optionally upserts APIKeyValue into ./.env (0600) without putting secrets into .md.
+// WriteModelDraft writes ./models/<LocalName>.md and optionally upserts APIKeyValue
+// into ./.env (0600) without putting secrets into .md.
 func WriteModelDraft(rootDir string, d ModelDraft) (string, error) {
 	name := strings.TrimSpace(d.LocalName)
 	name = strings.TrimSuffix(name, ".md")
 	name = strings.Trim(filepath.ToSlash(name), "/")
-	if name == "" || strings.Contains(name, "..") {
+	if name == "" || strings.Contains(name, "..") || strings.ContainsAny(name, "\\\x00") {
 		return "", fmt.Errorf("invalid model file name %q", d.LocalName)
 	}
 
@@ -236,7 +236,12 @@ func WriteModelDraft(rootDir string, d ModelDraft) (string, error) {
 		return "", err
 	}
 
-	target := filepath.Join(rootDir, "models", filepath.FromSlash(name)+".md")
+	modelsDir := filepath.Join(rootDir, "models")
+	target := filepath.Join(modelsDir, filepath.FromSlash(name)+".md")
+	rel, err := filepath.Rel(modelsDir, target)
+	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("invalid model file name %q", d.LocalName)
+	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return "", err
 	}
@@ -297,13 +302,46 @@ func UpsertDotEnv(path, key, value string) error {
 		lines = append(lines, newLine)
 	}
 	out := strings.Join(lines, "\n") + "\n"
-	return os.WriteFile(path, []byte(out), 0o600)
+	return atomicWriteFile(path, []byte(out), 0o600)
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".weft-env-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func formatEnvValue(v string) string {
-	if strings.ContainsAny(v, " \t#\"'\n") {
+	if strings.ContainsAny(v, " \t#\"'\r\n\\") {
 		escaped := strings.ReplaceAll(v, `\`, `\\`)
 		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+		escaped = strings.ReplaceAll(escaped, "\r", `\r`)
+		escaped = strings.ReplaceAll(escaped, "\n", `\n`)
 		return `"` + escaped + `"`
 	}
 	return v

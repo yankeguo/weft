@@ -304,6 +304,11 @@ func cleanSchemaNode(v any) any {
 }
 
 type geminiResponse struct {
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Status  string `json:"status"`
+	} `json:"error"`
 	Candidates []struct {
 		FinishReason string `json:"finishReason"`
 		Content      struct {
@@ -369,6 +374,9 @@ type geminiAccumulator struct {
 }
 
 func (a *geminiAccumulator) consume(chunk *geminiResponse, emit func(llm.StreamEvent) error) error {
+	if chunk.Error != nil && chunk.Error.Message != "" {
+		return fmt.Errorf("gemini stream error: %s", chunk.Error.Message)
+	}
 	if chunk.UsageMetadata != nil {
 		a.usage = llm.Usage{
 			InputTokens:     chunk.UsageMetadata.PromptTokenCount,

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -71,6 +72,20 @@ func (t ThinkingConfig) ShouldIncludeThoughts() bool {
 		return true
 	}
 	return *t.IncludeThoughts
+}
+
+// Label returns a concise human-readable display label (e.g. "off", "medium", "budget:4000", "on").
+func (t ThinkingConfig) Label() string {
+	if !t.Enabled {
+		return "off"
+	}
+	if t.BudgetTokens > 0 {
+		return fmt.Sprintf("budget:%d", t.BudgetTokens)
+	}
+	if t.Effort != "" {
+		return t.Effort
+	}
+	return "on"
 }
 
 // UnmarshalYAML implements yaml.Unmarshaler to support scalar shorthand and object forms.
@@ -348,6 +363,25 @@ func (d Diagnostic) String() string {
 		return fmt.Sprintf("[%s] %s: %s", d.Severity, d.File, d.Message)
 	}
 	return fmt.Sprintf("[%s] %s", d.Severity, d.Message)
+}
+
+// RelativeString formats the diagnostic with File expressed relative to rootDir when possible.
+func (d Diagnostic) RelativeString(rootDir string) string {
+	if d.File != "" {
+		return fmt.Sprintf("[%s] %s: %s", d.Severity, RelDisplayPath(rootDir, d.File), d.Message)
+	}
+	return fmt.Sprintf("[%s] %s", d.Severity, d.Message)
+}
+
+// RelDisplayPath returns "./<rel>" when target lies within rootDir, otherwise target unchanged.
+func RelDisplayPath(rootDir, target string) string {
+	if rootDir == "" || target == "" {
+		return target
+	}
+	if rel, err := filepath.Rel(rootDir, target); err == nil && !strings.HasPrefix(rel, "..") {
+		return "./" + filepath.ToSlash(rel)
+	}
+	return target
 }
 
 // Registry contains all configurations loaded from the weft root directory.
@@ -655,7 +689,12 @@ func looksLikeHardcodedSecret(raw string) bool {
 	if s == "" || strings.Contains(s, "${") {
 		return false
 	}
-	return strings.HasPrefix(s, "sk-") || strings.HasPrefix(s, "AIza")
+	for _, prefix := range []string{"sk-", "AIza", "xai-", "gsk_", "ghp_", "Bearer "} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // HasErrors reports whether any diagnostic has error severity.

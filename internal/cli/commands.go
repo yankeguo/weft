@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
-	"text/tabwriter"
+	"syscall"
 
+	"github.com/charmbracelet/lipgloss"
 	"golang.org/x/term"
 
 	"github.com/yankeguo/weft/internal/agent"
@@ -54,6 +56,10 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	base.bindBase(fs)
+	fs.Usage = func() {
+		fmt.Fprintln(a.Stderr, "Usage: weft check [flags]\n\nValidate ./models, ./agents, ./skills, and environment variable references.")
+		fs.PrintDefaults()
+	}
 	if err := parseFlags(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -68,20 +74,44 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 		return err
 	}
 
+	color := a.useStdoutColor()
 	fmt.Fprintf(a.Stdout, "Root dir:    %s\n", reg.RootDir)
 	fmt.Fprintf(a.Stdout, "User:        %s (workspace: %s)\n", base.User, filepath.Join(session.UsersRoot(reg.RootDir), base.User, "workspace"))
 	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s)\n", len(reg.Models), len(reg.Agents), len(reg.Skills))
 
 	diags := reg.Validate()
 	if len(diags) == 0 {
-		fmt.Fprintln(a.Stdout, "Status: OK (no errors or warnings)")
+		status := "Status: OK (no errors or warnings)"
+		if color {
+			status = cliStyleGreen.Render("✓ ") + status
+		}
+		fmt.Fprintln(a.Stdout, status)
 		return nil
 	}
+	errCount, warnCount := 0, 0
 	for _, d := range diags {
-		fmt.Fprintln(a.Stdout, " ", d.String())
+		if d.Severity == "error" {
+			errCount++
+		} else {
+			warnCount++
+		}
+		if color {
+			sev := cliStyleAmber.Render("[warning]")
+			if d.Severity == "error" {
+				sev = cliStyleRed.Render("[error]  ")
+			}
+			if d.File != "" {
+				fmt.Fprintf(a.Stdout, "  %s %s: %s\n", sev, cliStyleBold.Render(config.RelDisplayPath(reg.RootDir, d.File)), d.Message)
+			} else {
+				fmt.Fprintf(a.Stdout, "  %s %s\n", sev, d.Message)
+			}
+		} else {
+			fmt.Fprintln(a.Stdout, " ", d.RelativeString(reg.RootDir))
+		}
 	}
+	fmt.Fprintf(a.Stdout, "Summary:     %d error(s), %d warning(s)\n", errCount, warnCount)
 	if config.HasErrors(diags) {
-		return fmt.Errorf("configuration check failed with errors")
+		return fmt.Errorf("configuration check failed with %d error(s)", errCount)
 	}
 	return nil
 }
@@ -90,6 +120,10 @@ func (a *App) cmdModels(base commonFlags, args []string) error {
 	fs := flag.NewFlagSet("models", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	base.bindBase(fs)
+	fs.Usage = func() {
+		fmt.Fprintln(a.Stderr, "Usage: weft models [show <name>]\n\nList configured models in ./models/ or inspect a single model.")
+		fs.PrintDefaults()
+	}
 	if err := parseFlags(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -117,27 +151,24 @@ func (a *App) cmdModels(base commonFlags, args []string) error {
 		return nil
 	}
 	defName := reg.DefaultModelName()
-	tw := tabwriter.NewWriter(a.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tPROVIDER\tMODEL ID\tVISION\tTHINKING\tSOURCE")
+	rows := make([][]string, 0, len(names))
 	for _, n := range names {
 		m := reg.Models[n]
-		thinkStr := "off"
-		if m.Thinking.Enabled {
-			if m.Thinking.BudgetTokens > 0 {
-				thinkStr = fmt.Sprintf("budget:%d", m.Thinking.BudgetTokens)
-			} else if m.Thinking.Effort != "" {
-				thinkStr = m.Thinking.Effort
-			} else {
-				thinkStr = "on"
-			}
-		}
 		label := m.Name
 		if m.Name == defName {
 			label += "*"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%s\t%s\n", label, m.Provider, m.EffectiveModelID(), m.Vision, thinkStr, relDisplay(reg.RootDir, m.SourcePath))
+		rows = append(rows, []string{
+			label,
+			m.Provider,
+			m.EffectiveModelID(),
+			fmt.Sprintf("%v", m.Vision),
+			m.Thinking.Label(),
+			config.RelDisplayPath(reg.RootDir, m.SourcePath),
+		})
 	}
-	return tw.Flush()
+	renderCLITable(a.Stdout, a.useStdoutColor(), []string{"NAME", "PROVIDER", "MODEL ID", "VISION", "THINKING", "SOURCE"}, rows)
+	return nil
 }
 
 func (a *App) printModelDetail(m *config.ModelConfig) {
@@ -164,6 +195,10 @@ func (a *App) cmdAgents(base commonFlags, args []string) error {
 	fs := flag.NewFlagSet("agents", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	base.bindBase(fs)
+	fs.Usage = func() {
+		fmt.Fprintln(a.Stderr, "Usage: weft agents [show <name>]\n\nList configured agents in ./agents/ or inspect a single agent.")
+		fs.PrintDefaults()
+	}
 	if err := parseFlags(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -200,8 +235,8 @@ func (a *App) cmdAgents(base commonFlags, args []string) error {
 		return nil
 	}
 	defName := reg.DefaultAgentName()
-	tw := tabwriter.NewWriter(a.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tMODEL\tSUBAGENTS\tDESCRIPTION\tSOURCE")
+	defModel := reg.DefaultModelName()
+	rows := make([][]string, 0, len(names))
 	for _, n := range names {
 		ag := reg.Agents[n]
 		label := ag.Name
@@ -210,21 +245,32 @@ func (a *App) cmdAgents(base commonFlags, args []string) error {
 		}
 		modelStr := ag.Model
 		if modelStr == "" {
-			if defModel := reg.DefaultModelName(); defModel != "" {
+			if defModel != "" {
 				modelStr = defModel + " (default)"
 			} else {
 				modelStr = "(default)"
 			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", label, modelStr, strings.Join(ag.Subagents, ","), ag.Description, relDisplay(reg.RootDir, ag.SourcePath))
+		rows = append(rows, []string{
+			label,
+			modelStr,
+			strings.Join(ag.Subagents, ","),
+			ag.Description,
+			config.RelDisplayPath(reg.RootDir, ag.SourcePath),
+		})
 	}
-	return tw.Flush()
+	renderCLITable(a.Stdout, a.useStdoutColor(), []string{"NAME", "MODEL", "SUBAGENTS", "DESCRIPTION", "SOURCE"}, rows)
+	return nil
 }
 
 func (a *App) cmdSkills(base commonFlags, args []string) error {
 	fs := flag.NewFlagSet("skills", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	base.bindBase(fs)
+	fs.Usage = func() {
+		fmt.Fprintln(a.Stderr, "Usage: weft skills [show <name>]\n\nList configured skills in ./skills/ or inspect a single skill.")
+		fs.PrintDefaults()
+	}
 	if err := parseFlags(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -255,13 +301,18 @@ func (a *App) cmdSkills(base commonFlags, args []string) error {
 		fmt.Fprintln(a.Stdout, "No skills found in ./skills/.")
 		return nil
 	}
-	tw := tabwriter.NewWriter(a.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tFILES\tDESCRIPTION\tDIR")
+	rows := make([][]string, 0, len(names))
 	for _, n := range names {
 		sk := reg.Skills[n]
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\n", sk.Name, len(sk.Files), sk.Description, relDisplay(reg.RootDir, sk.BaseDir))
+		rows = append(rows, []string{
+			sk.Name,
+			fmt.Sprintf("%d", len(sk.Files)),
+			sk.Description,
+			config.RelDisplayPath(reg.RootDir, sk.BaseDir),
+		})
 	}
-	return tw.Flush()
+	renderCLITable(a.Stdout, a.useStdoutColor(), []string{"NAME", "FILES", "DESCRIPTION", "DIR"}, rows)
+	return nil
 }
 
 func (a *App) cmdSessions(base commonFlags, args []string) error {
@@ -270,6 +321,10 @@ func (a *App) cmdSessions(base commonFlags, args []string) error {
 	base.bindBase(fs)
 	var allUsers bool
 	fs.BoolVar(&allUsers, "all-users", false, "List sessions across all users")
+	fs.Usage = func() {
+		fmt.Fprintln(a.Stderr, "Usage: weft sessions [flags] [list | show <id> | delete <id>]\n\nManage persisted user sessions under ./data/users/<user>/sessions/.")
+		fs.PrintDefaults()
+	}
 	if err := parseFlags(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -296,25 +351,30 @@ func (a *App) cmdSessions(base commonFlags, args []string) error {
 				return err
 			}
 		}
-		tw := tabwriter.NewWriter(a.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "USER\tSESSION ID\tMODEL\tAGENT\tMSGS\tASSETS\tTITLE")
-		total := 0
+		var rows [][]string
 		for _, u := range users {
 			sums, err := store.List(u)
 			if err != nil {
 				return err
 			}
 			for _, s := range sums {
-				total++
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
-					s.Meta.User, s.Meta.ID, s.Meta.Model, s.Meta.Agent, s.MessageCount, s.AssetCount, s.Meta.Title)
+				rows = append(rows, []string{
+					s.Meta.User,
+					s.Meta.ID,
+					s.Meta.Model,
+					s.Meta.Agent,
+					fmt.Sprintf("%d", s.MessageCount),
+					fmt.Sprintf("%d", s.AssetCount),
+					s.Meta.Title,
+				})
 			}
 		}
-		if total == 0 {
+		if len(rows) == 0 {
 			fmt.Fprintf(a.Stdout, "No sessions found under %s.\n", session.UsersRoot(reg.RootDir))
 			return nil
 		}
-		return tw.Flush()
+		renderCLITable(a.Stdout, a.useStdoutColor(), []string{"USER", "SESSION ID", "MODEL", "AGENT", "MSGS", "ASSETS", "TITLE"}, rows)
+		return nil
 	case "show":
 		if fs.NArg() < 2 {
 			return errors.New("usage: weft sessions show <session-id>")
@@ -371,6 +431,10 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 	fs.Var(&images, "image", "Attach an image file (repeatable)")
 	fs.Var(&images, "i", "Alias for --image")
 	fs.StringVar(&outputFmt, "output", "text", "Output format: text | json")
+	fs.Usage = func() {
+		fmt.Fprintln(a.Stderr, "Usage: weft run [flags] [prompt]\n\nExecute a single non-interactive turn (supports stdin pipe and --image).")
+		fs.PrintDefaults()
+	}
 
 	if err := parseFlags(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -474,7 +538,10 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 		Observer:     obs,
 	}
 
-	_, err = runner.RunTurn(ctx, agent.TurnRequest{
+	runCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
+	_, err = runner.RunTurn(runCtx, agent.TurnRequest{
 		Session:          sess,
 		UserContext:      uctx,
 		Agent:            ag,
@@ -483,6 +550,78 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 		UserParts:        parts,
 	})
 	return err
+}
+
+var (
+	cliStyleHeader = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#374151", Dark: "#9CA3AF"})
+	cliStyleBold   = lipgloss.NewStyle().Bold(true)
+	cliStyleAccent = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#0D7C66", Dark: "#5EEAD4"})
+	cliStyleGreen  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#15803D", Dark: "#4ADE80"})
+	cliStyleAmber  = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"})
+	cliStyleRed    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#DC2626", Dark: "#F87171"})
+)
+
+func (a *App) useStdoutColor() bool {
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	f, ok := a.Stdout.(*os.File)
+	if !ok {
+		return false
+	}
+	return term.IsTerminal(int(f.Fd()))
+}
+
+// renderCLITable renders a Unicode/CJK-safe aligned table with optional TTY styling.
+func renderCLITable(w io.Writer, useColor bool, headers []string, rows [][]string) {
+	widths := make([]int, len(headers))
+	for i, h := range headers {
+		widths[i] = lipgloss.Width(h)
+	}
+	for _, row := range rows {
+		for i := 0; i < len(row) && i < len(widths); i++ {
+			if cw := lipgloss.Width(row[i]); cw > widths[i] {
+				widths[i] = cw
+			}
+		}
+	}
+
+	writeRow := func(cells []string, isHeader bool) {
+		var sb strings.Builder
+		for i := 0; i < len(headers); i++ {
+			val := ""
+			if i < len(cells) {
+				val = cells[i]
+			}
+			padded := val
+			if i+1 < len(headers) {
+				if pad := widths[i] - lipgloss.Width(val); pad > 0 {
+					padded += strings.Repeat(" ", pad)
+				}
+			}
+			if useColor {
+				switch {
+				case isHeader:
+					sb.WriteString(cliStyleHeader.Render(padded))
+				case i == 0 && strings.HasSuffix(val, "*"):
+					sb.WriteString(cliStyleAccent.Render(padded))
+				default:
+					sb.WriteString(padded)
+				}
+			} else {
+				sb.WriteString(padded)
+			}
+			if i+1 < len(headers) {
+				sb.WriteString("  ")
+			}
+		}
+		fmt.Fprintln(w, sb.String())
+	}
+
+	writeRow(headers, true)
+	for _, row := range rows {
+		writeRow(row, false)
+	}
 }
 
 func resolveInputImagePath(imgPath, workspaceDir, rootDir string) string {
@@ -498,13 +637,6 @@ func resolveInputImagePath(imgPath, workspaceDir, rootDir string) string {
 		return rootCandidate
 	}
 	return wsCandidate
-}
-
-func relDisplay(root, target string) string {
-	if rel, err := filepath.Rel(root, target); err == nil && !strings.HasPrefix(rel, "..") {
-		return "./" + filepath.ToSlash(rel)
-	}
-	return target
 }
 
 func loadOrCreateSession(store *session.Store, uctx *session.UserContext, sessionFlag, agentName, modelName string) (*session.Session, error) {

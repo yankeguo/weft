@@ -47,7 +47,7 @@ func (r *JSONRenderer) OnToolCallResult(id, name string, res tools.Result) {
 		"id":       id,
 		"name":     name,
 		"is_error": res.IsError,
-		"summary":  summarizeToolResult(res),
+		"summary":  tools.SummarizeParts(res.Parts, 140),
 	})
 }
 

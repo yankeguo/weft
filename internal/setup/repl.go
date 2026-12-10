@@ -120,7 +120,7 @@ func Run(ctx context.Context, opts Options) error {
 		if err != nil {
 			return err
 		}
-		savedModel = relDisplayPath(rootDir, writtenPath)
+		savedModel = config.RelDisplayPath(rootDir, writtenPath)
 		if strings.TrimSpace(choice.NewDraft.APIKeyValue) != "" && strings.TrimSpace(choice.NewDraft.EnvVar) != "" {
 			savedEnvVar = choice.NewDraft.EnvVar
 		}
@@ -254,31 +254,17 @@ func (st *setupState) printPreREPLDiagnostics() {
 
 	fmt.Fprintf(st.opts.Stdout, "\nConfig check found %d issue(s):\n", len(diags))
 	for _, d := range diags {
-		fmt.Fprintf(st.opts.Stdout, "  %s\n", formatDiagnostic(st.rootDir, d))
+		fmt.Fprintf(st.opts.Stdout, "  %s\n", d.RelativeString(st.rootDir))
 	}
 	fmt.Fprintln(st.opts.Stdout, "Tip: run `/fix` to send these issues into the conversation and resolve them with the assistant.")
 	fmt.Fprintln(st.opts.Stdout)
-}
-
-func formatDiagnostic(rootDir string, d config.Diagnostic) string {
-	if d.File != "" {
-		return fmt.Sprintf("[%s] %s: %s", d.Severity, relDisplayPath(rootDir, d.File), d.Message)
-	}
-	return fmt.Sprintf("[%s] %s", d.Severity, d.Message)
-}
-
-func relDisplayPath(rootDir, fullPath string) string {
-	if rel, err := filepath.Rel(rootDir, fullPath); err == nil && !strings.HasPrefix(rel, "..") {
-		return "./" + filepath.ToSlash(rel)
-	}
-	return fullPath
 }
 
 func buildFixPrompt(rootDir string, diags []config.Diagnostic, extra string) string {
 	var sb strings.Builder
 	sb.WriteString("Please inspect and help fix the following configuration issues detected by `weft check` in this weft root directory:\n\n")
 	for i, d := range diags {
-		fmt.Fprintf(&sb, "%d. %s\n", i+1, formatDiagnostic(rootDir, d))
+		fmt.Fprintf(&sb, "%d. %s\n", i+1, d.RelativeString(rootDir))
 	}
 	if extra != "" {
 		sb.WriteString("\nAdditional user instructions:\n")
@@ -364,7 +350,7 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 			return false, nil
 		}
 		for _, d := range diags {
-			fmt.Fprintf(st.opts.Stdout, "  %s\n", formatDiagnostic(st.rootDir, d))
+			fmt.Fprintf(st.opts.Stdout, "  %s\n", d.RelativeString(st.rootDir))
 		}
 		fmt.Fprintln(st.opts.Stdout, "Tip: run `/fix` to let the assistant help resolve these issues.")
 		return false, nil
@@ -454,6 +440,7 @@ func (st *setupState) refreshActiveModel() {
 	if reg, err := config.Load(st.rootDir); err == nil {
 		if m, ok := reg.Models[st.model.Name]; ok && config.IsValidProvider(m.Provider) {
 			st.model = m
+			st.systemPrompt = composeSetupSystemPrompt(st.rootDir, st.model, st.setupSkill)
 		}
 	}
 }
@@ -527,14 +514,6 @@ func (c *setupTUIController) Status() tui.StatusSnapshot {
 	c.st.mu.Lock()
 	defer c.st.mu.Unlock()
 
-	think := "off"
-	if c.st.model.Thinking.Enabled {
-		if c.st.model.Thinking.Effort != "" {
-			think = c.st.model.Thinking.Effort
-		} else {
-			think = "on"
-		}
-	}
 	return tui.StatusSnapshot{
 		Mode:     "setup",
 		Version:  c.st.opts.Version,
@@ -545,7 +524,7 @@ func (c *setupTUIController) Status() tui.StatusSnapshot {
 		Provider: c.st.model.Provider,
 		ModelID:  c.st.model.EffectiveModelID(),
 		Vision:   c.st.model.Vision,
-		Thinking: think,
+		Thinking: c.st.model.Thinking.Label(),
 		Usage:    c.st.usage,
 	}
 }
@@ -595,32 +574,37 @@ func (c *setupTUIController) InitialBlocks() []tui.Block {
 		diags := reg.Validate()
 		if len(diags) == 0 {
 			blocks = append(blocks, tui.Block{
-				Kind: tui.BlockNotice,
-				Body: "Config check: OK (no issues found). Ask anything to configure your weft directory.",
+				Kind:      tui.BlockNotice,
+				IsSuccess: true,
+				Body:      "Config check: OK (no issues found). Ask anything to configure your weft directory.",
 			})
 		} else {
-			items := make([]tui.DiagItem, 0, len(diags))
-			for _, d := range diags {
-				loc := ""
-				if d.File != "" {
-					loc = relDisplayPath(c.st.rootDir, d.File)
-				}
-				items = append(items, tui.DiagItem{
-					Severity: d.Severity,
-					Location: loc,
-					Message:  d.Message,
-				})
-			}
-			blocks = append(blocks, tui.Block{
-				Kind:  tui.BlockDiagnostics,
-				Title: fmt.Sprintf("Config Check · %d Issue(s) Detected", len(diags)),
-				Diags: items,
-				Body:  "Type `/fix` to send these issues to the setup assistant for quick resolution.",
-				Done:  true,
-			})
+			blocks = append(blocks, buildDiagBlock(c.st.rootDir, diags))
 		}
 	}
 	return blocks
+}
+
+func buildDiagBlock(rootDir string, diags []config.Diagnostic) tui.Block {
+	items := make([]tui.DiagItem, 0, len(diags))
+	for _, d := range diags {
+		loc := ""
+		if d.File != "" {
+			loc = config.RelDisplayPath(rootDir, d.File)
+		}
+		items = append(items, tui.DiagItem{
+			Severity: d.Severity,
+			Location: loc,
+			Message:  d.Message,
+		})
+	}
+	return tui.Block{
+		Kind:  tui.BlockDiagnostics,
+		Title: fmt.Sprintf("Config Check · %d Issue(s) Detected", len(diags)),
+		Diags: items,
+		Body:  "Type `/fix` to send these issues to the setup assistant for quick resolution.",
+		Done:  true,
+	}
 }
 
 func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.CommandResult {
@@ -671,18 +655,17 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 			return tui.CommandResult{Output: err.Error(), IsError: true}
 		}
 		diags := reg.Validate()
-		var sb strings.Builder
-		fmt.Fprintf(&sb, "**Discovered**: %d model(s), %d agent(s), %d skill(s)\n\n",
+		summary := fmt.Sprintf("Discovered %d model(s), %d agent(s), %d skill(s).",
 			len(reg.Models), len(reg.Agents), len(reg.Skills))
 		if len(diags) == 0 {
-			sb.WriteString("Status: **OK** (no errors or warnings)")
-			return tui.CommandResult{Output: sb.String()}
+			return tui.CommandResult{
+				Output:    summary + " Config check: OK (no errors or warnings).",
+				IsSuccess: true,
+			}
 		}
-		for _, d := range diags {
-			fmt.Fprintf(&sb, "- %s\n", formatDiagnostic(c.st.rootDir, d))
+		return tui.CommandResult{
+			Blocks: []tui.Block{buildDiagBlock(c.st.rootDir, diags)},
 		}
-		sb.WriteString("\nRun `/fix` to send these issues to the assistant.")
-		return tui.CommandResult{Output: sb.String()}
 
 	case "/models":
 		reg, err := config.Load(c.st.rootDir)

@@ -48,8 +48,10 @@ type SlashCommand struct {
 type CommandResult struct {
 	Output         string   // Markdown or plain text rendered in a system block
 	IsError        bool     // Styles Output as an error notice
-	ClearHistory   bool     // Clears visible blocks before adding Output
+	IsSuccess      bool     // Styles Output as a success notice
+	ClearHistory   bool     // Clears visible blocks before adding Output/Blocks
 	ReplaceBlocks  []Block  // Replaces entire conversation viewport (e.g. /resume)
+	Blocks         []Block  // Optional structured blocks appended (e.g. BlockDiagnostics)
 	Quit           bool     // Exits the TUI cleanly
 	TriggerTurn    string   // Optional: immediately dispatch an LLM turn with this prompt
 	DisplayPrompt  string   // Optional: concise label shown in the User block when TriggerTurn runs
@@ -93,13 +95,17 @@ type Block struct {
 	Summary   string
 	Result    string
 	IsError   bool
+	IsSuccess bool
 	Done      bool
 	Depth     int
 	Diags     []DiagItem
+	StartedAt time.Time
+	Duration  time.Duration
 
-	// Cached Glamour Markdown rendering for completed BlockAssistant / BlockSystem blocks.
-	cachedWidth  int
-	cachedRender string
+	// Cached Glamour Markdown rendering for BlockAssistant / BlockSystem blocks.
+	cachedWidth   int
+	cachedBodyLen int
+	cachedRender  string
 }
 
 // DiagItem represents a structured diagnostic line rendered inside a BlockDiagnostics card.
@@ -170,7 +176,7 @@ func (o *tuiObserver) OnToolCallResult(id, name string, res tools.Result) {
 		o.program.Send(toolResultMsg{
 			id:      id,
 			name:    name,
-			preview: summarizeResult(res),
+			preview: tools.SummarizeParts(res.Parts, 140),
 			isError: res.IsError,
 		})
 	}
@@ -216,6 +222,8 @@ type chatModel struct {
 	showThinking      bool
 	busy              bool
 	busyLabel         string
+	turnStartedAt     time.Time
+	turnUsage         llm.Usage
 	cancelTurn        context.CancelFunc
 	dirtyStream       bool
 	hasUnseenOutput   bool
@@ -226,9 +234,12 @@ type chatModel struct {
 	// Pending inline approval prompt
 	pendingApproval *approvalRequestMsg
 
-	// Slash command autocomplete popup state
+	// Floating autocomplete popup state (slash commands OR command arguments)
 	popupMatches []SlashCommand
+	popupArgs    []string
+	popupArgCmd  string
 	popupIndex   int
+	popupOffset  int
 
 	// Prompt input history
 	history      []string
@@ -238,7 +249,11 @@ type chatModel struct {
 
 func newChatModel(ctx context.Context, ctrl Controller, isDark bool) *chatModel {
 	ta := textarea.New()
-	ta.Placeholder = "Ask anything, or type / for commands..."
+	if ctrl.Status().Mode == "setup" {
+		ta.Placeholder = "Describe what to configure, or type /fix, /check..."
+	} else {
+		ta.Placeholder = "Ask anything, or type / for commands..."
+	}
 	ta.Prompt = "❯ "
 	ta.ShowLineNumbers = false
 	ta.CharLimit = 0
@@ -269,7 +284,8 @@ func newChatModel(ctx context.Context, ctrl Controller, isDark bool) *chatModel 
 }
 
 func (m *chatModel) Init() tea.Cmd {
-	return tea.Batch(textarea.Blink, m.spin.Tick)
+	// Only blink cursor while idle; spinner starts when a turn begins to keep idle CPU at 0%.
+	return textarea.Blink
 }
 
 func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -287,12 +303,13 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
+		if !m.busy {
+			return m, nil
+		}
 		var cmd tea.Cmd
 		m.spin, cmd = m.spin.Update(msg)
-		if m.busy {
-			// Refresh spinning tool/subagent icons smoothly.
-			m.refreshViewport(false)
-		}
+		// Refresh spinning indicators & elapsed timers smoothly without invalidating Markdown cache.
+		m.refreshViewport(false, false)
 		return m, cmd
 
 	case streamRenderTick:
@@ -301,9 +318,9 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.dirtyStream {
 			m.dirtyStream = false
-			m.refreshViewport(false)
+			m.refreshViewport(false, true)
 		}
-		return m, tea.Tick(100*time.Millisecond, func(time.Time) tea.Msg {
+		return m, tea.Tick(80*time.Millisecond, func(time.Time) tea.Msg {
 			return streamRenderTick{}
 		})
 
@@ -321,13 +338,14 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.finalizeActiveStreamingBlocks()
 		m.busyLabel = "Running " + msg.name + "..."
 		m.blocks = append(m.blocks, Block{
-			Kind:     BlockTool,
-			ToolID:   msg.id,
-			ToolName: msg.name,
-			Summary:  msg.summary,
-			Done:     false,
+			Kind:      BlockTool,
+			ToolID:    msg.id,
+			ToolName:  msg.name,
+			Summary:   msg.summary,
+			StartedAt: time.Now(),
+			Done:      false,
 		})
-		m.refreshViewport(false)
+		m.refreshViewport(false, true)
 		return m, nil
 
 	case toolResultMsg:
@@ -337,6 +355,9 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.blocks[i].Result = msg.preview
 				m.blocks[i].IsError = msg.isError
 				m.blocks[i].Done = true
+				if !m.blocks[i].StartedAt.IsZero() {
+					m.blocks[i].Duration = time.Since(m.blocks[i].StartedAt)
+				}
 				updated = true
 				break
 			}
@@ -353,26 +374,30 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			})
 		}
 		m.busyLabel = "Thinking..."
-		m.refreshViewport(false)
+		m.refreshViewport(false, true)
 		return m, nil
 
 	case subagentStartMsg:
 		m.finalizeActiveStreamingBlocks()
 		m.busyLabel = fmt.Sprintf("Subagent %s running...", msg.target)
 		m.blocks = append(m.blocks, Block{
-			Kind:    BlockSubagent,
-			Title:   msg.target,
-			Summary: msg.task,
-			Depth:   msg.depth,
-			Done:    false,
+			Kind:      BlockSubagent,
+			Title:     msg.target,
+			Summary:   msg.task,
+			Depth:     msg.depth,
+			StartedAt: time.Now(),
+			Done:      false,
 		})
-		m.refreshViewport(false)
+		m.refreshViewport(false, true)
 		return m, nil
 
 	case subagentEndMsg:
 		for i := len(m.blocks) - 1; i >= 0; i-- {
 			if m.blocks[i].Kind == BlockSubagent && m.blocks[i].Title == msg.target && !m.blocks[i].Done {
 				m.blocks[i].Done = true
+				if !m.blocks[i].StartedAt.IsZero() {
+					m.blocks[i].Duration = time.Since(m.blocks[i].StartedAt)
+				}
 				if msg.err != nil {
 					m.blocks[i].IsError = true
 					m.blocks[i].Result = msg.err.Error()
@@ -381,10 +406,11 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.busyLabel = "Generating..."
-		m.refreshViewport(false)
+		m.refreshViewport(false, true)
 		return m, nil
 
 	case usageUpdateMsg:
+		m.turnUsage.Add(msg.usage)
 		return m, nil
 
 	case approvalRequestMsg:
@@ -397,6 +423,8 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.finalizeActiveStreamingBlocks()
 		m.busy = false
 		m.busyLabel = ""
+		m.turnStartedAt = time.Time{}
+		m.turnUsage = llm.Usage{}
 		m.cancelTurn = nil
 		m.pendingApproval = nil
 		m.dirtyStream = false
@@ -417,7 +445,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.input.Focus()
 		m.relayout(false)
-		return m, nil
+		return m, textarea.Blink
 
 	case tea.MouseMsg:
 		var cmd tea.Cmd
@@ -439,7 +467,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	// 1. Inline tool approval card has top key priority.
+	// 1. Inline tool approval card has top key priority (still allowing viewport scroll to inspect context).
 	if m.pendingApproval != nil {
 		switch strings.ToLower(msg.String()) {
 		case "y", "enter":
@@ -448,6 +476,13 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.resolveApproval(decisionAllowAlways)
 		case "n", "esc":
 			m.resolveApproval(decisionDeny)
+		case "pgup", "ctrl+u":
+			m.viewport.HalfPageUp()
+		case "pgdown":
+			m.viewport.HalfPageDown()
+			if m.viewport.AtBottom() {
+				m.hasUnseenOutput = false
+			}
 		case "ctrl+c":
 			m.resolveApproval(decisionDeny)
 			if m.cancelTurn != nil {
@@ -461,7 +496,12 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+t":
 		m.showThinking = !m.showThinking
-		m.refreshViewport(false)
+		m.refreshViewport(false, false)
+		return m, nil
+	case "ctrl+l":
+		m.viewport.GotoBottom()
+		m.hasUnseenOutput = false
+		m.relayout(true)
 		return m, nil
 	case "pgup", "ctrl+u":
 		m.viewport.HalfPageUp()
@@ -503,7 +543,7 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			Kind: BlockNotice,
 			Body: "Press Ctrl+C again, Ctrl+D, or type /exit to quit.",
 		})
-		m.refreshViewport(true)
+		m.refreshViewport(true, true)
 		return m, nil
 	case "esc":
 		if m.busy {
@@ -512,8 +552,8 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if len(m.popupMatches) > 0 {
-			m.popupMatches = nil
+		if m.hasPopup() {
+			m.clearPopup()
 			m.relayout(false)
 			return m, nil
 		}
@@ -543,33 +583,29 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// 3. Slash-command popup navigation & completion.
-	if len(m.popupMatches) > 0 {
+	// 3. Floating autocomplete popup navigation & completion (commands OR command arguments).
+	if m.hasPopup() {
+		total := m.popupLen()
 		switch msg.Type {
 		case tea.KeyUp:
 			if m.popupIndex > 0 {
 				m.popupIndex--
 			} else {
-				m.popupIndex = len(m.popupMatches) - 1
+				m.popupIndex = total - 1
 			}
+			m.popupOffset = adjustPopupScroll(m.popupIndex, m.popupOffset, maxPopupRows)
 			return m, nil
 		case tea.KeyDown:
-			m.popupIndex = (m.popupIndex + 1) % len(m.popupMatches)
+			m.popupIndex = (m.popupIndex + 1) % total
+			m.popupOffset = adjustPopupScroll(m.popupIndex, m.popupOffset, maxPopupRows)
 			return m, nil
 		case tea.KeyTab:
-			chosen := m.popupMatches[m.popupIndex]
-			val := chosen.Name
-			if chosen.ArgsHint != "" {
-				val += " "
-			}
-			m.input.SetValue(val)
-			m.input.CursorEnd()
-			m.syncInputHeightAndPopup()
+			m.applySelectedPopupCompletion()
 			return m, nil
 		}
 	}
 
-	// 4. Tab argument completion for `/cmd arg...`
+	// 4. Fallback Tab argument completion when popup was dismissed with Esc.
 	if msg.Type == tea.KeyTab {
 		raw := m.input.Value()
 		if strings.HasPrefix(raw, "/") && strings.ContainsRune(raw, ' ') && !strings.ContainsRune(raw, '\n') {
@@ -585,8 +621,8 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// 5. Prompt history browsing when input is a single line.
-	if !strings.ContainsRune(m.input.Value(), '\n') && len(m.popupMatches) == 0 {
+	// 5. Prompt history browsing when input is a single line and no popup is open.
+	if !strings.ContainsRune(m.input.Value(), '\n') && !m.hasPopup() {
 		if msg.Type == tea.KeyUp && len(m.history) > 0 {
 			if m.historyIdx == -1 {
 				m.historyDraft = m.input.Value()
@@ -615,8 +651,6 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// 6. Submit on bare Enter (Ctrl+J / Alt+Enter handled by textarea InsertNewline).
 	if msg.Type == tea.KeyEnter && !msg.Alt {
-		// If a slash popup is active and the input is a partial prefix (not yet an exact command),
-		// auto-fill the highlighted command if it expects arguments, else execute it directly.
 		val := strings.TrimSpace(m.input.Value())
 		if len(m.popupMatches) > 0 && strings.HasPrefix(val, "/") && !strings.ContainsRune(val, ' ') {
 			chosen := m.popupMatches[m.popupIndex]
@@ -629,6 +663,9 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 				val = chosen.Name
 			}
+		} else if len(m.popupArgs) > 0 && m.popupIndex < len(m.popupArgs) {
+			chosenArg := m.popupArgs[m.popupIndex]
+			val = m.popupArgCmd + " " + chosenArg
 		}
 		return m.submitInput(val)
 	}
@@ -638,6 +675,48 @@ func (m *chatModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	m.input, cmd = m.input.Update(msg)
 	m.syncInputHeightAndPopup()
 	return m, cmd
+}
+
+const maxPopupRows = 8
+
+func (m *chatModel) hasPopup() bool {
+	return len(m.popupMatches) > 0 || len(m.popupArgs) > 0
+}
+
+func (m *chatModel) popupLen() int {
+	if len(m.popupMatches) > 0 {
+		return len(m.popupMatches)
+	}
+	return len(m.popupArgs)
+}
+
+func (m *chatModel) clearPopup() {
+	m.popupMatches = nil
+	m.popupArgs = nil
+	m.popupArgCmd = ""
+	m.popupIndex = 0
+	m.popupOffset = 0
+}
+
+func (m *chatModel) applySelectedPopupCompletion() {
+	if len(m.popupMatches) > 0 && m.popupIndex < len(m.popupMatches) {
+		chosen := m.popupMatches[m.popupIndex]
+		val := chosen.Name
+		if chosen.ArgsHint != "" {
+			val += " "
+		}
+		m.input.SetValue(val)
+		m.input.CursorEnd()
+		m.syncInputHeightAndPopup()
+		return
+	}
+	if len(m.popupArgs) > 0 && m.popupIndex < len(m.popupArgs) {
+		chosen := m.popupArgs[m.popupIndex]
+		m.input.SetValue(m.popupArgCmd + " " + chosen)
+		m.input.CursorEnd()
+		m.clearPopup()
+		m.relayout(false)
+	}
 }
 
 func (m *chatModel) resolveApproval(dec approvalDecision) {
@@ -663,7 +742,7 @@ func (m *chatModel) submitInput(raw string) (tea.Model, tea.Cmd) {
 	m.input.Reset()
 	m.historyIdx = -1
 	m.historyDraft = ""
-	m.popupMatches = nil
+	m.clearPopup()
 	m.syncInputHeightAndPopup()
 
 	if strings.HasPrefix(text, "/") {
@@ -677,11 +756,12 @@ func (m *chatModel) submitInput(raw string) (tea.Model, tea.Cmd) {
 			m.blocks = nil
 		}
 		if strings.TrimSpace(res.Output) != "" {
-			if res.IsError {
+			if res.IsError || res.IsSuccess {
 				m.blocks = append(m.blocks, Block{
-					Kind:    BlockNotice,
-					Body:    res.Output,
-					IsError: true,
+					Kind:      BlockNotice,
+					Body:      res.Output,
+					IsError:   res.IsError,
+					IsSuccess: res.IsSuccess,
 				})
 			} else {
 				m.blocks = append(m.blocks, Block{
@@ -691,6 +771,9 @@ func (m *chatModel) submitInput(raw string) (tea.Model, tea.Cmd) {
 					Done:  true,
 				})
 			}
+		}
+		if len(res.Blocks) > 0 {
+			m.blocks = append(m.blocks, res.Blocks...)
 		}
 		if res.TriggerTurn != "" {
 			display := res.DisplayPrompt
@@ -716,6 +799,8 @@ func (m *chatModel) startTurn(displayText, promptText string, images []string) (
 	})
 	m.busy = true
 	m.busyLabel = "Thinking..."
+	m.turnStartedAt = time.Now()
+	m.turnUsage = llm.Usage{}
 	m.activeAssistIndex = -1
 	m.activeThinkIndex = -1
 	m.dirtyStream = false
@@ -729,15 +814,19 @@ func (m *chatModel) startTurn(displayText, promptText string, images []string) (
 	approver := m.approver
 
 	go func() {
+		defer cancel()
 		err := m.ctrl.RunTurn(turnCtx, promptText, obs, approver)
 		if m.program != nil {
 			m.program.Send(turnFinishedMsg{err: err})
 		}
 	}()
 
-	return m, tea.Tick(100*time.Millisecond, func(time.Time) tea.Msg {
-		return streamRenderTick{}
-	})
+	return m, tea.Batch(
+		m.spin.Tick,
+		tea.Tick(80*time.Millisecond, func(time.Time) tea.Msg {
+			return streamRenderTick{}
+		}),
+	)
 }
 
 func (m *chatModel) appendThinking(delta string) {
@@ -746,9 +835,10 @@ func (m *chatModel) appendThinking(delta string) {
 		return
 	}
 	m.blocks = append(m.blocks, Block{
-		Kind: BlockThinking,
-		Body: delta,
-		Done: false,
+		Kind:      BlockThinking,
+		Body:      delta,
+		StartedAt: time.Now(),
+		Done:      false,
 	})
 	m.activeThinkIndex = len(m.blocks) - 1
 	m.busyLabel = "Thinking..."
@@ -756,12 +846,15 @@ func (m *chatModel) appendThinking(delta string) {
 
 func (m *chatModel) appendAssistantText(delta string) {
 	if m.activeThinkIndex >= 0 && m.activeThinkIndex < len(m.blocks) {
-		m.blocks[m.activeThinkIndex].Done = true
+		tb := &m.blocks[m.activeThinkIndex]
+		tb.Done = true
+		if !tb.StartedAt.IsZero() {
+			tb.Duration = time.Since(tb.StartedAt)
+		}
 		m.activeThinkIndex = -1
 	}
 	if m.activeAssistIndex >= 0 && m.activeAssistIndex < len(m.blocks) {
 		m.blocks[m.activeAssistIndex].Body += delta
-		m.blocks[m.activeAssistIndex].cachedWidth = 0
 		return
 	}
 	st := m.ctrl.Status()
@@ -777,19 +870,25 @@ func (m *chatModel) appendAssistantText(delta string) {
 
 func (m *chatModel) finalizeActiveStreamingBlocks() {
 	if m.activeThinkIndex >= 0 && m.activeThinkIndex < len(m.blocks) {
-		m.blocks[m.activeThinkIndex].Done = true
+		tb := &m.blocks[m.activeThinkIndex]
+		tb.Done = true
+		if !tb.StartedAt.IsZero() && tb.Duration == 0 {
+			tb.Duration = time.Since(tb.StartedAt)
+		}
 		m.activeThinkIndex = -1
 	}
 	if m.activeAssistIndex >= 0 && m.activeAssistIndex < len(m.blocks) {
-		m.blocks[m.activeAssistIndex].Done = true
-		m.blocks[m.activeAssistIndex].cachedWidth = 0
+		ab := &m.blocks[m.activeAssistIndex]
+		ab.Done = true
+		ab.cachedWidth = 0
+		ab.cachedBodyLen = 0
 		m.activeAssistIndex = -1
 	}
 }
 
 func (m *chatModel) syncInputHeightAndPopup() {
 	val := m.input.Value()
-	lines := strings.Count(val, "\n") + 1
+	lines := estimateVisualLines(val, max(20, m.input.Width()-2))
 	if lines < 1 {
 		lines = 1
 	}
@@ -801,40 +900,66 @@ func (m *chatModel) syncInputHeightAndPopup() {
 		m.input.SetHeight(lines)
 	}
 
-	// Update slash-command autocomplete popup
-	var matches []SlashCommand
-	if strings.HasPrefix(val, "/") && !strings.ContainsRune(val, ' ') && !strings.ContainsRune(val, '\n') {
-		q := strings.ToLower(val)
-		for _, c := range m.ctrl.Commands() {
-			if strings.HasPrefix(strings.ToLower(c.Name), q) {
-				matches = append(matches, c)
+	prevPopupLen := m.popupLen()
+	var (
+		cmdMatches []SlashCommand
+		argMatches []string
+		argCmd     string
+	)
+	if strings.HasPrefix(val, "/") && !strings.ContainsRune(val, '\n') {
+		if !strings.ContainsRune(val, ' ') {
+			q := strings.ToLower(val)
+			for _, c := range m.ctrl.Commands() {
+				if strings.HasPrefix(strings.ToLower(c.Name), q) {
+					cmdMatches = append(cmdMatches, c)
+				}
+			}
+			// Fall back to substring match if prefix finds nothing (e.g. "/us" or "/log").
+			if len(cmdMatches) == 0 && len(q) > 1 {
+				needle := q[1:]
+				for _, c := range m.ctrl.Commands() {
+					if strings.Contains(strings.ToLower(c.Name), needle) {
+						cmdMatches = append(cmdMatches, c)
+					}
+				}
+			}
+		} else {
+			cmd, rest, _ := strings.Cut(val, " ")
+			// Show argument popup while editing the first argument token (no extra spaces yet).
+			if !strings.ContainsRune(strings.TrimLeft(rest, " "), ' ') {
+				prefix := strings.TrimLeft(rest, " ")
+				cands := m.ctrl.CompleteArg(strings.ToLower(cmd), prefix)
+				if len(cands) > 0 && !(len(cands) == 1 && cands[0] == prefix) {
+					argMatches = cands
+					argCmd = cmd
+				}
 			}
 		}
 	}
-	prevPopupLen := len(m.popupMatches)
-	m.popupMatches = matches
-	if m.popupIndex >= len(matches) {
+
+	m.popupMatches = cmdMatches
+	m.popupArgs = argMatches
+	m.popupArgCmd = argCmd
+	total := m.popupLen()
+	if m.popupIndex >= total {
 		m.popupIndex = 0
 	}
+	m.popupOffset = adjustPopupScroll(m.popupIndex, m.popupOffset, maxPopupRows)
 
-	if prevH != lines || prevPopupLen != len(matches) {
+	if prevH != lines || prevPopupLen != total {
 		m.relayout(false)
 	}
 }
 
-func (m *chatModel) isSetupMode() bool {
-	return m.ctrl.Status().Mode == "setup"
-}
-
-func (m *chatModel) innerWidth() int {
-	if m.isSetupMode() {
+func (m *chatModel) innerWidth(isSetup bool) int {
+	if isSetup {
 		return max(24, m.width-2)
 	}
 	return max(24, m.width)
 }
 
-func (m *chatModel) innerHeight() int {
-	if m.isSetupMode() {
+func (m *chatModel) innerHeight(isSetup bool) int {
+	if isSetup {
 		return max(6, m.height-2)
 	}
 	return max(6, m.height)
@@ -844,21 +969,23 @@ func (m *chatModel) relayout(forceBottom bool) {
 	if !m.ready || m.width <= 0 || m.height <= 0 {
 		return
 	}
-	iw := m.innerWidth()
-	ih := m.innerHeight()
+	st := m.ctrl.Status()
+	isSetup := st.Mode == "setup"
+	iw := m.innerWidth(isSetup)
+	ih := m.innerHeight(isSetup)
 	m.input.SetWidth(max(20, iw-6))
 
-	headerH := lipgloss.Height(m.renderHeader())
+	headerH := lipgloss.Height(m.renderHeader(st, iw))
 	approvalH := 0
 	if m.pendingApproval != nil {
-		approvalH = lipgloss.Height(m.renderApprovalCard())
+		approvalH = lipgloss.Height(m.renderApprovalCard(iw))
 	}
 	popupH := 0
-	if len(m.popupMatches) > 0 && m.pendingApproval == nil {
-		popupH = lipgloss.Height(m.renderSlashPopup())
+	if m.hasPopup() && m.pendingApproval == nil {
+		popupH = lipgloss.Height(m.renderSlashPopup(iw))
 	}
-	inputH := lipgloss.Height(m.renderInputArea())
-	footerH := lipgloss.Height(m.renderFooter())
+	inputH := lipgloss.Height(m.renderInputArea(st, iw))
+	footerH := lipgloss.Height(m.renderFooter(st, iw))
 
 	vpHeight := ih - headerH - approvalH - popupH - inputH - footerH
 	if vpHeight < 3 {
@@ -866,20 +993,21 @@ func (m *chatModel) relayout(forceBottom bool) {
 	}
 	m.viewport.Width = iw
 	m.viewport.Height = vpHeight
-	m.refreshViewport(forceBottom)
+	m.refreshViewport(forceBottom, false)
 }
 
-func (m *chatModel) refreshViewport(forceBottom bool) {
+func (m *chatModel) refreshViewport(forceBottom, newContent bool) {
 	if !m.ready {
 		return
 	}
 	wasAtBottom := forceBottom || m.viewport.AtBottom()
-	content := m.renderConversation()
+	isSetup := m.ctrl.Status().Mode == "setup"
+	content := m.renderConversation(m.innerWidth(isSetup))
 	m.viewport.SetContent(content)
 	if wasAtBottom {
 		m.viewport.GotoBottom()
 		m.hasUnseenOutput = false
-	} else {
+	} else if newContent {
 		m.hasUnseenOutput = true
 	}
 }
@@ -888,33 +1016,36 @@ func (m *chatModel) View() string {
 	if !m.ready {
 		return "Initializing weft..."
 	}
+	st := m.ctrl.Status()
+	isSetup := st.Mode == "setup"
+	iw := m.innerWidth(isSetup)
+	ih := m.innerHeight(isSetup)
+
 	var sections []string
-	sections = append(sections, m.renderHeader())
+	sections = append(sections, m.renderHeader(st, iw))
 	sections = append(sections, m.viewport.View())
 	if m.pendingApproval != nil {
-		sections = append(sections, m.renderApprovalCard())
-	} else if len(m.popupMatches) > 0 {
-		sections = append(sections, m.renderSlashPopup())
+		sections = append(sections, m.renderApprovalCard(iw))
+	} else if m.hasPopup() {
+		sections = append(sections, m.renderSlashPopup(iw))
 	}
-	sections = append(sections, m.renderInputArea())
-	sections = append(sections, m.renderFooter())
+	sections = append(sections, m.renderInputArea(st, iw))
+	sections = append(sections, m.renderFooter(st, iw))
 	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
-	if m.isSetupMode() {
+	if isSetup {
 		return m.theme.SetupOuterFrame.
-			Width(m.innerWidth()).
-			Height(m.innerHeight()).
+			Width(iw).
+			Height(ih).
 			Render(content)
 	}
 	return content
 }
 
-func (m *chatModel) renderHeader() string {
-	st := m.ctrl.Status()
+func (m *chatModel) renderHeader(st StatusSnapshot, iw int) string {
 	ver := st.Version
 	if ver == "" {
 		ver = "0.1.0"
 	}
-	iw := m.innerWidth()
 	isSetup := st.Mode == "setup"
 
 	badge := m.theme.ModeBadge.Render("CHAT")
@@ -924,52 +1055,108 @@ func (m *chatModel) renderHeader() string {
 		brandStyle = m.theme.SetupNotice
 	}
 
-	leftParts := []string{
-		brandStyle.Render("weft") + " " + m.theme.Muted.Render(ver),
-		badge,
-	}
+	brandVer := brandStyle.Render("weft") + " " + m.theme.Muted.Render(ver)
+	brandShort := brandStyle.Render("weft")
+
+	var target string
 	if isSetup {
 		if st.Model != "" {
-			leftParts = append(leftParts, m.theme.HeaderVal.Render(st.Model))
+			target = m.theme.HeaderVal.Render(st.Model)
 		}
 	} else if st.Agent != "" {
-		leftParts = append(leftParts, m.theme.HeaderVal.Render(st.Agent)+m.theme.Muted.Render(" · ")+m.theme.HeaderVal.Render(st.Model))
+		target = m.theme.HeaderVal.Render(st.Agent) + m.theme.Muted.Render(" · ") + m.theme.HeaderVal.Render(st.Model)
 	} else if st.Model != "" {
-		leftParts = append(leftParts, m.theme.HeaderVal.Render(st.Model))
+		target = m.theme.HeaderVal.Render(st.Model)
 	}
+
+	var optBadges []string
 	if st.Vision {
-		leftParts = append(leftParts, m.theme.BadgeVision.Render("vision"))
+		optBadges = append(optBadges, m.theme.BadgeVision.Render("vision"))
 	}
 	if st.Thinking != "" && st.Thinking != "off" {
-		leftParts = append(leftParts, m.theme.BadgeThink.Render("think:"+st.Thinking))
+		optBadges = append(optBadges, m.theme.BadgeThink.Render("think:"+st.Thinking))
 	}
 
-	var rightParts []string
+	liveUsage := st.Usage
+	if m.busy {
+		liveUsage.Add(m.turnUsage)
+	}
+
+	var rightPrimary, rightUsage string
 	if isSetup {
-		rightParts = append(rightParts, m.theme.SetupNotice.Render("Editing weft root"))
+		rightPrimary = m.theme.SetupNotice.Render("Editing weft root")
 	} else if st.User != "" {
-		rightParts = append(rightParts, m.theme.HeaderKey.Render("@"+st.User))
+		rightPrimary = m.theme.HeaderKey.Render("@" + st.User)
 	}
-	if st.Usage.InputTokens > 0 || st.Usage.OutputTokens > 0 {
-		rightParts = append(rightParts, m.theme.BadgeUsage.Render(
-			fmt.Sprintf("in %s · out %s", compactTokens(st.Usage.InputTokens), compactTokens(st.Usage.OutputTokens)),
-		))
+	if liveUsage.InputTokens > 0 || liveUsage.OutputTokens > 0 {
+		rightUsage = m.theme.BadgeUsage.Render(
+			fmt.Sprintf("↑%s ↓%s", compactTokens(liveUsage.InputTokens), compactTokens(liveUsage.OutputTokens)),
+		)
 	}
 
-	left := strings.Join(leftParts, "  ")
-	right := strings.Join(rightParts, "  ")
-
+	// Build single-line header with graceful width-aware priority trimming so headerH is always 2.
 	avail := max(20, iw-2)
-	// If combined right parts overflow narrow terminals, keep the first right item (e.g. "Editing weft root").
-	if lipgloss.Width(left)+2+lipgloss.Width(right) > avail && len(rightParts) > 1 {
-		right = rightParts[0]
+	joinNonEmpty := func(sep string, items ...string) string {
+		var out []string
+		for _, it := range items {
+			if it != "" {
+				out = append(out, it)
+			}
+		}
+		return strings.Join(out, sep)
 	}
-	gap := avail - lipgloss.Width(left) - lipgloss.Width(right)
+
+	buildLeft := func(withVer, withBadges bool) string {
+		items := make([]string, 0, 5)
+		if withVer {
+			items = append(items, brandVer)
+		} else {
+			items = append(items, brandShort)
+		}
+		items = append(items, badge)
+		if target != "" {
+			items = append(items, target)
+		}
+		if withBadges {
+			items = append(items, optBadges...)
+		}
+		return joinNonEmpty(" ", items...)
+	}
+
+	left := buildLeft(true, true)
+	right := joinNonEmpty("  ", rightPrimary, rightUsage)
+
+	if lipgloss.Width(left)+2+lipgloss.Width(right) > avail && rightUsage != "" {
+		// Try dropping version string first so usage stays visible when possible.
+		altLeft := buildLeft(false, true)
+		if lipgloss.Width(altLeft)+2+lipgloss.Width(right) <= avail {
+			left = altLeft
+		} else {
+			right = rightPrimary
+		}
+	}
+	if lipgloss.Width(left)+2+lipgloss.Width(right) > avail {
+		left = buildLeft(false, true)
+	}
+	if lipgloss.Width(left)+2+lipgloss.Width(right) > avail {
+		left = buildLeft(false, false)
+	}
+	if lipgloss.Width(left)+2+lipgloss.Width(right) > avail {
+		right = ""
+	}
+	if lipgloss.Width(left) > avail {
+		// Last-resort plain fallback for ultra-narrow terminals.
+		left = truncateDisplayWidth(brandShort+" "+badge, avail)
+	}
+
 	line1 := left
-	if gap >= 2 && right != "" {
-		line1 = left + strings.Repeat(" ", gap) + right
-	} else if right != "" && lipgloss.Width(left)+2+lipgloss.Width(right) <= avail {
-		line1 = left + "  " + right
+	if right != "" {
+		gap := avail - lipgloss.Width(left) - lipgloss.Width(right)
+		if gap >= 2 {
+			line1 = left + strings.Repeat(" ", gap) + right
+		} else if gap >= 1 {
+			line1 = left + " " + right
+		}
 	}
 
 	headerStyle := m.theme.HeaderBar
@@ -978,13 +1165,12 @@ func (m *chatModel) renderHeader() string {
 		headerStyle = m.theme.SetupHeaderBar
 		ruleStyle = m.theme.SetupRule
 	}
-	bar := headerStyle.Width(iw).Render(line1)
+	bar := headerStyle.Width(iw).MaxHeight(1).Render(line1)
 	rule := ruleStyle.Render(strings.Repeat("─", max(1, iw)))
 	return bar + "\n" + rule
 }
 
-func (m *chatModel) renderConversation() string {
-	iw := m.innerWidth()
+func (m *chatModel) renderConversation(iw int) string {
 	contentWidth := max(30, iw-4)
 	if contentWidth > 110 {
 		contentWidth = 110
@@ -992,7 +1178,7 @@ func (m *chatModel) renderConversation() string {
 
 	var parts []string
 	for i := range m.blocks {
-		rendered := m.renderBlock(&m.blocks[i], contentWidth)
+		rendered := m.renderBlock(&m.blocks[i], contentWidth, iw)
 		if rendered != "" {
 			parts = append(parts, rendered)
 		}
@@ -1003,7 +1189,13 @@ func (m *chatModel) renderConversation() string {
 		if label == "" {
 			label = "Working..."
 		}
-		parts = append(parts, "  "+m.theme.ToolRunning.Render(m.spin.View()+" "+label)+"  "+m.theme.Muted.Render("(Esc / Ctrl+C to cancel)"))
+		elapsed := ""
+		if !m.turnStartedAt.IsZero() {
+			if d := time.Since(m.turnStartedAt); d >= time.Second {
+				elapsed = " " + m.theme.ToolDuration.Render(formatCompactDuration(d))
+			}
+		}
+		parts = append(parts, "  "+m.theme.ToolRunning.Render(m.spin.View()+" "+label)+elapsed+"  "+m.theme.Muted.Render("(Esc / Ctrl+C to cancel)"))
 	}
 
 	if len(parts) == 0 {
@@ -1012,7 +1204,7 @@ func (m *chatModel) renderConversation() string {
 	return "\n" + strings.Join(parts, "\n\n") + "\n"
 }
 
-func (m *chatModel) renderBlock(b *Block, width int) string {
+func (m *chatModel) renderBlock(b *Block, width, iw int) string {
 	indent := "  "
 	switch b.Kind {
 	case BlockSystem:
@@ -1020,11 +1212,13 @@ func (m *chatModel) renderBlock(b *Block, width int) string {
 		if b.Title != "" {
 			sb.WriteString(indent + m.theme.SystemLabel.Render(b.Title) + "\n")
 		}
-		if b.cachedWidth != width || b.cachedRender == "" {
-			b.cachedRender = m.md.Render(b.Body, width)
-			b.cachedWidth = width
+		bodyW := max(24, width-2)
+		if b.cachedWidth != bodyW || b.cachedRender == "" {
+			b.cachedRender = m.md.Render(b.Body, bodyW)
+			b.cachedWidth = bodyW
+			b.cachedBodyLen = len(b.Body)
 		}
-		sb.WriteString(indentLines(b.cachedRender, indent))
+		sb.WriteString(indentLines(m.theme.SystemBar.Render(b.cachedRender), indent))
 		return sb.String()
 
 	case BlockDiagnostics:
@@ -1046,7 +1240,7 @@ func (m *chatModel) renderBlock(b *Block, width int) string {
 		if b.Body != "" {
 			sb.WriteString("\n" + m.theme.Muted.Render(b.Body))
 		}
-		box := m.theme.DiagBox.Width(min(width, max(30, m.innerWidth()-6))).Render(strings.TrimRight(sb.String(), "\n"))
+		box := m.theme.DiagBox.Width(min(width, max(30, iw-6))).Render(strings.TrimRight(sb.String(), "\n"))
 		return indentLines(box, indent)
 
 	case BlockUser:
@@ -1058,29 +1252,44 @@ func (m *chatModel) renderBlock(b *Block, width int) string {
 			}
 		}
 		sb.WriteString(indent + header + "\n")
-		body := lipgloss.NewStyle().Width(width - 2).Render(strings.TrimSpace(b.Body))
+		body := lipgloss.NewStyle().Width(max(20, width-2)).Render(strings.TrimSpace(b.Body))
 		sb.WriteString(indentLines(m.theme.UserBar.Render(body), indent))
 		return sb.String()
 
 	case BlockThinking:
 		runeLen := len([]rune(strings.TrimSpace(b.Body)))
+		dur := b.Duration
+		if !b.Done && !b.StartedAt.IsZero() {
+			dur = time.Since(b.StartedAt)
+		}
+		meta := fmt.Sprintf("%d chars", runeLen)
+		if dur >= 200*time.Millisecond {
+			meta = formatCompactDuration(dur) + " · " + meta
+		}
 		if !m.showThinking {
-			status := fmt.Sprintf("✦ Thinking (%d chars · Ctrl+T to expand)", runeLen)
+			status := fmt.Sprintf("✦ Thinking (%s · Ctrl+T to expand)", meta)
 			if !b.Done {
 				status = m.spin.View() + " " + status
 			}
 			return indent + m.theme.ThinkHeader.Render(status)
 		}
-		header := fmt.Sprintf("✦ Thinking (%d chars · Ctrl+T to collapse)", runeLen)
+		header := fmt.Sprintf("✦ Thinking (%s · Ctrl+T to collapse)", meta)
 		if !b.Done {
 			header = m.spin.View() + " " + header
 		}
-		wrapped := m.theme.ThinkBody.Width(width - 2).Render(strings.TrimSpace(b.Body))
+		wrapped := m.theme.ThinkBody.Width(max(20, width-2)).Render(strings.TrimSpace(b.Body))
 		return indent + m.theme.ThinkHeader.Render(header) + "\n" + indentLines(m.theme.ThinkBar.Render(wrapped), indent)
 
 	case BlockTool:
+		summary := truncateSingleLine(b.Summary, max(30, width-12))
 		if !b.Done {
-			return indent + m.theme.ToolRunning.Render(m.spin.View()+" "+b.Summary)
+			durStr := ""
+			if !b.StartedAt.IsZero() {
+				if d := time.Since(b.StartedAt); d >= time.Second {
+					durStr = " " + m.theme.ToolDuration.Render(formatCompactDuration(d))
+				}
+			}
+			return indent + m.theme.ToolRunning.Render(m.spin.View()+" "+summary) + durStr
 		}
 		icon := m.theme.ToolOK.Render("✓")
 		previewStyle := m.theme.ToolPreview
@@ -1088,7 +1297,11 @@ func (m *chatModel) renderBlock(b *Block, width int) string {
 			icon = m.theme.ToolErr.Render("✗")
 			previewStyle = m.theme.ToolErr
 		}
-		line := indent + icon + " " + m.theme.ToolSummary.Render(b.Summary)
+		durStr := ""
+		if b.Duration >= 50*time.Millisecond {
+			durStr = " " + m.theme.ToolDuration.Render(formatCompactDuration(b.Duration))
+		}
+		line := indent + icon + " " + m.theme.ToolSummary.Render(summary) + durStr
 		if b.Result != "" {
 			line += "\n" + indent + "  " + previewStyle.Render(truncateSingleLine(b.Result, max(40, width-4)))
 		}
@@ -1097,12 +1310,23 @@ func (m *chatModel) renderBlock(b *Block, width int) string {
 	case BlockSubagent:
 		prefix := fmt.Sprintf("↳ subagent[%d] %s", b.Depth, b.Title)
 		if !b.Done {
-			return indent + m.theme.Subagent.Render(m.spin.View()+" "+prefix+": ") + m.theme.Muted.Render(truncateSingleLine(b.Summary, 80))
+			durStr := ""
+			if !b.StartedAt.IsZero() {
+				if d := time.Since(b.StartedAt); d >= time.Second {
+					durStr = " " + m.theme.ToolDuration.Render(formatCompactDuration(d))
+				}
+			}
+			return indent + m.theme.Subagent.Render(m.spin.View()+" "+prefix+": ") +
+				m.theme.Muted.Render(truncateSingleLine(b.Summary, max(24, width-len(prefix)-14))) + durStr
+		}
+		durStr := ""
+		if b.Duration >= 50*time.Millisecond {
+			durStr = " " + m.theme.ToolDuration.Render(formatCompactDuration(b.Duration))
 		}
 		if b.IsError {
-			return indent + m.theme.ToolErr.Render("✗ "+prefix+" failed: "+b.Result)
+			return indent + m.theme.ToolErr.Render("✗ "+prefix+" failed: "+b.Result) + durStr
 		}
-		return indent + m.theme.ToolOK.Render("✓ "+prefix+" completed")
+		return indent + m.theme.ToolOK.Render("✓ "+prefix+" completed") + durStr
 
 	case BlockAssistant:
 		label := "Assistant"
@@ -1114,14 +1338,13 @@ func (m *chatModel) renderBlock(b *Block, width int) string {
 			header += "  " + m.theme.Muted.Render(m.spin.View())
 		}
 		var rendered string
-		if b.Done && b.cachedWidth == width && b.cachedRender != "" {
+		if b.cachedWidth == width && b.cachedBodyLen == len(b.Body) && b.cachedRender != "" {
 			rendered = b.cachedRender
 		} else {
 			rendered = m.md.Render(b.Body, width)
-			if b.Done {
-				b.cachedWidth = width
-				b.cachedRender = rendered
-			}
+			b.cachedWidth = width
+			b.cachedBodyLen = len(b.Body)
+			b.cachedRender = rendered
 		}
 		if rendered == "" {
 			return header
@@ -1132,20 +1355,23 @@ func (m *chatModel) renderBlock(b *Block, width int) string {
 		if b.IsError {
 			return indent + m.theme.ErrorText.Render("✗ "+b.Body)
 		}
+		if b.IsSuccess {
+			return indent + m.theme.SuccessText.Render("✓ "+b.Body)
+		}
 		return indent + m.theme.Muted.Render("• "+b.Body)
 	}
 	return ""
 }
 
-func (m *chatModel) renderApprovalCard() string {
+func (m *chatModel) renderApprovalCard(iw int) string {
 	req := m.pendingApproval.req
-	boxW := max(30, m.innerWidth()-2)
+	boxW := max(30, iw-2)
 	var sb strings.Builder
 	sb.WriteString(m.theme.ApprovalTitle.Render(fmt.Sprintf("Approval Required · %s", req.ToolName)))
 	sb.WriteString("\n")
-	sb.WriteString(m.theme.HeaderVal.Render(req.Summary))
+	sb.WriteString(m.theme.HeaderVal.Render(truncateSingleLine(req.Summary, max(24, boxW-6))))
 	if strings.TrimSpace(req.Detail) != "" && req.Detail != req.Summary {
-		sb.WriteString("\n" + m.theme.Muted.Render(truncateMultiLine(req.Detail, 6, boxW-6)))
+		sb.WriteString("\n" + m.styleApprovalDetail(req.Detail, boxW-6))
 	}
 	sb.WriteString("\n\n")
 	sb.WriteString(m.theme.ApprovalKey.Render("y / Enter") + " Allow once   ")
@@ -1154,31 +1380,89 @@ func (m *chatModel) renderApprovalCard() string {
 	return m.theme.ApprovalBox.Width(boxW).Render(sb.String())
 }
 
-func (m *chatModel) renderSlashPopup() string {
-	boxW := max(30, m.innerWidth()-2)
-	maxItems := min(len(m.popupMatches), 8)
-	var lines []string
-	for i := 0; i < maxItems; i++ {
-		c := m.popupMatches[i]
-		name := c.Name
-		if c.ArgsHint != "" {
-			name += " " + c.ArgsHint
+func (m *chatModel) styleApprovalDetail(detail string, maxCols int) string {
+	truncated := truncateMultiLine(detail, 8, maxCols)
+	lines := strings.Split(truncated, "\n")
+	mode := 0 // 0=neutral, -1=old/del, +1=new/add
+	for i, l := range lines {
+		switch {
+		case l == "--- old ---":
+			mode = -1
+			lines[i] = m.theme.DiffDel.Render(l)
+		case l == "+++ new +++":
+			mode = 1
+			lines[i] = m.theme.DiffAdd.Render(l)
+		case mode == -1:
+			lines[i] = m.theme.DiffDel.Render("− " + l)
+		case mode == 1:
+			lines[i] = m.theme.DiffAdd.Render("+ " + l)
+		default:
+			lines[i] = m.theme.Muted.Render(l)
 		}
-		cursor := "  "
-		nameStyled := m.theme.PopupItem.Render(fmt.Sprintf("%-24s", name))
-		if i == m.popupIndex {
-			cursor = m.theme.PopupSelected.Render("▸ ")
-			nameStyled = m.theme.PopupSelected.Render(fmt.Sprintf("%-24s", name))
-		}
-		desc := m.theme.PopupDesc.Render(truncateSingleLine(c.Description, max(20, boxW-32)))
-		lines = append(lines, cursor+nameStyled+" "+desc)
 	}
+	return strings.Join(lines, "\n")
+}
+
+func (m *chatModel) renderSlashPopup(iw int) string {
+	boxW := max(30, iw-2)
+	innerW := max(24, boxW-4)
+	total := m.popupLen()
+	visible := min(total, maxPopupRows)
+	start := m.popupOffset
+	if start+visible > total {
+		start = max(0, total-visible)
+	}
+	end := min(total, start+visible)
+
+	var lines []string
+	if len(m.popupMatches) > 0 {
+		nameCol := min(26, max(16, innerW/3))
+		descCol := max(12, innerW-nameCol-4)
+		for i := start; i < end; i++ {
+			c := m.popupMatches[i]
+			name := c.Name
+			if c.ArgsHint != "" {
+				name += " " + c.ArgsHint
+			}
+			padded := padDisplayRight(truncateDisplayWidth(name, nameCol), nameCol)
+			cursor := "  "
+			nameStyled := m.theme.PopupItem.Render(padded)
+			if i == m.popupIndex {
+				cursor = m.theme.PopupSelected.Render("▸ ")
+				nameStyled = m.theme.PopupSelected.Render(padded)
+			}
+			desc := m.theme.PopupDesc.Render(truncateDisplayWidth(c.Description, descCol))
+			lines = append(lines, cursor+nameStyled+" "+desc)
+		}
+	} else if len(m.popupArgs) > 0 {
+		for i := start; i < end; i++ {
+			arg := m.popupArgs[i]
+			cursor := "  "
+			itemStyled := m.theme.PopupItem.Render(truncateDisplayWidth(arg, innerW-4))
+			if i == m.popupIndex {
+				cursor = m.theme.PopupSelected.Render("▸ ")
+				itemStyled = m.theme.PopupSelected.Render(truncateDisplayWidth(arg, innerW-4))
+			}
+			lines = append(lines, cursor+itemStyled)
+		}
+	}
+
+	if total > maxPopupRows {
+		scrollInfo := fmt.Sprintf("  %d/%d", m.popupIndex+1, total)
+		if start > 0 {
+			scrollInfo += " · ↑ more"
+		}
+		if end < total {
+			scrollInfo += " · ↓ more"
+		}
+		lines = append(lines, m.theme.PopupCount.Render(scrollInfo))
+	}
+
 	return m.theme.PopupBox.Width(boxW).Render(strings.Join(lines, "\n"))
 }
 
-func (m *chatModel) renderInputArea() string {
-	st := m.ctrl.Status()
-	boxW := max(24, m.innerWidth()-2)
+func (m *chatModel) renderInputArea(st StatusSnapshot, iw int) string {
+	boxW := max(24, iw-2)
 	content := m.input.View()
 	if len(st.PendingImages) > 0 {
 		var badges []string
@@ -1190,38 +1474,97 @@ func (m *chatModel) renderInputArea() string {
 	if m.busy {
 		return m.theme.InputBoxBusy.Width(boxW).Render(content)
 	}
-	if m.isSetupMode() {
+	if st.Mode == "setup" {
 		return m.theme.SetupInputBox.Width(boxW).Render(content)
 	}
 	return m.theme.InputBoxFocused.Width(boxW).Render(content)
 }
 
-func (m *chatModel) renderFooter() string {
-	var hints string
+func (m *chatModel) renderFooter(st StatusSnapshot, iw int) string {
+	type hintPair struct {
+		key   string
+		label string
+	}
+	var pairs []hintPair
 	switch {
 	case m.pendingApproval != nil:
-		hints = "y/Enter allow once · a always allow tool · n/Esc deny"
+		pairs = []hintPair{
+			{"y/Enter", "allow"},
+			{"a", "always"},
+			{"n/Esc", "deny"},
+			{"PgUp/Dn", "scroll"},
+		}
 	case m.busy:
-		hints = "Esc/Ctrl+C interrupt · ↑/↓ or wheel scroll · Ctrl+T toggle thinking"
-	case len(m.popupMatches) > 0:
-		hints = "↑/↓ select command · Tab complete · Enter run · Esc close"
-	case m.isSetupMode():
-		hints = "SETUP MODE · Enter send · Ctrl+J newline · /fix · /check · Ctrl+T thinking · Ctrl+D exit"
+		pairs = []hintPair{
+			{"Esc/Ctrl+C", "interrupt"},
+			{"↑/↓", "scroll"},
+			{"Ctrl+T", "thinking"},
+		}
+	case m.hasPopup():
+		pairs = []hintPair{
+			{"↑/↓", "select"},
+			{"Tab", "complete"},
+			{"Enter", "run"},
+			{"Esc", "close"},
+		}
+	case st.Mode == "setup":
+		pairs = []hintPair{
+			{"Enter", "send"},
+			{"Ctrl+J", "newline"},
+			{"/fix", "resolve"},
+			{"/check", "validate"},
+			{"Ctrl+T", "thinking"},
+			{"Ctrl+D", "exit"},
+		}
 	default:
-		hints = "Enter send · Ctrl+J newline · ↑/↓ history · Ctrl+T thinking · PgUp/Dn scroll · /help · Ctrl+D quit"
+		pairs = []hintPair{
+			{"Enter", "send"},
+			{"Ctrl+J", "newline"},
+			{"↑/↓", "history"},
+			{"Ctrl+T", "thinking"},
+			{"PgUp/Dn", "scroll"},
+			{"/help", "commands"},
+			{"Ctrl+D", "quit"},
+		}
 	}
 
-	left := " " + m.theme.Footer.Render(hints)
 	right := ""
 	if m.hasUnseenOutput && !m.viewport.AtBottom() {
-		right = m.theme.ScrollNotice.Render("↓ New output (PgDn/End)") + " "
+		right = m.theme.ScrollNotice.Render("↓ New output (End)") + " "
 	} else if m.viewport.TotalLineCount() > m.viewport.Height {
 		pct := int(m.viewport.ScrollPercent() * 100)
 		right = m.theme.Muted.Render(fmt.Sprintf("%d%% ", pct))
 	}
 
-	gap := m.innerWidth() - lipgloss.Width(left) - lipgloss.Width(right)
-	if gap >= 2 && right != "" {
+	maxLeftW := iw - lipgloss.Width(right) - 2
+	if maxLeftW < 12 {
+		right = ""
+		maxLeftW = max(12, iw-1)
+	}
+
+	sep := m.theme.Footer.Render(" · ")
+	var built strings.Builder
+	built.WriteByte(' ')
+	if st.Mode == "setup" && m.pendingApproval == nil && !m.busy && !m.hasPopup() {
+		tag := m.theme.SetupNotice.Render("SETUP") + sep
+		if lipgloss.Width(tag) < maxLeftW {
+			built.WriteString(tag)
+		}
+	}
+	for i, p := range pairs {
+		seg := m.theme.FooterKey.Render(p.key) + m.theme.Footer.Render(" "+p.label)
+		if i > 0 {
+			seg = sep + seg
+		}
+		if lipgloss.Width(built.String())+lipgloss.Width(seg) > maxLeftW {
+			break
+		}
+		built.WriteString(seg)
+	}
+
+	left := built.String()
+	gap := iw - lipgloss.Width(left) - lipgloss.Width(right)
+	if gap >= 1 && right != "" {
 		return left + strings.Repeat(" ", gap) + right
 	}
 	return left
@@ -1262,31 +1605,33 @@ func (m *chatModel) recordHistory(entry string) {
 	}
 }
 
-func summarizeResult(res tools.Result) string {
-	var text string
-	imgs := 0
-	for _, p := range res.Parts {
-		switch p.Type {
-		case llm.PartText:
-			if text == "" {
-				text = p.Text
-			}
-		case llm.PartImage:
-			imgs++
-		}
+func adjustPopupScroll(cursor, offset, maxRows int) int {
+	if cursor < offset {
+		return cursor
 	}
-	s := truncateSingleLine(text, 140)
-	if imgs > 0 {
-		if s != "" {
-			s += fmt.Sprintf(" (+%d image)", imgs)
+	if cursor >= offset+maxRows {
+		return cursor - maxRows + 1
+	}
+	return offset
+}
+
+func estimateVisualLines(val string, width int) int {
+	if val == "" {
+		return 1
+	}
+	if width < 10 {
+		width = 10
+	}
+	total := 0
+	for _, line := range strings.Split(val, "\n") {
+		w := lipgloss.Width(line)
+		if w == 0 {
+			total++
 		} else {
-			s = fmt.Sprintf("+%d image", imgs)
+			total += (w + width - 1) / width
 		}
 	}
-	if s == "" {
-		return "(empty)"
-	}
-	return s
+	return max(1, total)
 }
 
 func indentLines(s, prefix string) string {
@@ -1302,11 +1647,42 @@ func indentLines(s, prefix string) string {
 
 func truncateSingleLine(s string, maxChars int) string {
 	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", " "), "\n", " "))
-	r := []rune(s)
-	if len(r) > maxChars {
-		return string(r[:maxChars]) + "..."
+	return truncateDisplayWidth(s, maxChars)
+}
+
+// truncateDisplayWidth truncates a plain (un-styled) string so its terminal cell width does not exceed maxW.
+func truncateDisplayWidth(s string, maxW int) string {
+	if maxW <= 0 || lipgloss.Width(s) <= maxW {
+		return s
 	}
-	return s
+	if maxW <= 3 {
+		runes := []rune(s)
+		if len(runes) > maxW {
+			return string(runes[:maxW])
+		}
+		return s
+	}
+	target := maxW - 1 // reserve 1 cell for "…"
+	var sb strings.Builder
+	w := 0
+	for _, r := range s {
+		rw := lipgloss.Width(string(r))
+		if w+rw > target {
+			break
+		}
+		sb.WriteRune(r)
+		w += rw
+	}
+	return sb.String() + "…"
+}
+
+// padDisplayRight pads a plain string with spaces to targetW terminal columns.
+func padDisplayRight(s string, targetW int) string {
+	w := lipgloss.Width(s)
+	if w >= targetW {
+		return s
+	}
+	return s + strings.Repeat(" ", targetW-w)
 }
 
 func truncateMultiLine(s string, maxLines, maxCols int) string {
@@ -1315,9 +1691,8 @@ func truncateMultiLine(s string, maxLines, maxCols int) string {
 		lines = append(lines[:maxLines], fmt.Sprintf("... (%d more lines)", len(lines)-maxLines))
 	}
 	for i, l := range lines {
-		r := []rune(l)
-		if maxCols > 8 && len(r) > maxCols {
-			lines[i] = string(r[:maxCols-3]) + "..."
+		if maxCols > 8 {
+			lines[i] = truncateDisplayWidth(l, maxCols)
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -1332,4 +1707,16 @@ func compactTokens(n int) string {
 	default:
 		return fmt.Sprintf("%d", n)
 	}
+}
+
+func formatCompactDuration(d time.Duration) string {
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	mins := int(d / time.Minute)
+	secs := int((d % time.Minute) / time.Second)
+	return fmt.Sprintf("%dm%02ds", mins, secs)
 }

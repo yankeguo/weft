@@ -222,8 +222,8 @@ func (t *ReadFileTool) Execute(_ context.Context, ectx *ExecContext, args json.R
 	fmt.Fprintf(&sb, "File: %s (lines %d-%d of %d)\n", in.Path, offset, endIdx, totalLines)
 	for i := startIdx; i < endIdx; i++ {
 		line := lines[i]
-		if len(line) > maxReadLineChars {
-			line = line[:maxReadLineChars] + "... [truncated]"
+		if runes := []rune(line); len(runes) > maxReadLineChars {
+			line = string(runes[:maxReadLineChars]) + "... [truncated]"
 		}
 		fmt.Fprintf(&sb, "%d | %s\n", i+1, line)
 	}
@@ -403,8 +403,45 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 }
 
 func truncatePreview(s string, maxChars int) string {
-	if len(s) <= maxChars {
+	runes := []rune(s)
+	if len(runes) <= maxChars {
 		return s
 	}
-	return s[:maxChars] + "..."
+	return string(runes[:maxChars]) + "..."
+}
+
+// SummarizeParts builds a concise single-line preview of tool output parts (text + image count).
+func SummarizeParts(parts []llm.ContentPart, maxChars int) string {
+	if maxChars <= 0 {
+		maxChars = 140
+	}
+	var text string
+	imgCount := 0
+	for _, p := range parts {
+		switch p.Type {
+		case llm.PartText:
+			if text == "" {
+				text = p.Text
+			}
+		case llm.PartImage:
+			imgCount++
+		}
+	}
+	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", " "), "\n", " "))
+	s = truncatePreview(s, maxChars)
+	if imgCount > 0 {
+		label := fmt.Sprintf("+%d image", imgCount)
+		if imgCount > 1 {
+			label += "s"
+		}
+		if s != "" {
+			s += " (" + label + ")"
+		} else {
+			s = label
+		}
+	}
+	if s == "" {
+		return "(empty)"
+	}
+	return s
 }

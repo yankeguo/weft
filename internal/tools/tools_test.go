@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
@@ -161,4 +162,35 @@ type mockSubagentRunner struct{}
 
 func (mockSubagentRunner) RunSubagent(_ context.Context, targetAgent, task string, depth int) (string, error) {
 	return "delegated:" + targetAgent + ":" + task + ":depth=" + string(rune('0'+depth)), nil
+}
+
+func TestHeadTailBufferAndUTF8SafeTruncation(t *testing.T) {
+	// Write > 1KB of multi-byte Chinese characters into a small 100-byte headTailBuffer.
+	buf := newHeadTailBuffer(100)
+	chunk := strings.Repeat("你好世界测试", 20) // 18 bytes * 20 = 360 bytes per write
+	for range 5 {
+		if _, err := buf.Write([]byte(chunk)); err != nil {
+			t.Fatalf("Write failed: %v", err)
+		}
+	}
+	out := buf.String()
+	if !utf8.ValidString(out) {
+		t.Fatalf("headTailBuffer produced invalid UTF-8: %q", out)
+	}
+	if !strings.Contains(out, "bytes omitted") {
+		t.Fatalf("expected omission marker, got: %q", out)
+	}
+
+	// Verify ReadFileTool truncates long UTF-8 lines without splitting runes.
+	dir := t.TempDir()
+	longUTF8 := strings.Repeat("汉", maxReadLineChars+50)
+	_ = os.WriteFile(filepath.Join(dir, "zh.txt"), []byte(longUTF8+"\n"), 0o644)
+	rf := &ReadFileTool{}
+	res, err := rf.Execute(context.Background(), &ExecContext{WorkDir: dir}, json.RawMessage(`{"path":"zh.txt"}`))
+	if err != nil || res.IsError {
+		t.Fatalf("read_file zh.txt failed: err=%v res=%+v", err, res)
+	}
+	if !utf8.ValidString(res.Parts[0].Text) || !strings.Contains(res.Parts[0].Text, "[truncated]") {
+		t.Fatalf("expected valid UTF-8 truncated line, got valid=%v", utf8.ValidString(res.Parts[0].Text))
+	}
 }

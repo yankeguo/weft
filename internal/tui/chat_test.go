@@ -150,3 +150,80 @@ func TestChatModelLayoutPopupThinkingAndApproval(t *testing.T) {
 		t.Fatalf("expected expanded thinking block after Ctrl+T:\n%s", expandedView)
 	}
 }
+
+func TestChatPopupScrollingArgumentCompletionAndNarrowLayout(t *testing.T) {
+	cmds := make([]SlashCommand, 0, 12)
+	for i := 1; i <= 12; i++ {
+		cmds = append(cmds, SlashCommand{
+			Name:        "/" + string(rune('a'+i-1)) + "cmd",
+			ArgsHint:    "[arg]",
+			Description: "Command description",
+		})
+	}
+	cmds[0] = SlashCommand{Name: "/agent", ArgsHint: "[name]", Description: "Switch agent"}
+
+	ctrl := &stubController{
+		status: StatusSnapshot{
+			Mode:     "setup",
+			Version:  "0.1.0",
+			Agent:    "weft-setup",
+			Model:    "very-long-model-name-for-narrow-terminal",
+			Vision:   true,
+			Thinking: "high",
+			Usage:    llm.Usage{InputTokens: 500, OutputTokens: 100},
+		},
+		commands: cmds,
+	}
+
+	m := newChatModel(context.Background(), ctrl, true)
+	m.Update(tea.WindowSizeMsg{Width: 64, Height: 24})
+
+	// Narrow terminal must still match exact outer-framed dimensions without header/footer wrapping.
+	view := m.View()
+	if gotW, gotH := lipgloss.Width(view), lipgloss.Height(view); gotW != 64 || gotH != 24 {
+		t.Fatalf("narrow setup view dimensions = %dx%d, want exact 64x24", gotW, gotH)
+	}
+
+	// Open slash popup with 12 commands and navigate past the 8-row window to item 10.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	if len(m.popupMatches) != 12 {
+		t.Fatalf("expected 12 popup matches, got %d", len(m.popupMatches))
+	}
+	for range 9 {
+		m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	if m.popupIndex != 9 || m.popupOffset == 0 {
+		t.Fatalf("expected popup scrolled to index 9, got idx=%d offset=%d", m.popupIndex, m.popupOffset)
+	}
+	popView := m.View()
+	if !strings.Contains(popView, "/jcmd") || !strings.Contains(popView, "10/12") {
+		t.Fatalf("expected scrolled item /jcmd and counter 10/12 in popup:\n%s", popView)
+	}
+
+	// Argument completion popup: typing "/agent " shows "reviewer" and Tab completes it.
+	m.input.SetValue("/agent ")
+	m.syncInputHeightAndPopup()
+	if len(m.popupArgs) != 1 || m.popupArgs[0] != "reviewer" {
+		t.Fatalf("expected argument popup [reviewer], got %+v", m.popupArgs)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if m.input.Value() != "/agent reviewer" {
+		t.Fatalf("expected '/agent reviewer' after Tab, got %q", m.input.Value())
+	}
+
+	// Live token usage updates during busy turn.
+	m.busy = true
+	m.Update(usageUpdateMsg{usage: llm.Usage{InputTokens: 1500, OutputTokens: 400}})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	liveView := m.View()
+	if !strings.Contains(liveView, "↑2.0k ↓500") {
+		t.Fatalf("expected live accumulated token counter ↑2.0k ↓500 in header:\n%s", liveView)
+	}
+
+	// Nested 4-backtick fence closure test.
+	nested := "````markdown\n```go\nfmt.Println()\n```\nmore"
+	closed := closeOpenCodeFence(nested)
+	if !strings.HasSuffix(closed, "\n````") {
+		t.Fatalf("expected 4-backtick closing fence, got:\n%s", closed)
+	}
+}

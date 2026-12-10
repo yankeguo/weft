@@ -370,6 +370,16 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 					acc.thinking.WriteString(cb.Thinking)
 				}
 				blocks[raw.Index] = acc
+				if cb.Text != "" {
+					if err := emit(llm.StreamEvent{Type: llm.EventTextDelta, Text: cb.Text}); err != nil {
+						return err
+					}
+				}
+				if cb.Thinking != "" && includeThoughts {
+					if err := emit(llm.StreamEvent{Type: llm.EventThinkingDelta, Thinking: cb.Thinking}); err != nil {
+						return err
+					}
+				}
 				if cb.Type == "tool_use" {
 					return emit(llm.StreamEvent{
 						Type:       llm.EventToolCallStart,
@@ -427,7 +437,7 @@ func parseStream(ctx context.Context, r io.Reader, includeThoughts bool, emit fu
 			if raw.Delta != nil && raw.Delta.StopReason != "" {
 				stopReason = raw.Delta.StopReason
 			}
-			if raw.Usage != nil {
+			if raw.Usage != nil && raw.Usage.OutputTokens > 0 {
 				usage.OutputTokens = raw.Usage.OutputTokens
 			}
 		case "error":

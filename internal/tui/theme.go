@@ -26,16 +26,18 @@ type Theme struct {
 	UserBar        lipgloss.Style
 	AssistantLabel lipgloss.Style
 	SystemLabel    lipgloss.Style
+	SystemBar      lipgloss.Style
 	ThinkHeader    lipgloss.Style
 	ThinkBody      lipgloss.Style
 	ThinkBar       lipgloss.Style
 
-	ToolRunning lipgloss.Style
-	ToolOK      lipgloss.Style
-	ToolErr     lipgloss.Style
-	ToolSummary lipgloss.Style
-	ToolPreview lipgloss.Style
-	Subagent    lipgloss.Style
+	ToolRunning  lipgloss.Style
+	ToolOK       lipgloss.Style
+	ToolErr      lipgloss.Style
+	ToolSummary  lipgloss.Style
+	ToolPreview  lipgloss.Style
+	ToolDuration lipgloss.Style
+	Subagent     lipgloss.Style
 
 	DiagBox     lipgloss.Style
 	DiagErr     lipgloss.Style
@@ -47,15 +49,19 @@ type Theme struct {
 	ApprovalTitle   lipgloss.Style
 	ApprovalKey     lipgloss.Style
 	ApprovalKeyDeny lipgloss.Style
+	DiffAdd         lipgloss.Style
+	DiffDel         lipgloss.Style
 
 	PopupBox      lipgloss.Style
 	PopupItem     lipgloss.Style
 	PopupSelected lipgloss.Style
 	PopupDesc     lipgloss.Style
+	PopupCount    lipgloss.Style
 
 	InputBoxFocused lipgloss.Style
 	InputBoxBusy    lipgloss.Style
 	Footer          lipgloss.Style
+	FooterKey       lipgloss.Style
 	ScrollNotice    lipgloss.Style
 }
 
@@ -147,6 +153,10 @@ func DefaultTheme() Theme {
 		SystemLabel: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(muted),
+		SystemBar: lipgloss.NewStyle().
+			Border(lipgloss.Border{Left: "│"}, false, false, false, true).
+			BorderForeground(border).
+			PaddingLeft(1),
 		ThinkHeader: lipgloss.NewStyle().
 			Italic(true).
 			Foreground(amber),
@@ -171,6 +181,8 @@ func DefaultTheme() Theme {
 			Foreground(fg),
 		ToolPreview: lipgloss.NewStyle().
 			Foreground(muted),
+		ToolDuration: lipgloss.NewStyle().
+			Foreground(dimText),
 		Subagent: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(amber),
@@ -208,6 +220,10 @@ func DefaultTheme() Theme {
 			Foreground(lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#FFFFFF"}).
 			Background(red).
 			Padding(0, 1),
+		DiffAdd: lipgloss.NewStyle().
+			Foreground(green),
+		DiffDel: lipgloss.NewStyle().
+			Foreground(red),
 
 		PopupBox: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
@@ -220,6 +236,8 @@ func DefaultTheme() Theme {
 			Foreground(accent),
 		PopupDesc: lipgloss.NewStyle().
 			Foreground(muted),
+		PopupCount: lipgloss.NewStyle().
+			Foreground(dimText),
 
 		InputBoxFocused: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
@@ -231,6 +249,9 @@ func DefaultTheme() Theme {
 			Padding(0, 1),
 		Footer: lipgloss.NewStyle().
 			Foreground(muted),
+		FooterKey: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(fg),
 		ScrollNotice: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(amber),
