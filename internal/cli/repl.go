@@ -6,25 +6,25 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
-
-	"github.com/ergochat/readline"
 
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
 	"github.com/yankeguo/weft/internal/session"
 	"github.com/yankeguo/weft/internal/tools"
+	"github.com/yankeguo/weft/internal/tui"
 	"github.com/yankeguo/weft/internal/ui"
 )
 
 type replState struct {
+	mu               sync.Mutex
 	app              *App
 	rootDir          string // Captured startup weft root (survives os.Chdir into workspace)
 	reg              *config.Registry
@@ -38,6 +38,7 @@ type replState struct {
 	approver         tools.Approver
 	renderer         *ui.TerminalRenderer
 	pendingImages    []llm.ContentPart
+	usage            llm.Usage
 }
 
 func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) error {
@@ -92,7 +93,6 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 		return err
 	}
 
-	// If resuming a session without an explicit --agent flag, restore the session's recorded agent and its bound model.
 	if base.Session != "" && base.Agent == "" && sess.Meta.Agent != "" {
 		if restored, err := reg.ResolveAgent(sess.Meta.Agent); err == nil {
 			if m, merr := reg.ResolveModel(restored); merr == nil {
@@ -115,96 +115,43 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 		approvalMode:     approvalMode,
 		approver:         ui.NewTerminalApprover(a.Stdin, a.Stdout),
 		renderer:         ui.NewTerminalRenderer(a.Stdout, a.Stdout, true),
+		usage:            sess.Usage,
+	}
+
+	if a.isStdinTTY() {
+		return tui.Run(ctx, &chatTUIController{st: st})
 	}
 
 	st.printBanner()
-
-	if a.isStdinTTY() {
-		return st.runReadlineLoop(ctx)
-	}
 	return st.runScannerLoop(ctx)
 }
 
-func (st *replState) promptString() string {
-	label := st.ag.Name + ":" + st.model.Name
-	if len(st.pendingImages) > 0 {
-		label += fmt.Sprintf(" +%dimg", len(st.pendingImages))
+func (st *replState) thinkingLabel() string {
+	eff := st.model.EffectiveThinking(st.thinkingOverride)
+	if !eff.Enabled {
+		return "off"
 	}
-	return fmt.Sprintf("weft[%s]> ", label)
+	if eff.BudgetTokens > 0 {
+		return fmt.Sprintf("budget:%d", eff.BudgetTokens)
+	}
+	if eff.Effort != "" {
+		return eff.Effort
+	}
+	return "on"
 }
 
 func (st *replState) printBanner() {
-	effThink := st.model.EffectiveThinking(st.thinkingOverride)
-	thinkDesc := "off"
-	if effThink.Enabled {
-		if effThink.BudgetTokens > 0 {
-			thinkDesc = fmt.Sprintf("budget:%d", effThink.BudgetTokens)
-		} else if effThink.Effort != "" {
-			thinkDesc = effThink.Effort
-		} else {
-			thinkDesc = "on"
-		}
-	}
 	fmt.Fprintf(st.app.Stdout, "weft %s interactive session\n", st.app.version())
 	fmt.Fprintf(st.app.Stdout, "  root:      %s\n", st.rootDir)
 	fmt.Fprintf(st.app.Stdout, "  user:      %s\n", st.uctx.User)
 	fmt.Fprintf(st.app.Stdout, "  workspace: %s\n", st.uctx.WorkspaceDir)
 	fmt.Fprintf(st.app.Stdout, "  agent:     %s\n", st.ag.Name)
 	fmt.Fprintf(st.app.Stdout, "  model:     %s (%s / %s, vision=%v, thinking=%s)\n",
-		st.model.Name, st.model.Provider, st.model.EffectiveModelID(), st.model.Vision, thinkDesc)
+		st.model.Name, st.model.Provider, st.model.EffectiveModelID(), st.model.Vision, st.thinkingLabel())
 	fmt.Fprintf(st.app.Stdout, "  session:   %s (%d msgs, %d assets)\n",
 		st.sess.Meta.ID, len(st.sess.Messages), st.sess.AssetCount())
 	fmt.Fprintln(st.app.Stdout, "Type /help for commands, Ctrl+C to interrupt a turn, Ctrl+D or /exit to quit.")
 	fmt.Fprintln(st.app.Stdout)
-}
-
-func (st *replState) runReadlineLoop(ctx context.Context) error {
-	_ = os.MkdirAll(st.uctx.UserDir, 0o755)
-	histFile := filepath.Join(st.uctx.UserDir, ".history")
-
-	rl, err := readline.NewFromConfig(&readline.Config{
-		Prompt:            st.promptString(),
-		HistoryFile:       histFile,
-		HistorySearchFold: true,
-		AutoComplete:      &replCompleter{st: st},
-		InterruptPrompt:   "^C",
-		EOFPrompt:         "exit",
-		Stdin:             st.app.Stdin,
-		Stdout:            st.app.Stdout,
-		Stderr:            st.app.Stderr,
-	})
-	if err != nil {
-		return st.runScannerLoop(ctx)
-	}
-	defer rl.Close()
-
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-		rl.SetPrompt(st.promptString())
-		line, err := rl.ReadLine()
-		if err != nil {
-			if errors.Is(err, readline.ErrInterrupt) {
-				if strings.TrimSpace(line) == "" {
-					fmt.Fprintln(st.app.Stdout, "(use /exit or Ctrl+D to quit)")
-				}
-				continue
-			}
-			if errors.Is(err, io.EOF) {
-				fmt.Fprintln(st.app.Stdout)
-				return nil
-			}
-			return err
-		}
-		quit, err := st.handleLine(ctx, line)
-		if err != nil {
-			fmt.Fprintf(st.app.Stderr, "error: %v\n", err)
-		}
-		if quit {
-			return nil
-		}
-	}
 }
 
 func (st *replState) runScannerLoop(ctx context.Context) error {
@@ -322,12 +269,7 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		if !st.ag.AllowsSkill(name) {
 			return false, fmt.Errorf("skill %q is not permitted for agent %q", name, st.ag.Name)
 		}
-		skillPrompt := fmt.Sprintf("Apply skill %q (base dir: %s):\n\n%s", sk.Name, sk.BaseDir, sk.Body)
-		if strings.TrimSpace(msg) != "" {
-			skillPrompt += "\n\nUser request:\n" + strings.TrimSpace(msg)
-		} else {
-			skillPrompt += "\n\nAcknowledge that you have loaded this skill and ask how I would like to proceed."
-		}
+		skillPrompt := buildSkillTurnPrompt(sk, msg)
 		return false, st.executeTurn(ctx, skillPrompt, nil)
 
 	case "/image":
@@ -397,42 +339,19 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		if rest == "" {
 			return false, errors.New("usage: /resume <session-id|last>")
 		}
-		var loaded *session.Session
-		var err error
-		if rest == "last" || rest == "latest" {
-			loaded, err = st.store.Latest(st.uctx.User)
-		} else {
-			loaded, err = st.store.Load(st.uctx.User, rest)
-		}
+		loaded, err := st.resumeSession(rest)
 		if err != nil {
 			return false, err
-		}
-		st.sess = loaded
-		st.pendingImages = nil
-		if loaded.Meta.Agent != "" {
-			if ag, err := st.reg.ResolveAgent(loaded.Meta.Agent); err == nil {
-				st.ag = ag
-			}
-		}
-		if m, err := st.reg.ResolveModel(st.ag); err == nil {
-			st.model = m
 		}
 		fmt.Fprintf(st.app.Stdout, "Resumed session %s (%d msgs, %d assets, agent=%s, model=%s)\n",
 			loaded.Meta.ID, len(loaded.Messages), loaded.AssetCount(), st.ag.Name, st.model.Name)
 		return false, nil
 
 	case "/new", "/clear":
-		sess, err := st.store.Create(st.uctx, session.Meta{
-			Channel: "cli",
-			Agent:   st.ag.Name,
-			Model:   st.model.Name,
-			WorkDir: st.uctx.WorkDir,
-		})
+		sess, err := st.startNewSession()
 		if err != nil {
 			return false, err
 		}
-		st.sess = sess
-		st.pendingImages = nil
 		fmt.Fprintf(st.app.Stdout, "Started new session %s\n", sess.Meta.ID)
 		return false, nil
 
@@ -449,6 +368,47 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 	default:
 		return false, fmt.Errorf("unknown command %q (type /help)", cmd)
 	}
+}
+
+func (st *replState) resumeSession(target string) (*session.Session, error) {
+	var loaded *session.Session
+	var err error
+	if target == "last" || target == "latest" {
+		loaded, err = st.store.Latest(st.uctx.User)
+	} else {
+		loaded, err = st.store.Load(st.uctx.User, target)
+	}
+	if err != nil {
+		return nil, err
+	}
+	st.sess = loaded
+	st.usage = loaded.Usage
+	st.pendingImages = nil
+	if loaded.Meta.Agent != "" {
+		if ag, err := st.reg.ResolveAgent(loaded.Meta.Agent); err == nil {
+			st.ag = ag
+		}
+	}
+	if m, err := st.reg.ResolveModel(st.ag); err == nil {
+		st.model = m
+	}
+	return loaded, nil
+}
+
+func (st *replState) startNewSession() (*session.Session, error) {
+	sess, err := st.store.Create(st.uctx, session.Meta{
+		Channel: "cli",
+		Agent:   st.ag.Name,
+		Model:   st.model.Name,
+		WorkDir: st.uctx.WorkDir,
+	})
+	if err != nil {
+		return nil, err
+	}
+	st.sess = sess
+	st.usage = llm.Usage{}
+	st.pendingImages = nil
+	return sess, nil
 }
 
 func (st *replState) executeTurn(ctx context.Context, text string, extraImages []llm.ContentPart) error {
@@ -483,7 +443,7 @@ func (st *replState) executeTurn(ctx context.Context, text string, extraImages [
 		Observer:     st.renderer,
 	}
 
-	_, err := runner.RunTurn(turnCtx, agent.TurnRequest{
+	res, err := runner.RunTurn(turnCtx, agent.TurnRequest{
 		Session:          st.sess,
 		UserContext:      st.uctx,
 		Agent:            st.ag,
@@ -499,8 +459,17 @@ func (st *replState) executeTurn(ctx context.Context, text string, extraImages [
 		}
 		return err
 	}
+	st.usage.Add(res.Usage)
 	st.pendingImages = nil
 	return nil
+}
+
+func buildSkillTurnPrompt(sk *config.SkillConfig, msg string) string {
+	prompt := fmt.Sprintf("Apply skill %q (base dir: %s):\n\n%s", sk.Name, sk.BaseDir, sk.Body)
+	if strings.TrimSpace(msg) != "" {
+		return prompt + "\n\nUser request:\n" + strings.TrimSpace(msg)
+	}
+	return prompt + "\n\nAcknowledge that you have loaded this skill and ask how I would like to proceed."
 }
 
 func splitPathAndPrompt(s string) (path, prompt string, hasPrompt bool) {
@@ -520,15 +489,27 @@ func splitPathAndPrompt(s string) (path, prompt string, hasPrompt bool) {
 	return p, strings.TrimSpace(rest), ok && strings.TrimSpace(rest) != ""
 }
 
-// replCompleter provides dynamic Tab completion for slash commands, models, agents, skills, and efforts.
-type replCompleter struct {
+// chatTUIController adapts replState to the shared full-screen Bubble Tea TUI.
+type chatTUIController struct {
 	st *replState
 }
 
-var slashCommands = []string{
-	"/help", "/agent", "/thinking", "/skills", "/skill",
-	"/image", "/reload", "/user", "/sessions", "/resume", "/new",
-	"/clear", "/usage", "/prompt", "/exit",
+var chatSlashCommands = []tui.SlashCommand{
+	{Name: "/agent", ArgsHint: "[name]", Description: "Show active agent & bound model, or switch agent"},
+	{Name: "/thinking", ArgsHint: "[effort]", Description: "Override thinking effort (none|minimal|low|medium|high|xhigh|max)"},
+	{Name: "/skills", Description: "List available skills for the active agent"},
+	{Name: "/skill", ArgsHint: "<name> [prompt]", Description: "Load a skill and optionally run a prompt"},
+	{Name: "/image", ArgsHint: "<path> [prompt]", Description: "Attach a local image to the next or current turn"},
+	{Name: "/reload", Description: "Hot-reload AGENTS.md, models/, agents/, skills/, .env from root"},
+	{Name: "/user", Description: "Show active user, workspace, session path, and asset count"},
+	{Name: "/sessions", Description: "List saved sessions for the current user"},
+	{Name: "/resume", ArgsHint: "<id|last>", Description: "Switch to an existing saved session"},
+	{Name: "/new", Description: "Start a fresh session"},
+	{Name: "/clear", Description: "Clear staged images and start a fresh session"},
+	{Name: "/usage", Description: "Show cumulative token usage for the current session"},
+	{Name: "/prompt", Description: "Inspect the assembled system prompt"},
+	{Name: "/help", Description: "Show available commands and keyboard shortcuts"},
+	{Name: "/exit", Description: "Exit weft"},
 }
 
 var thinkingEfforts = []string{
@@ -536,48 +517,421 @@ var thinkingEfforts = []string{
 	config.EffortMedium, config.EffortHigh, config.EffortXHigh, config.EffortMax,
 }
 
-func (c *replCompleter) Do(line []rune, pos int) ([][]rune, int) {
-	prefix := string(line[:pos])
-	if !strings.HasPrefix(prefix, "/") {
-		return nil, 0
-	}
+func (c *chatTUIController) Status() tui.StatusSnapshot {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
 
-	if !strings.ContainsRune(prefix, ' ') {
-		return matchCandidates(prefix, slashCommands)
+	imgs := make([]string, 0, len(c.st.pendingImages))
+	for _, p := range c.st.pendingImages {
+		imgs = append(imgs, p.OrigName)
 	}
-
-	cmd, arg, _ := strings.Cut(prefix, " ")
-	arg = strings.TrimLeft(arg, " ")
-	switch strings.ToLower(cmd) {
-	case "/agent":
-		return matchCandidates(arg, c.st.reg.AgentNames())
-	case "/skill":
-		return matchCandidates(arg, c.st.reg.SkillNames())
-	case "/thinking":
-		return matchCandidates(arg, thinkingEfforts)
-	case "/resume":
-		var ids []string
-		if sums, err := c.st.store.List(c.st.uctx.User); err == nil {
-			for _, s := range sums {
-				ids = append(ids, s.Meta.ID)
-			}
-		}
-		ids = append(ids, "last")
-		return matchCandidates(arg, ids)
-	default:
-		return nil, 0
+	return tui.StatusSnapshot{
+		Mode:          "chat",
+		Version:       c.st.app.version(),
+		User:          c.st.uctx.User,
+		Location:      c.st.uctx.WorkspaceDir,
+		Agent:         c.st.ag.Name,
+		Model:         c.st.model.Name,
+		Provider:      c.st.model.Provider,
+		ModelID:       c.st.model.EffectiveModelID(),
+		Vision:        c.st.model.Vision,
+		Thinking:      c.st.thinkingLabel(),
+		SessionID:     c.st.sess.Meta.ID,
+		PendingImages: imgs,
+		Usage:         c.st.usage,
 	}
 }
 
-func matchCandidates(prefix string, candidates []string) ([][]rune, int) {
-	var out [][]rune
-	sorted := slices.Clone(candidates)
-	slices.Sort(sorted)
-	for _, cand := range sorted {
+func (c *chatTUIController) Commands() []tui.SlashCommand {
+	return chatSlashCommands
+}
+
+func (c *chatTUIController) CompleteArg(cmd, prefix string) []string {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+
+	var candidates []string
+	switch cmd {
+	case "/agent":
+		candidates = c.st.reg.AgentNames()
+	case "/skill":
+		candidates = c.st.reg.SkillNames()
+	case "/thinking":
+		candidates = thinkingEfforts
+	case "/resume":
+		if sums, err := c.st.store.List(c.st.uctx.User); err == nil {
+			for _, s := range sums {
+				candidates = append(candidates, s.Meta.ID)
+			}
+		}
+		candidates = append(candidates, "last")
+	}
+	slices.Sort(candidates)
+	var out []string
+	for _, cand := range candidates {
 		if strings.HasPrefix(cand, prefix) {
-			suffix := cand[len(prefix):]
-			out = append(out, []rune(suffix))
+			out = append(out, cand)
 		}
 	}
-	return out, len([]rune(prefix))
+	return out
+}
+
+func (c *chatTUIController) HistoryFile() string {
+	return filepath.Join(c.st.uctx.UserDir, ".history")
+}
+
+func (c *chatTUIController) InitialBlocks() []tui.Block {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+
+	blocks := []tui.Block{
+		{
+			Kind:  tui.BlockSystem,
+			Title: "Session Ready",
+			Body: fmt.Sprintf(
+				"- **Agent**: `%s` · **Model**: `%s` (`%s` / `%s`, vision=`%v`, thinking=`%s`)\n- **User**: `%s` · **Workspace**: `%s`\n- **Session**: `%s` (%d msgs, %d assets)",
+				c.st.ag.Name, c.st.model.Name, c.st.model.Provider, c.st.model.EffectiveModelID(),
+				c.st.model.Vision, c.st.thinkingLabel(),
+				c.st.uctx.User, c.st.uctx.WorkspaceDir,
+				c.st.sess.Meta.ID, len(c.st.sess.Messages), c.st.sess.AssetCount(),
+			),
+			Done: true,
+		},
+	}
+	blocks = append(blocks, sessionMessagesToBlocks(c.st.sess)...)
+	return blocks
+}
+
+func sessionMessagesToBlocks(sess *session.Session) []tui.Block {
+	var blocks []tui.Block
+	for _, msg := range sess.Messages {
+		switch msg.Role {
+		case llm.RoleUser:
+			var imgs []string
+			for _, p := range msg.Parts {
+				if p.Type == llm.PartImage {
+					name := p.OrigName
+					if name == "" {
+						name = p.AssetPath
+					}
+					imgs = append(imgs, name)
+				}
+			}
+			blocks = append(blocks, tui.Block{
+				Kind:   tui.BlockUser,
+				Body:   msg.TextContent(),
+				Images: imgs,
+				Done:   true,
+			})
+		case llm.RoleAssistant:
+			for _, p := range msg.Parts {
+				switch p.Type {
+				case llm.PartThinking:
+					if strings.TrimSpace(p.Thinking) != "" {
+						blocks = append(blocks, tui.Block{
+							Kind: tui.BlockThinking,
+							Body: p.Thinking,
+							Done: true,
+						})
+					}
+				case llm.PartText:
+					if strings.TrimSpace(p.Text) != "" {
+						blocks = append(blocks, tui.Block{
+							Kind:      tui.BlockAssistant,
+							ModelName: sess.Meta.Model,
+							Body:      p.Text,
+							Done:      true,
+						})
+					}
+				case llm.PartToolCall:
+					blocks = append(blocks, tui.Block{
+						Kind:     tui.BlockTool,
+						ToolID:   p.ToolCallID,
+						ToolName: p.ToolName,
+						Summary:  fmt.Sprintf("%s %s", p.ToolName, string(p.ToolArguments)),
+						Done:     true,
+					})
+				}
+			}
+		case llm.RoleTool:
+			for _, p := range msg.Parts {
+				if p.Type != llm.PartToolResult {
+					continue
+				}
+				var preview string
+				for _, rp := range p.ToolResult {
+					if rp.Type == llm.PartText && preview == "" {
+						preview = rp.Text
+					}
+				}
+				for i := len(blocks) - 1; i >= 0; i-- {
+					if blocks[i].Kind == tui.BlockTool && blocks[i].ToolID == p.ToolCallID {
+						blocks[i].Result = preview
+						blocks[i].IsError = p.IsError
+						break
+					}
+				}
+			}
+		}
+	}
+	return blocks
+}
+
+func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.CommandResult {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+
+	cmd, rest, _ := strings.Cut(line, " ")
+	cmd = strings.ToLower(strings.TrimSpace(cmd))
+	rest = strings.TrimSpace(rest)
+
+	switch cmd {
+	case "/exit", "/quit", "/q":
+		return tui.CommandResult{Quit: true}
+	case "/help", "/h":
+		var sb strings.Builder
+		sb.WriteString("| Command | Description |\n| --- | --- |\n")
+		for _, sc := range chatSlashCommands {
+			name := sc.Name
+			if sc.ArgsHint != "" {
+				name += " " + sc.ArgsHint
+			}
+			fmt.Fprintf(&sb, "| `%s` | %s |\n", name, sc.Description)
+		}
+		sb.WriteString("\n**Shortcuts**: `Enter` send · `Ctrl+J` / `Alt+Enter` newline · `Ctrl+T` toggle thinking · `PgUp/PgDn` or mouse wheel scroll · `Esc`/`Ctrl+C` interrupt turn · `Ctrl+D` quit")
+		return tui.CommandResult{Output: sb.String()}
+
+	case "/agent":
+		if rest == "" {
+			m := c.st.model
+			out := fmt.Sprintf(
+				"- **Active Agent**: `%s` — %s\n- **Available Agents**: `%s`\n- **Bound Model**: `%s` (`%s` / `%s`)\n- **URL**: `%s`\n- **API Key**: `%s`\n- **Capabilities**: vision=`%v`, tools=`%v`, streaming=`%v`, thinking=`%s`",
+				c.st.ag.Name, c.st.ag.Description,
+				strings.Join(c.st.reg.AgentNames(), "`, `"),
+				m.Name, m.Provider, m.EffectiveModelID(),
+				m.EffectiveURL(), m.MaskedAPIKey(),
+				m.Vision, m.Tools, m.Streaming, c.st.thinkingLabel(),
+			)
+			return tui.CommandResult{Output: out}
+		}
+		ag, err := c.st.reg.ResolveAgent(rest)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		m, err := c.st.reg.ResolveModel(ag)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		c.st.ag = ag
+		c.st.model = m
+		_ = c.st.store.AppendAgentSwitch(c.st.sess, ag.Name, m.Name)
+		return tui.CommandResult{
+			Output: fmt.Sprintf("Switched agent to **`%s`** (bound model: `%s` · `%s` / `%s`, vision=`%v`).",
+				ag.Name, m.Name, m.Provider, m.EffectiveModelID(), m.Vision),
+		}
+
+	case "/thinking":
+		if rest == "" {
+			eff := c.st.model.EffectiveThinking(c.st.thinkingOverride)
+			return tui.CommandResult{
+				Output: fmt.Sprintf("Thinking: `enabled=%v`, `effort=%q`, `budget_tokens=%d`", eff.Enabled, eff.Effort, eff.BudgetTokens),
+			}
+		}
+		tc, err := config.ParseThinkingEffort(rest)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		c.st.thinkingOverride = &tc
+		return tui.CommandResult{
+			Output: fmt.Sprintf("Thinking override set to **`%s`** (`enabled=%v`).", c.st.thinkingLabel(), tc.Enabled),
+		}
+
+	case "/skills":
+		skills := agent.PermittedSkills(c.st.reg, c.st.ag)
+		if len(skills) == 0 {
+			return tui.CommandResult{Output: "No skills available for this agent."}
+		}
+		var sb strings.Builder
+		sb.WriteString("| Skill | Files | Description |\n| --- | --- | --- |\n")
+		for _, sk := range skills {
+			fmt.Fprintf(&sb, "| `%s` | %d | %s |\n", sk.Name, len(sk.Files), sk.Description)
+		}
+		return tui.CommandResult{Output: sb.String()}
+
+	case "/skill":
+		if rest == "" {
+			return tui.CommandResult{Output: "Usage: `/skill <name> [prompt]`", IsError: true}
+		}
+		name, msg, _ := strings.Cut(rest, " ")
+		sk, ok := c.st.reg.Skills[name]
+		if !ok {
+			return tui.CommandResult{Output: fmt.Sprintf("skill %q not found", name), IsError: true}
+		}
+		if !c.st.ag.AllowsSkill(name) {
+			return tui.CommandResult{Output: fmt.Sprintf("skill %q is not permitted for agent %q", name, c.st.ag.Name), IsError: true}
+		}
+		display := "/skill " + name
+		if strings.TrimSpace(msg) != "" {
+			display += " " + strings.TrimSpace(msg)
+		}
+		return tui.CommandResult{
+			TriggerTurn:   buildSkillTurnPrompt(sk, msg),
+			DisplayPrompt: display,
+		}
+
+	case "/image":
+		if rest == "" {
+			return tui.CommandResult{Output: "Usage: `/image <path> [optional prompt]`", IsError: true}
+		}
+		imgPath, msg, hasMsg := splitPathAndPrompt(rest)
+		resolved := resolveInputImagePath(imgPath, c.st.uctx.WorkspaceDir, c.st.rootDir)
+		part, err := tools.LoadImageFile(resolved)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		c.st.pendingImages = append(c.st.pendingImages, part)
+		if hasMsg && strings.TrimSpace(msg) != "" {
+			names := make([]string, 0, len(c.st.pendingImages))
+			for _, p := range c.st.pendingImages {
+				names = append(names, p.OrigName)
+			}
+			return tui.CommandResult{
+				TriggerTurn:    strings.TrimSpace(msg),
+				DisplayPrompt:  strings.TrimSpace(msg),
+				AttachedImages: names,
+			}
+		}
+		return tui.CommandResult{
+			Output: fmt.Sprintf("Attached image **`%s`** (`%s`, %s). Send your next message to include it.",
+				part.OrigName, part.MIMEType, llm.FormatByteSize(part.Size)),
+		}
+
+	case "/reload":
+		newReg, err := config.Load(c.st.rootDir)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		c.st.reg = newReg
+		if ag, err := newReg.ResolveAgent(c.st.ag.Name); err == nil {
+			c.st.ag = ag
+		}
+		if m, err := newReg.ResolveModel(c.st.ag); err == nil {
+			c.st.model = m
+		}
+		return tui.CommandResult{
+			Output: fmt.Sprintf("Reloaded configs from `%s`: **%d** model(s), **%d** agent(s), **%d** skill(s).",
+				c.st.rootDir, len(newReg.Models), len(newReg.Agents), len(newReg.Skills)),
+		}
+
+	case "/user":
+		return tui.CommandResult{
+			Output: fmt.Sprintf(
+				"- **Root**: `%s`\n- **User**: `%s`\n- **Workspace**: `%s`\n- **Session**: `%s`\n- **Session Dir**: `%s` (%d assets)",
+				c.st.rootDir, c.st.uctx.User, c.st.uctx.WorkspaceDir,
+				c.st.sess.Meta.ID, c.st.sess.Dir, c.st.sess.AssetCount(),
+			),
+		}
+
+	case "/sessions":
+		sums, err := c.st.store.List(c.st.uctx.User)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		if len(sums) == 0 {
+			return tui.CommandResult{Output: "No saved sessions."}
+		}
+		var sb strings.Builder
+		sb.WriteString("| Session ID | Agent | Model | Msgs | Assets | Title |\n| --- | --- | --- | --- | --- | --- |\n")
+		for _, s := range sums {
+			id := s.Meta.ID
+			if id == c.st.sess.Meta.ID {
+				id += " *"
+			}
+			fmt.Fprintf(&sb, "| `%s` | %s | %s | %d | %d | %s |\n",
+				id, s.Meta.Agent, s.Meta.Model, s.MessageCount, s.AssetCount, s.Meta.Title)
+		}
+		return tui.CommandResult{Output: sb.String()}
+
+	case "/resume":
+		if rest == "" {
+			return tui.CommandResult{Output: "Usage: `/resume <session-id|last>`", IsError: true}
+		}
+		loaded, err := c.st.resumeSession(rest)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		blocks := []tui.Block{
+			{
+				Kind:  tui.BlockSystem,
+				Title: "Session Resumed",
+				Body: fmt.Sprintf("Resumed **`%s`** (%d msgs, %d assets · agent=`%s`, model=`%s`).",
+					loaded.Meta.ID, len(loaded.Messages), loaded.AssetCount(), c.st.ag.Name, c.st.model.Name),
+				Done: true,
+			},
+		}
+		blocks = append(blocks, sessionMessagesToBlocks(loaded)...)
+		return tui.CommandResult{ReplaceBlocks: blocks}
+
+	case "/new", "/clear":
+		sess, err := c.st.startNewSession()
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		return tui.CommandResult{
+			ClearHistory: true,
+			Output:       fmt.Sprintf("Started fresh session **`%s`**.", sess.Meta.ID),
+		}
+
+	case "/usage":
+		u := c.st.usage
+		return tui.CommandResult{
+			Output: fmt.Sprintf("Session `%s` usage: **in**=%d · **out**=%d · **thinking**=%d · **cache_read**=%d · **cache_write**=%d",
+				c.st.sess.Meta.ID, u.InputTokens, u.OutputTokens, u.ThinkingTokens, u.CacheReadTokens, u.CacheWriteTokens),
+		}
+
+	case "/prompt":
+		prompt := agent.ComposeSystemPrompt(c.st.reg, c.st.ag, c.st.model, c.st.uctx.WorkDir, c.st.uctx.User)
+		return tui.CommandResult{Output: "```markdown\n" + prompt + "\n```"}
+
+	default:
+		return tui.CommandResult{Output: fmt.Sprintf("Unknown command %q (type `/help`)", cmd), IsError: true}
+	}
+}
+
+func (c *chatTUIController) RunTurn(ctx context.Context, text string, obs agent.Observer, approver tools.Approver) error {
+	c.st.mu.Lock()
+	parts := make([]llm.ContentPart, 0, 1+len(c.st.pendingImages))
+	if text != "" {
+		parts = append(parts, llm.TextPart(text))
+	}
+	parts = append(parts, c.st.pendingImages...)
+	req := agent.TurnRequest{
+		Session:          c.st.sess,
+		UserContext:      c.st.uctx,
+		Agent:            c.st.ag,
+		Model:            c.st.model,
+		ThinkingOverride: c.st.thinkingOverride,
+		UserParts:        parts,
+	}
+	runner := &agent.Runner{
+		Registry:     c.st.reg,
+		Store:        c.st.store,
+		Tools:        tools.DefaultRegistry(),
+		HTTPClient:   c.st.app.HTTPClient,
+		Approver:     approver,
+		ApprovalMode: c.st.approvalMode,
+		Observer:     obs,
+	}
+	c.st.mu.Unlock()
+
+	res, err := runner.RunTurn(ctx, req)
+	if err != nil {
+		return err
+	}
+
+	c.st.mu.Lock()
+	c.st.usage.Add(res.Usage)
+	c.st.pendingImages = nil
+	c.st.mu.Unlock()
+	return nil
 }

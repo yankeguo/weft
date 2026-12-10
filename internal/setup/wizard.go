@@ -9,8 +9,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
@@ -23,65 +24,90 @@ import (
 var ErrSetupCancelled = errors.New("setup cancelled")
 
 var (
+	wizAccent  = lipgloss.AdaptiveColor{Light: "#0D7C66", Dark: "#5EEAD4"}
+	wizAccent2 = lipgloss.AdaptiveColor{Light: "#4F46E5", Dark: "#818CF8"}
+	wizAmber   = lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"}
+	wizGreen   = lipgloss.AdaptiveColor{Light: "#15803D", Dark: "#4ADE80"}
+	wizRed     = lipgloss.AdaptiveColor{Light: "#DC2626", Dark: "#F87171"}
+	wizCyan    = lipgloss.AdaptiveColor{Light: "#0369A1", Dark: "#38BDF8"}
+	wizMuted   = lipgloss.AdaptiveColor{Light: "#6B7280", Dark: "#9CA3AF"}
+	wizBorder  = lipgloss.AdaptiveColor{Light: "#D1D5DB", Dark: "#374151"}
+	wizBadgeBg = lipgloss.AdaptiveColor{Light: "#E5E7EB", Dark: "#1F2937"}
+	wizFg      = lipgloss.AdaptiveColor{Light: "#111827", Dark: "#F3F4F6"}
+
 	styleTitle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.Color("86"))
+			Foreground(wizAccent)
 
 	styleSubtitle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("244"))
+			Foreground(wizMuted)
 
 	styleStepActive = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.Color("15")).
-			Background(lipgloss.Color("62")).
+			Foreground(lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#0B1020"}).
+			Background(wizAccent).
 			Padding(0, 1)
 
 	styleStepDone = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("42"))
+			Foreground(wizGreen)
 
 	styleStepDim = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("240"))
+			Foreground(wizMuted)
 
 	styleSelected = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.Color("86"))
+			Foreground(wizAccent)
 
 	styleBadgeDefault = lipgloss.NewStyle().
 				Bold(true).
-				Foreground(lipgloss.Color("42"))
+				Foreground(wizGreen).
+				Background(wizBadgeBg).
+				Padding(0, 1)
 
 	styleBadgeAction = lipgloss.NewStyle().
 				Bold(true).
-				Foreground(lipgloss.Color("213"))
+				Foreground(wizAccent2)
 
 	styleBadgeVision = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("45"))
+				Foreground(wizCyan).
+				Background(wizBadgeBg).
+				Padding(0, 1)
 
 	styleBadgeReason = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("214"))
+				Foreground(wizAmber).
+				Background(wizBadgeBg).
+				Padding(0, 1)
 
 	styleBadgeWarn = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("203"))
+			Foreground(wizRed)
+
+	styleFrame = lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(wizBorder).
+			Padding(1, 2)
 
 	styleBox = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color("240")).
+			BorderForeground(wizBorder).
 			Padding(0, 1)
 
 	styleActiveBox = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color("62")).
+			BorderForeground(wizAccent).
 			Padding(0, 1)
 
 	styleHelp = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("242"))
+			Foreground(wizMuted)
 
 	styleError = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("196")).
+			Foreground(wizRed).
 			Bold(true)
 
 	styleOK = lipgloss.NewStyle().
-		Foreground(lipgloss.Color("42"))
+		Foreground(wizGreen)
+
+	styleFieldLabel = lipgloss.NewStyle().
+			Foreground(wizFg)
 )
 
 var (
@@ -145,8 +171,6 @@ type catalogLoadedMsg struct {
 	err     error
 }
 
-type spinnerTickMsg time.Time
-
 type modelWizard struct {
 	ctx                context.Context
 	client             *http.Client
@@ -159,7 +183,7 @@ type modelWizard struct {
 	step           wizardStep
 	width          int
 	height         int
-	spinIdx        int
+	spin           spinner.Model
 	loadErr        string
 	errMsg         string
 	cancelled      bool
@@ -168,10 +192,10 @@ type modelWizard struct {
 	catalog        *modelsdev.Catalog
 
 	// Step 0: Select existing model or launch new-model wizard
-	selectCursor int // 0..len(existingModels)-1 = existing, len(existingModels) = new model wizard
+	selectCursor int
 
 	// Step 1: Provider selection
-	provQuery    string
+	provSearch   textinput.Model
 	provFiltered []modelsdev.Provider
 	provCursor   int
 	provOffset   int
@@ -179,29 +203,41 @@ type modelWizard struct {
 	isCustom     bool
 
 	// Step 2: Model selection
-	modQuery    string
+	modSearch   textinput.Model
 	modFiltered []modelsdev.Model
 	modCursor   int
 	modOffset   int
 	selectedMod modelsdev.Model
 
 	// Step 3: Model config form
-	cfgFocus    int // 0:LocalName, 1:ModelID, 2:Protocol, 3:URL, 4:Default, 5:Vision, 6:Thinking, 7:Continue
-	localName   string
-	modelID     string
-	protoIdx    int
-	baseURL     string
-	markDefault bool
-	vision      bool
-	effortIdx   int
-	ctxWindow   int
-	maxTokens   int
-	toolsOK     bool
+	cfgFocus       int // 0:LocalName, 1:ModelID, 2:Protocol, 3:URL, 4:Default, 5:Vision, 6:Thinking, 7:Continue
+	localNameInput textinput.Model
+	modelIDInput   textinput.Model
+	baseURLInput   textinput.Model
+	protoIdx       int
+	markDefault    bool
+	vision         bool
+	effortIdx      int
+	ctxWindow      int
+	maxTokens      int
+	toolsOK        bool
 
 	// Step 4: Credentials & confirm
 	credFocus   int // 0:EnvVar, 1:APIKeyValue, 2:Save
-	envVar      string
-	apiKeyValue string
+	envVarInput textinput.Model
+	apiKeyInput textinput.Model
+}
+
+func makeWizardInput(placeholder string, width int, password bool) textinput.Model {
+	ti := textinput.New()
+	ti.Placeholder = placeholder
+	ti.Prompt = ""
+	ti.Width = width
+	if password {
+		ti.EchoMode = textinput.EchoPassword
+		ti.EchoCharacter = '•'
+	}
+	return ti
 }
 
 func newModelWizard(ctx context.Context, rootDir string, existing []*config.ModelConfig, client *http.Client, apiURL string) *modelWizard {
@@ -213,6 +249,9 @@ func newModelWizard(ctx context.Context, rootDir string, existing []*config.Mode
 			break
 		}
 	}
+	sp := spinner.New()
+	sp.Spinner = spinner.Dot
+
 	return &modelWizard{
 		ctx:                ctx,
 		client:             client,
@@ -222,57 +261,76 @@ func newModelWizard(ctx context.Context, rootDir string, existing []*config.Mode
 		existingModels:     existing,
 		hasExistingDefault: hasDef,
 		step:               stepSelectModel,
-		width:              96,
-		height:             30,
+		width:              100,
+		height:             32,
+		spin:               sp,
 		toolsOK:            true,
+		provSearch:         makeWizardInput("Type to filter providers (e.g. anthropic, openai, deepseek)...", 54, false),
+		modSearch:          makeWizardInput("Type to filter models (e.g. sonnet, gpt-5, r1)...", 48, false),
+		localNameInput:     makeWizardInput("e.g. claude-sonnet-4-6", 36, false),
+		modelIDInput:       makeWizardInput("upstream model ID", 36, false),
+		baseURLInput:       makeWizardInput("https://api.example.com/v1", 46, false),
+		envVarInput:        makeWizardInput("e.g. OPENAI_API_KEY", 30, false),
+		apiKeyInput:        makeWizardInput("paste API key (optional; saved to ./.env)", 44, true),
 	}
 }
 
 func (m *modelWizard) Init() tea.Cmd {
-	return nil
+	return m.spin.Tick
 }
 
 func (m *modelWizard) startCatalogFetchCmd() tea.Cmd {
 	if m.catalog != nil {
 		m.step = stepProvider
+		m.provSearch.Focus()
 		m.refreshProviders()
-		return nil
+		return textinput.Blink
 	}
 	m.step = stepLoading
 	m.loadErr = ""
 	return tea.Batch(
+		m.spin.Tick,
 		func() tea.Msg {
 			cat, err := modelsdev.Fetch(m.ctx, m.client, m.apiURL)
 			return catalogLoadedMsg{catalog: cat, err: err}
 		},
-		tea.Tick(120*time.Millisecond, func(t time.Time) tea.Msg {
-			return spinnerTickMsg(t)
-		}),
 	)
 }
 
 func (m *modelWizard) listHeight() int {
-	h := m.height - 14
-	if h < 6 {
-		h = 6
+	h := m.height - 17
+	if h < 5 {
+		h = 5
 	}
-	if h > 16 {
-		h = 16
+	if h > 14 {
+		h = 14
 	}
 	return h
 }
 
+func (m *modelWizard) frameWidth() int {
+	w := m.width - 4
+	if w > 104 {
+		w = 104
+	}
+	if w < 56 {
+		w = max(40, m.width-2)
+	}
+	return w
+}
+
 func (m *modelWizard) refreshProviders() {
+	query := m.provSearch.Value()
 	var list []modelsdev.Provider
 	if m.catalog != nil {
-		list = m.catalog.FilterProviders(m.provQuery)
+		list = m.catalog.FilterProviders(query)
 	}
 	custom := modelsdev.Provider{
 		ID:   customProviderID,
 		Name: "Custom / Manual Endpoint (Ollama, vLLM, Proxy, etc.)",
 		NPM:  "@ai-sdk/openai-compatible",
 	}
-	q := strings.ToLower(strings.TrimSpace(m.provQuery))
+	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" || strings.Contains("custom manual ollama vllm proxy openai-compatible", q) {
 		list = append(list, custom)
 	}
@@ -288,7 +346,7 @@ func (m *modelWizard) refreshModels() {
 		m.modFiltered = nil
 		return
 	}
-	m.modFiltered = m.catalog.FilterModels(m.selectedProv.ID, m.modQuery)
+	m.modFiltered = m.catalog.FilterModels(m.selectedProv.ID, m.modSearch.Value())
 	if m.modCursor >= len(m.modFiltered) {
 		m.modCursor = max(0, len(m.modFiltered)-1)
 	}
@@ -298,25 +356,25 @@ func (m *modelWizard) refreshModels() {
 func (m *modelWizard) populateDraftFromSelection() {
 	m.markDefault = !m.hasExistingDefault
 	if m.isCustom {
-		m.localName = "custom-model"
-		m.modelID = ""
+		m.localNameInput.SetValue("custom-model")
+		m.modelIDInput.SetValue("")
 		m.protoIdx = 0 // openai
-		m.baseURL = "http://localhost:11434/v1"
+		m.baseURLInput.SetValue("http://localhost:11434/v1")
 		m.vision = false
 		m.effortIdx = 0 // none
 		m.ctxWindow = 128000
 		m.maxTokens = 8192
 		m.toolsOK = true
-		m.envVar = ""
-		m.apiKeyValue = ""
+		m.envVarInput.SetValue("")
+		m.apiKeyInput.SetValue("")
 		return
 	}
 
 	proto := m.selectedProv.WeftProtocol()
 	m.protoIdx = indexOfString(wizardProtocols, proto, 0)
-	m.baseURL = m.selectedProv.EffectiveBaseURL()
-	m.localName = m.selectedMod.SuggestedLocalName()
-	m.modelID = m.selectedMod.ID
+	m.baseURLInput.SetValue(m.selectedProv.EffectiveBaseURL())
+	m.localNameInput.SetValue(m.selectedMod.SuggestedLocalName())
+	m.modelIDInput.SetValue(m.selectedMod.ID)
 	m.vision = m.selectedMod.SupportsVision()
 	m.toolsOK = m.selectedMod.ToolCall
 	if !m.toolsOK && m.selectedMod.Family == "" {
@@ -329,8 +387,45 @@ func (m *modelWizard) populateDraftFromSelection() {
 	} else {
 		m.effortIdx = 0
 	}
-	m.envVar = m.selectedProv.PreferredEnvVar()
-	m.apiKeyValue = ""
+	m.envVarInput.SetValue(m.selectedProv.PreferredEnvVar())
+	m.apiKeyInput.SetValue("")
+}
+
+func (m *modelWizard) focusConfigField() tea.Cmd {
+	m.localNameInput.Blur()
+	m.modelIDInput.Blur()
+	m.baseURLInput.Blur()
+	switch m.cfgFocus {
+	case 0:
+		m.localNameInput.Focus()
+		m.localNameInput.CursorEnd()
+		return textinput.Blink
+	case 1:
+		m.modelIDInput.Focus()
+		m.modelIDInput.CursorEnd()
+		return textinput.Blink
+	case 3:
+		m.baseURLInput.Focus()
+		m.baseURLInput.CursorEnd()
+		return textinput.Blink
+	}
+	return nil
+}
+
+func (m *modelWizard) focusCredField() tea.Cmd {
+	m.envVarInput.Blur()
+	m.apiKeyInput.Blur()
+	switch m.credFocus {
+	case 0:
+		m.envVarInput.Focus()
+		m.envVarInput.CursorEnd()
+		return textinput.Blink
+	case 1:
+		m.apiKeyInput.Focus()
+		m.apiKeyInput.CursorEnd()
+		return textinput.Blink
+	}
+	return nil
 }
 
 func (m *modelWizard) draft() ModelDraft {
@@ -339,12 +434,12 @@ func (m *modelWizard) draft() ModelDraft {
 		eff = ""
 	}
 	return ModelDraft{
-		LocalName:      strings.TrimSpace(m.localName),
+		LocalName:      strings.TrimSpace(m.localNameInput.Value()),
 		Provider:       wizardProtocols[m.protoIdx],
-		URL:            strings.TrimSpace(m.baseURL),
-		ModelID:        strings.TrimSpace(m.modelID),
-		EnvVar:         strings.TrimSpace(m.envVar),
-		APIKeyValue:    strings.TrimSpace(m.apiKeyValue),
+		URL:            strings.TrimSpace(m.baseURLInput.Value()),
+		ModelID:        strings.TrimSpace(m.modelIDInput.Value()),
+		EnvVar:         strings.TrimSpace(m.envVarInput.Value()),
+		APIKeyValue:    strings.TrimSpace(m.apiKeyInput.Value()),
 		Default:        m.markDefault,
 		Vision:         m.vision,
 		Tools:          m.toolsOK,
@@ -362,14 +457,10 @@ func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		return m, nil
 
-	case spinnerTickMsg:
-		if m.step == stepLoading {
-			m.spinIdx = (m.spinIdx + 1) % 4
-			return m, tea.Tick(120*time.Millisecond, func(t time.Time) tea.Msg {
-				return spinnerTickMsg(t)
-			})
-		}
-		return m, nil
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spin, cmd = m.spin.Update(msg)
+		return m, cmd
 
 	case catalogLoadedMsg:
 		if msg.err != nil {
@@ -379,8 +470,9 @@ func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.catalog = msg.catalog
 		}
 		m.step = stepProvider
+		m.provSearch.Focus()
 		m.refreshProviders()
-		return m, nil
+		return m, textinput.Blink
 
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
@@ -401,11 +493,40 @@ func (m *modelWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateCredentials(msg)
 		}
 	}
-	return m, nil
+
+	// Pass blink / non-key messages to active textinput.
+	return m.forwardToActiveInput(msg)
+}
+
+func (m *modelWizard) forwardToActiveInput(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	switch m.step {
+	case stepProvider:
+		m.provSearch, cmd = m.provSearch.Update(msg)
+	case stepModel:
+		m.modSearch, cmd = m.modSearch.Update(msg)
+	case stepConfig:
+		switch m.cfgFocus {
+		case 0:
+			m.localNameInput, cmd = m.localNameInput.Update(msg)
+		case 1:
+			m.modelIDInput, cmd = m.modelIDInput.Update(msg)
+		case 3:
+			m.baseURLInput, cmd = m.baseURLInput.Update(msg)
+		}
+	case stepCredentials:
+		switch m.credFocus {
+		case 0:
+			m.envVarInput, cmd = m.envVarInput.Update(msg)
+		case 1:
+			m.apiKeyInput, cmd = m.apiKeyInput.Update(msg)
+		}
+	}
+	return m, cmd
 }
 
 func (m *modelWizard) updateSelectModel(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	totalItems := len(m.existingModels) + 1 // last item is "+ Configure a new model"
+	totalItems := len(m.existingModels) + 1
 	switch msg.Type {
 	case tea.KeyEsc:
 		m.cancelled = true
@@ -424,7 +545,6 @@ func (m *modelWizard) updateSelectModel(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.completed = true
 			return m, tea.Quit
 		}
-		// User selected "+ Configure a new model (models.dev wizard)"
 		return m, m.startCatalogFetchCmd()
 	}
 	return m, nil
@@ -433,11 +553,13 @@ func (m *modelWizard) updateSelectModel(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *modelWizard) updateProvider(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEsc:
-		if m.provQuery != "" {
-			m.provQuery = ""
+		if m.provSearch.Value() != "" {
+			m.provSearch.SetValue("")
+			m.provCursor = 0
 			m.refreshProviders()
 			return m, nil
 		}
+		m.provSearch.Blur()
 		m.step = stepSelectModel
 		return m, nil
 	case tea.KeyUp:
@@ -445,282 +567,289 @@ func (m *modelWizard) updateProvider(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.provCursor--
 			m.provOffset = adjustScroll(m.provCursor, m.provOffset, m.listHeight())
 		}
+		return m, nil
 	case tea.KeyDown:
 		if m.provCursor+1 < len(m.provFiltered) {
 			m.provCursor++
 			m.provOffset = adjustScroll(m.provCursor, m.provOffset, m.listHeight())
 		}
+		return m, nil
 	case tea.KeyPgUp:
 		m.provCursor = max(0, m.provCursor-m.listHeight())
 		m.provOffset = adjustScroll(m.provCursor, m.provOffset, m.listHeight())
+		return m, nil
 	case tea.KeyPgDown:
 		m.provCursor = min(max(0, len(m.provFiltered)-1), m.provCursor+m.listHeight())
 		m.provOffset = adjustScroll(m.provCursor, m.provOffset, m.listHeight())
-	case tea.KeyBackspace:
-		m.provQuery = dropLastRune(m.provQuery)
-		m.provCursor = 0
-		m.refreshProviders()
+		return m, nil
 	case tea.KeyEnter:
 		if len(m.provFiltered) == 0 {
 			return m, nil
 		}
 		picked := m.provFiltered[m.provCursor]
 		m.selectedProv = picked
+		m.provSearch.Blur()
 		if picked.ID == customProviderID {
 			m.isCustom = true
 			m.populateDraftFromSelection()
 			m.cfgFocus = 0
 			m.step = stepConfig
-		} else {
-			m.isCustom = false
-			m.modQuery = ""
-			m.modCursor = 0
-			m.modOffset = 0
-			m.refreshModels()
-			m.step = stepModel
+			return m, m.focusConfigField()
 		}
-	case tea.KeyRunes, tea.KeySpace:
-		m.provQuery += keyText(msg)
+		m.isCustom = false
+		m.modSearch.SetValue("")
+		m.modSearch.Focus()
+		m.modCursor = 0
+		m.modOffset = 0
+		m.refreshModels()
+		m.step = stepModel
+		return m, textinput.Blink
+	}
+
+	prev := m.provSearch.Value()
+	var cmd tea.Cmd
+	m.provSearch, cmd = m.provSearch.Update(msg)
+	if m.provSearch.Value() != prev {
 		m.provCursor = 0
 		m.refreshProviders()
 	}
-	return m, nil
+	return m, cmd
 }
 
 func (m *modelWizard) updateModel(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEsc:
-		if m.modQuery != "" {
-			m.modQuery = ""
+		if m.modSearch.Value() != "" {
+			m.modSearch.SetValue("")
+			m.modCursor = 0
 			m.refreshModels()
 			return m, nil
 		}
+		m.modSearch.Blur()
+		m.provSearch.Focus()
 		m.step = stepProvider
-		return m, nil
+		return m, textinput.Blink
 	case tea.KeyUp:
 		if m.modCursor > 0 {
 			m.modCursor--
 			m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.listHeight())
 		}
+		return m, nil
 	case tea.KeyDown:
 		if m.modCursor+1 < len(m.modFiltered) {
 			m.modCursor++
 			m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.listHeight())
 		}
+		return m, nil
 	case tea.KeyPgUp:
 		m.modCursor = max(0, m.modCursor-m.listHeight())
 		m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.listHeight())
+		return m, nil
 	case tea.KeyPgDown:
 		m.modCursor = min(max(0, len(m.modFiltered)-1), m.modCursor+m.listHeight())
 		m.modOffset = adjustScroll(m.modCursor, m.modOffset, m.listHeight())
-	case tea.KeyBackspace:
-		m.modQuery = dropLastRune(m.modQuery)
-		m.modCursor = 0
-		m.refreshModels()
+		return m, nil
 	case tea.KeyEnter:
 		if len(m.modFiltered) == 0 {
 			return m, nil
 		}
 		m.selectedMod = m.modFiltered[m.modCursor]
+		m.modSearch.Blur()
 		m.populateDraftFromSelection()
 		m.cfgFocus = 0
 		m.step = stepConfig
-	case tea.KeyRunes, tea.KeySpace:
-		m.modQuery += keyText(msg)
+		return m, m.focusConfigField()
+	}
+
+	prev := m.modSearch.Value()
+	var cmd tea.Cmd
+	m.modSearch, cmd = m.modSearch.Update(msg)
+	if m.modSearch.Value() != prev {
 		m.modCursor = 0
 		m.refreshModels()
 	}
-	return m, nil
+	return m, cmd
 }
 
 func (m *modelWizard) updateConfig(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	const totalFields = 8 // 0..6 fields, 7 = Continue button
 	switch msg.Type {
 	case tea.KeyEsc:
+		m.localNameInput.Blur()
+		m.modelIDInput.Blur()
+		m.baseURLInput.Blur()
 		if m.isCustom {
+			m.provSearch.Focus()
 			m.step = stepProvider
 		} else {
+			m.modSearch.Focus()
 			m.step = stepModel
 		}
-		return m, nil
+		return m, textinput.Blink
 	case tea.KeyUp, tea.KeyShiftTab:
 		m.cfgFocus = (m.cfgFocus + totalFields - 1) % totalFields
-		return m, nil
+		return m, m.focusConfigField()
 	case tea.KeyDown, tea.KeyTab:
 		m.cfgFocus = (m.cfgFocus + 1) % totalFields
-		return m, nil
+		return m, m.focusConfigField()
 	case tea.KeyLeft:
-		switch m.cfgFocus {
-		case 2:
-			m.protoIdx = (m.protoIdx + len(wizardProtocols) - 1) % len(wizardProtocols)
-			if m.isCustom || m.selectedProv.API == "" {
-				m.baseURL = config.DefaultBaseURL(wizardProtocols[m.protoIdx])
+		if m.cfgFocus == 2 || m.cfgFocus == 4 || m.cfgFocus == 5 || m.cfgFocus == 6 {
+			switch m.cfgFocus {
+			case 2:
+				m.protoIdx = (m.protoIdx + len(wizardProtocols) - 1) % len(wizardProtocols)
+				if m.isCustom || m.selectedProv.API == "" {
+					m.baseURLInput.SetValue(config.DefaultBaseURL(wizardProtocols[m.protoIdx]))
+				}
+			case 4:
+				m.markDefault = !m.markDefault
+			case 5:
+				m.vision = !m.vision
+			case 6:
+				m.effortIdx = (m.effortIdx + len(wizardEfforts) - 1) % len(wizardEfforts)
 			}
-		case 4:
-			m.markDefault = !m.markDefault
-		case 5:
-			m.vision = !m.vision
-		case 6:
-			m.effortIdx = (m.effortIdx + len(wizardEfforts) - 1) % len(wizardEfforts)
+			return m, nil
 		}
-		return m, nil
 	case tea.KeyRight:
-		switch m.cfgFocus {
-		case 2:
-			m.protoIdx = (m.protoIdx + 1) % len(wizardProtocols)
-			if m.isCustom || m.selectedProv.API == "" {
-				m.baseURL = config.DefaultBaseURL(wizardProtocols[m.protoIdx])
+		if m.cfgFocus == 2 || m.cfgFocus == 4 || m.cfgFocus == 5 || m.cfgFocus == 6 {
+			switch m.cfgFocus {
+			case 2:
+				m.protoIdx = (m.protoIdx + 1) % len(wizardProtocols)
+				if m.isCustom || m.selectedProv.API == "" {
+					m.baseURLInput.SetValue(config.DefaultBaseURL(wizardProtocols[m.protoIdx]))
+				}
+			case 4:
+				m.markDefault = !m.markDefault
+			case 5:
+				m.vision = !m.vision
+			case 6:
+				m.effortIdx = (m.effortIdx + 1) % len(wizardEfforts)
 			}
-		case 4:
-			m.markDefault = !m.markDefault
-		case 5:
-			m.vision = !m.vision
-		case 6:
-			m.effortIdx = (m.effortIdx + 1) % len(wizardEfforts)
+			return m, nil
 		}
-		return m, nil
+	case tea.KeySpace:
+		if m.cfgFocus == 2 || m.cfgFocus == 4 || m.cfgFocus == 5 || m.cfgFocus == 6 {
+			switch m.cfgFocus {
+			case 2:
+				m.protoIdx = (m.protoIdx + 1) % len(wizardProtocols)
+			case 4:
+				m.markDefault = !m.markDefault
+			case 5:
+				m.vision = !m.vision
+			case 6:
+				m.effortIdx = (m.effortIdx + 1) % len(wizardEfforts)
+			}
+			return m, nil
+		}
 	case tea.KeyEnter:
 		if m.cfgFocus < totalFields-1 {
 			m.cfgFocus++
-			return m, nil
+			return m, m.focusConfigField()
 		}
-		if strings.TrimSpace(m.localName) == "" {
+		if strings.TrimSpace(m.localNameInput.Value()) == "" {
 			m.errMsg = "Model file name is required."
 			m.cfgFocus = 0
-			return m, nil
+			return m, m.focusConfigField()
 		}
-		if strings.TrimSpace(m.modelID) == "" {
+		if strings.TrimSpace(m.modelIDInput.Value()) == "" {
 			m.errMsg = "Upstream model ID is required."
 			m.cfgFocus = 1
-			return m, nil
+			return m, m.focusConfigField()
 		}
+		m.localNameInput.Blur()
+		m.modelIDInput.Blur()
+		m.baseURLInput.Blur()
 		m.credFocus = 1
-		if m.envVar == "" {
+		if strings.TrimSpace(m.envVarInput.Value()) == "" {
 			m.credFocus = 0
 		}
 		m.step = stepCredentials
-		return m, nil
-	case tea.KeyBackspace:
-		switch m.cfgFocus {
-		case 0:
-			m.localName = dropLastRune(m.localName)
-		case 1:
-			m.modelID = dropLastRune(m.modelID)
-		case 3:
-			m.baseURL = dropLastRune(m.baseURL)
-		}
-		return m, nil
-	case tea.KeySpace:
-		switch m.cfgFocus {
-		case 2:
-			m.protoIdx = (m.protoIdx + 1) % len(wizardProtocols)
-		case 4:
-			m.markDefault = !m.markDefault
-		case 5:
-			m.vision = !m.vision
-		case 6:
-			m.effortIdx = (m.effortIdx + 1) % len(wizardEfforts)
-		}
-		return m, nil
-	case tea.KeyRunes:
-		txt := keyText(msg)
-		switch m.cfgFocus {
-		case 0:
-			m.localName += txt
-		case 1:
-			m.modelID += txt
-		case 3:
-			m.baseURL += txt
-		}
+		return m, m.focusCredField()
 	}
-	return m, nil
+
+	return m.forwardToActiveInput(msg)
 }
 
 func (m *modelWizard) updateCredentials(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	const totalFields = 3 // 0:EnvVar, 1:APIKeyValue, 2:Save
 	switch msg.Type {
 	case tea.KeyEsc:
+		m.envVarInput.Blur()
+		m.apiKeyInput.Blur()
 		m.step = stepConfig
-		return m, nil
+		return m, m.focusConfigField()
 	case tea.KeyUp, tea.KeyShiftTab:
 		m.credFocus = (m.credFocus + totalFields - 1) % totalFields
-		return m, nil
+		return m, m.focusCredField()
 	case tea.KeyDown, tea.KeyTab:
 		m.credFocus = (m.credFocus + 1) % totalFields
-		return m, nil
-	case tea.KeyBackspace:
-		switch m.credFocus {
-		case 0:
-			m.envVar = dropLastRune(m.envVar)
-		case 1:
-			m.apiKeyValue = dropLastRune(m.apiKeyValue)
-		}
-		return m, nil
+		return m, m.focusCredField()
 	case tea.KeyEnter:
 		if m.credFocus < totalFields-1 {
 			m.credFocus++
-			return m, nil
+			return m, m.focusCredField()
 		}
-		if strings.TrimSpace(m.apiKeyValue) != "" && strings.TrimSpace(m.envVar) == "" {
+		if strings.TrimSpace(m.apiKeyInput.Value()) != "" && strings.TrimSpace(m.envVarInput.Value()) == "" {
 			m.errMsg = "Provide an environment variable name to store the API key in .env."
 			m.credFocus = 0
-			return m, nil
+			return m, m.focusCredField()
 		}
 		m.completed = true
 		return m, tea.Quit
-	case tea.KeyRunes, tea.KeySpace:
-		txt := strings.TrimSpace(keyText(msg))
-		switch m.credFocus {
-		case 0:
-			m.envVar += txt
-		case 1:
-			m.apiKeyValue += txt
-		}
 	}
-	return m, nil
+
+	return m.forwardToActiveInput(msg)
 }
 
 func (m *modelWizard) View() string {
-	var sb strings.Builder
+	var body strings.Builder
 
 	if m.step == stepSelectModel {
-		sb.WriteString(styleTitle.Render("weft setup — Choose or Configure a Model"))
-		sb.WriteString("\n\n")
-		sb.WriteString(m.viewSelectModel())
-		return sb.String()
+		body.WriteString(styleTitle.Render("weft setup"))
+		body.WriteString("  " + styleSubtitle.Render("Choose a model or configure a new one"))
+		body.WriteString("\n\n")
+		body.WriteString(m.viewSelectModel())
+		return m.placeFrame(body.String())
 	}
 
-	sb.WriteString(styleTitle.Render("weft setup — Configure New Model"))
-	sb.WriteString("  ")
-	sb.WriteString(styleSubtitle.Render("(source: models.dev)"))
-	sb.WriteString("\n")
-	sb.WriteString(m.renderStepsHeader())
-	sb.WriteString("\n\n")
+	body.WriteString(styleTitle.Render("weft setup — Configure Model"))
+	body.WriteString("  ")
+	body.WriteString(styleSubtitle.Render("(source: models.dev)"))
+	body.WriteString("\n")
+	body.WriteString(m.renderStepsHeader())
+	body.WriteString("\n\n")
 
 	if m.loadErr != "" {
-		sb.WriteString(styleBadgeWarn.Render("⚠ " + m.loadErr))
-		sb.WriteString("\n\n")
+		body.WriteString(styleBadgeWarn.Render("⚠ " + m.loadErr))
+		body.WriteString("\n\n")
 	}
 
 	switch m.step {
 	case stepLoading:
-		frames := []string{"⠋", "⠙", "⠹", "⠸"}
-		fmt.Fprintf(&sb, "%s Fetching model catalog from %s...\n", styleSelected.Render(frames[m.spinIdx]), m.apiURLOrDefault())
-		sb.WriteString("\n" + styleHelp.Render("Ctrl+C to cancel"))
+		fmt.Fprintf(&body, "%s Fetching model catalog from %s...\n",
+			styleSelected.Render(m.spin.View()), m.apiURLOrDefault())
+		body.WriteString("\n" + styleHelp.Render("Ctrl+C to cancel"))
 	case stepProvider:
-		sb.WriteString(m.viewProvider())
+		body.WriteString(m.viewProvider())
 	case stepModel:
-		sb.WriteString(m.viewModel())
+		body.WriteString(m.viewModel())
 	case stepConfig:
-		sb.WriteString(m.viewConfig())
+		body.WriteString(m.viewConfig())
 	case stepCredentials:
-		sb.WriteString(m.viewCredentials())
+		body.WriteString(m.viewCredentials())
 	}
 
 	if m.errMsg != "" {
-		sb.WriteString("\n" + styleError.Render("Error: "+m.errMsg) + "\n")
+		body.WriteString("\n" + styleError.Render("✗ "+m.errMsg))
 	}
-	return sb.String()
+	return m.placeFrame(body.String())
+}
+
+func (m *modelWizard) placeFrame(content string) string {
+	card := styleFrame.Width(m.frameWidth()).Render(content)
+	if m.width > 0 && m.height > 0 {
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, card)
+	}
+	return card
 }
 
 func (m *modelWizard) viewSelectModel() string {
@@ -729,7 +858,7 @@ func (m *modelWizard) viewSelectModel() string {
 		sb.WriteString(styleSubtitle.Render("No models configured in ./models/ yet. Start the guided wizard to add your first default model:"))
 		sb.WriteString("\n\n")
 	} else {
-		sb.WriteString(styleSubtitle.Render("Choose an existing model for this setup session, or configure a new one via models.dev:"))
+		sb.WriteString(styleSubtitle.Render("Default models appear first. Pick one for this setup session, or add a new model via models.dev:"))
 		sb.WriteString("\n\n")
 		for i, mod := range m.existingModels {
 			cursor := "  "
@@ -749,7 +878,7 @@ func (m *modelWizard) viewSelectModel() string {
 				badges = append(badges, styleBadgeReason.Render("thinking"))
 			}
 			meta := styleSubtitle.Render(fmt.Sprintf("%s / %s", mod.Provider, mod.EffectiveModelID()))
-			fmt.Fprintf(&sb, "%s%-24s %-34s %s\n", cursor, name, meta, strings.Join(badges, " "))
+			fmt.Fprintf(&sb, "%s%-24s %-32s %s\n", cursor, name, meta, strings.Join(badges, " "))
 		}
 		sb.WriteString("\n")
 	}
@@ -784,7 +913,7 @@ func (m *modelWizard) renderStepsHeader() string {
 		{stepProvider, "1. Provider"},
 		{stepModel, "2. Model"},
 		{stepConfig, "3. Parameters"},
-		{stepCredentials, "4. API Key & Save"},
+		{stepCredentials, "4. API Key"},
 	}
 	parts := make([]string, 0, len(labels))
 	for _, item := range labels {
@@ -802,10 +931,11 @@ func (m *modelWizard) renderStepsHeader() string {
 
 func (m *modelWizard) viewProvider() string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Search provider: %s▌  %s\n\n",
-		styleSelected.Render(m.provQuery),
-		styleSubtitle.Render(fmt.Sprintf("(%d matching)", len(m.provFiltered))),
+	searchBox := styleActiveBox.Width(max(40, m.frameWidth()-6)).Render(
+		styleSubtitle.Render("Filter: ") + m.provSearch.View() +
+			"  " + styleSubtitle.Render(fmt.Sprintf("(%d)", len(m.provFiltered))),
 	)
+	sb.WriteString(searchBox + "\n\n")
 
 	h := m.listHeight()
 	end := min(len(m.provFiltered), m.provOffset+h)
@@ -821,24 +951,24 @@ func (m *modelWizard) viewProvider() string {
 			fmt.Fprintf(&sb, "%s%s\n", cursor, name)
 		} else {
 			meta := styleSubtitle.Render(fmt.Sprintf("[%s] %d models · %s", p.ID, len(p.Models), p.WeftProtocol()))
-			fmt.Fprintf(&sb, "%s%-28s %s\n", cursor, name, meta)
+			fmt.Fprintf(&sb, "%s%-26s %s\n", cursor, name, meta)
 		}
 	}
 	if len(m.provFiltered) == 0 {
 		sb.WriteString(styleSubtitle.Render("  (no providers match your filter)\n"))
 	}
 
-	sb.WriteString("\n" + styleHelp.Render("Type to filter · ↑/↓ navigate · Enter select · Esc back"))
+	sb.WriteString("\n" + styleHelp.Render("Type to filter · ↑/↓ navigate · PgUp/PgDn page · Enter select · Esc back"))
 	return sb.String()
 }
 
 func (m *modelWizard) viewModel() string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Provider: %s  |  Search model: %s▌  %s\n\n",
-		styleSelected.Render(m.selectedProv.Name),
-		styleSelected.Render(m.modQuery),
-		styleSubtitle.Render(fmt.Sprintf("(%d models)", len(m.modFiltered))),
+	searchBox := styleActiveBox.Width(max(40, m.frameWidth()-6)).Render(
+		styleSelected.Render(m.selectedProv.Name) + styleSubtitle.Render("  /  Filter: ") + m.modSearch.View() +
+			"  " + styleSubtitle.Render(fmt.Sprintf("(%d)", len(m.modFiltered))),
 	)
+	sb.WriteString(searchBox + "\n\n")
 
 	h := m.listHeight()
 	end := min(len(m.modFiltered), m.modOffset+h)
@@ -864,27 +994,37 @@ func (m *modelWizard) viewModel() string {
 		if mod.Limit.Context > 0 {
 			lim = styleSubtitle.Render(fmt.Sprintf("ctx:%dk", mod.Limit.Context/1000))
 		}
-		fmt.Fprintf(&sb, "%s%-38s %s %s\n", cursor, idStr, lim, strings.Join(badges, " "))
+		fmt.Fprintf(&sb, "%s%-36s %-9s %s\n", cursor, idStr, lim, strings.Join(badges, " "))
 	}
 
 	if len(m.modFiltered) > 0 && m.modCursor < len(m.modFiltered) {
 		cur := m.modFiltered[m.modCursor]
 		var info strings.Builder
-		fmt.Fprintf(&info, "%s (%s)", cur.Name, cur.ID)
-		if cur.Limit.Context > 0 || cur.Limit.Output > 0 {
-			fmt.Fprintf(&info, "\nContext: %d  |  Max Output: %d  |  Tools: %v  |  Vision: %v",
-				cur.Limit.Context, cur.Limit.Output, cur.ToolCall, cur.SupportsVision())
+		fmt.Fprintf(&info, "%s  %s", styleSelected.Render(cur.Name), styleSubtitle.Render("("+cur.ID+")"))
+		var stats []string
+		if cur.Limit.Context > 0 {
+			stats = append(stats, fmt.Sprintf("Context: %dk", cur.Limit.Context/1000))
+		}
+		if cur.Limit.Output > 0 {
+			stats = append(stats, fmt.Sprintf("Max Output: %d", cur.Limit.Output))
+		}
+		if cur.Cost.Input > 0 || cur.Cost.Output > 0 {
+			stats = append(stats, fmt.Sprintf("Cost: $%.2f / $%.2f per 1M", cur.Cost.Input, cur.Cost.Output))
+		}
+		stats = append(stats, fmt.Sprintf("Tools: %v", cur.ToolCall))
+		if len(stats) > 0 {
+			info.WriteString("\n" + strings.Join(stats, "  ·  "))
 		}
 		if opts := cur.EffortOptions(); len(opts) > 0 {
-			fmt.Fprintf(&info, "\nThinking efforts: %s", strings.Join(opts, ", "))
+			info.WriteString("\n" + styleSubtitle.Render("Thinking efforts: "+strings.Join(opts, ", ")))
 		}
 		if cur.Description != "" {
-			fmt.Fprintf(&info, "\n%s", truncateRunes(cur.Description, 140))
+			info.WriteString("\n" + styleSubtitle.Render(truncateRunes(cur.Description, max(60, m.frameWidth()-10))))
 		}
-		sb.WriteString("\n" + styleBox.Render(info.String()) + "\n")
+		sb.WriteString("\n" + styleBox.Width(max(40, m.frameWidth()-6)).Render(info.String()) + "\n")
 	}
 
-	sb.WriteString("\n" + styleHelp.Render("Type to filter · ↑/↓ navigate · Enter select · Esc back"))
+	sb.WriteString("\n" + styleHelp.Render("Type to filter · ↑/↓ navigate · PgUp/PgDn page · Enter select · Esc back"))
 	return sb.String()
 }
 
@@ -900,10 +1040,10 @@ func (m *modelWizard) viewConfig() string {
 		val   string
 		hint  string
 	}{
-		{0, "Model file name", m.localName, "saved as ./models/" + m.localName + ".md"},
-		{1, "Upstream model ID", m.modelID, "API model identifier"},
+		{0, "Model file name", m.localNameInput.View(), "saved as ./models/" + strings.TrimSpace(m.localNameInput.Value()) + ".md"},
+		{1, "Upstream model ID", m.modelIDInput.View(), "API model identifier"},
 		{2, "Protocol", "◀ " + wizardProtocols[m.protoIdx] + " ▶", "←/→ switch protocol"},
-		{3, "Base URL", m.baseURL, "API endpoint base URL"},
+		{3, "Base URL", m.baseURLInput.View(), "API endpoint base URL"},
 		{4, "Set as default", fmt.Sprintf("◀ %v ▶", m.markDefault), defaultHint},
 		{5, "Vision (images)", fmt.Sprintf("◀ %v ▶", m.vision), "←/→ or Space to toggle"},
 		{6, "Thinking effort", "◀ " + wizardEfforts[m.effortIdx] + " ▶", "←/→ switch effort"},
@@ -914,13 +1054,14 @@ func (m *modelWizard) viewConfig() string {
 		val := r.val
 		if m.cfgFocus == r.idx {
 			cursor = styleSelected.Render("▸ ")
-			if r.idx == 0 || r.idx == 1 || r.idx == 3 {
-				val = styleSelected.Render(val + "▌")
-			} else {
+			if r.idx == 2 || r.idx == 4 || r.idx == 5 || r.idx == 6 {
 				val = styleSelected.Render(val)
 			}
 		}
-		fmt.Fprintf(&sb, "%s%-18s : %-36s %s\n", cursor, r.label, val, styleSubtitle.Render(r.hint))
+		fmt.Fprintf(&sb, "%s%-18s : %s\n", cursor, styleFieldLabel.Render(r.label), val)
+		if m.cfgFocus == r.idx && r.hint != "" {
+			fmt.Fprintf(&sb, "                       %s\n", styleSubtitle.Render(r.hint))
+		}
 	}
 
 	sb.WriteString("\n")
@@ -936,39 +1077,35 @@ func (m *modelWizard) viewConfig() string {
 func (m *modelWizard) viewCredentials() string {
 	var sb strings.Builder
 
-	envVal := m.envVar
 	envCursor := "  "
 	if m.credFocus == 0 {
 		envCursor = styleSelected.Render("▸ ")
-		envVal = styleSelected.Render(envVal + "▌")
 	}
-	envStatus := styleSubtitle.Render("(leave empty for unauthenticated local model)")
-	if strings.TrimSpace(m.envVar) != "" {
-		if existing, ok := m.envCheck(strings.TrimSpace(m.envVar)); ok && existing != "" {
-			envStatus = styleOK.Render("✓ already configured in environment / .env")
+	envStatus := styleSubtitle.Render("leave empty for unauthenticated local model")
+	if ev := strings.TrimSpace(m.envVarInput.Value()); ev != "" {
+		if existing, ok := m.envCheck(ev); ok && existing != "" {
+			envStatus = styleOK.Render("✓ already set in environment / .env")
 		} else {
 			envStatus = styleBadgeWarn.Render("○ not yet set — paste key below to save to ./.env")
 		}
 	}
-	fmt.Fprintf(&sb, "%s%-18s : %-28s %s\n", envCursor, "Env variable name", envVal, envStatus)
+	fmt.Fprintf(&sb, "%s%-18s : %s\n", envCursor, styleFieldLabel.Render("Env variable name"), m.envVarInput.View())
+	fmt.Fprintf(&sb, "                       %s\n", envStatus)
 
-	masked := strings.Repeat("•", len([]rune(m.apiKeyValue)))
 	keyCursor := "  "
 	if m.credFocus == 1 {
 		keyCursor = styleSelected.Render("▸ ")
-		masked = styleSelected.Render(masked + "▌")
 	}
-	fmt.Fprintf(&sb, "%s%-18s : %-28s %s\n", keyCursor, "API key (to .env)", masked,
-		styleSubtitle.Render("(optional; press Enter to skip)"))
+	fmt.Fprintf(&sb, "%s%-18s : %s\n", keyCursor, styleFieldLabel.Render("API key (to .env)"), m.apiKeyInput.View())
 
 	sb.WriteString("\n")
 	preview, _ := RenderModelMarkdown(m.draft())
-	sb.WriteString(styleSubtitle.Render(fmt.Sprintf("Preview — ./models/%s.md:", strings.TrimSpace(m.localName))) + "\n")
-	sb.WriteString(styleActiveBox.Render(strings.TrimRight(preview, "\n")) + "\n\n")
+	sb.WriteString(styleSubtitle.Render(fmt.Sprintf("Preview — ./models/%s.md:", strings.TrimSpace(m.localNameInput.Value()))) + "\n")
+	sb.WriteString(styleActiveBox.Width(max(40, m.frameWidth()-6)).Render(strings.TrimRight(preview, "\n")) + "\n\n")
 
-	btn := "  [ Save model & enter Setup REPL ]"
+	btn := "  [ Save model & enter Setup TUI ]"
 	if m.credFocus == 2 {
-		btn = styleStepActive.Render("▸ Save model & enter Setup REPL")
+		btn = styleStepActive.Render("▸ Save model & enter Setup TUI")
 	}
 	sb.WriteString(btn + "\n\n")
 	sb.WriteString(styleHelp.Render("↑/↓/Tab switch field · Enter confirm & save · Esc back · Ctrl+C cancel"))
@@ -1034,7 +1171,6 @@ func runLineSetupModelSelector(models []*config.ModelConfig, in io.Reader, out i
 	}
 	choice := strings.TrimSpace(line)
 	if choice == "" {
-		// Default to first item (the pinned default model if any).
 		return &SetupModelChoice{Existing: models[0]}, nil
 	}
 	if idx, err := strconv.Atoi(choice); err == nil {
@@ -1081,21 +1217,6 @@ func adjustScroll(cursor, offset, height int) int {
 		return cursor - height + 1
 	}
 	return offset
-}
-
-func dropLastRune(s string) string {
-	r := []rune(s)
-	if len(r) == 0 {
-		return ""
-	}
-	return string(r[:len(r)-1])
-}
-
-func keyText(msg tea.KeyMsg) string {
-	if msg.Type == tea.KeySpace {
-		return " "
-	}
-	return string(msg.Runes)
 }
 
 func indexOfString(list []string, target string, fallback int) int {

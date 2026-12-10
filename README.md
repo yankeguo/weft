@@ -21,6 +21,11 @@
 - **统一的多用户目录与会话资产隔离**
   - 默认 CLI 交互用户为 `cli`（支持 `--user <id>` / `WEFT_USER` 切换），启动后自动将进程 `cwd` 切至 `./data/users/<user>/workspace/`（热重载 `/reload` 仍从启动根目录重新读取配置）。
   - 每个会话独立目录 `./data/users/<user>/sessions/<session-id>/{session.jsonl, assets/}`：图片按 SHA-256 会话内去重存盘、按需懒加载、JSONL 不存 Base64、删除会话即原子清理。
+- **全屏终端 TUI（Bubble Tea + Glamour Markdown）**
+  - `weft` / `weft chat` 与 `weft setup` 共享现代全屏 TUI：自适应深/浅色终端主题、顶部状态栏（模式/Agent/绑定模型/能力徽章/实时 Token 用量）、可滚动对话视口（支持鼠标滚轮与 `PgUp`/`PgDn` 智能贴底）。
+  - 完整终端 Markdown 渲染（标题、表格、列表、引用与 Chroma 语法高亮代码块，流式输出实时渲染无闪烁）。
+  - 可折叠思考块（`Ctrl+T` 展开/收起）、带动画 Spinner 的工具与子智能体进度卡片、内联工具审批卡片（`y` 放行 / `a` 本会话始终放行 / `n` 拒绝）。
+  - 多行输入框（`Enter` 发送、`Ctrl+J` / `Alt+Enter` 换行）、输入 `/` 自动弹出命令补全浮层（`Tab` 补全）与上下键历史浏览；非 TTY 管道模式自动降级为轻量文本输出。
 - **引导式 `weft setup` 配置模式**
   - 在目标根目录直接执行 `weft setup`（无命令行参数），自动初始化 `models/`、`agents/`、`skills/` 目录（全空时填充 `AGENTS.md`、示例 Agent 与示例 Skill，`models/` 保持为空）。
   - 启动后展示统一的模型选择界面：`default: true` 模型始终排在最前面，且底部始终提供基于 `models.dev` 实时目录的「新增模型配置向导」入口，随时可按步骤新增模型并配置 `.env` 密钥。
@@ -154,7 +159,11 @@ weft run --user feishu_ou_123 -y "在我的 workspace 里创建 notes.md"
 weft sessions --all-users
 ```
 
-### 交互模式斜杠命令
+### 交互快捷键与斜杠命令
+
+**快捷键**：`Enter` 发送 · `Ctrl+J` / `Alt+Enter` 换行 · `↑`/`↓` 浏览历史 · `Tab` 补全命令或参数 · `Ctrl+T` 展开/收起思考块 · `PgUp`/`PgDn` 或鼠标滚轮滚动 · `Esc`/`Ctrl+C` 中断当前回合 · `Ctrl+D` 退出
+
+**对话模式斜杠命令**：
 
 - `/agent [name]` — 查看当前 Agent 及绑定模型，或切换 Agent
 - `/thinking [effort]` — 动态调整思考强度

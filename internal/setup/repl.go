@@ -11,18 +11,17 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
-
-	"github.com/ergochat/readline"
 
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
 	"github.com/yankeguo/weft/internal/tools"
+	"github.com/yankeguo/weft/internal/tui"
 	"github.com/yankeguo/weft/internal/ui"
 )
 
@@ -40,24 +39,30 @@ type Options struct {
 }
 
 type setupState struct {
+	mu           sync.Mutex
 	opts         Options
 	rootDir      string
 	model        *config.ModelConfig
 	setupAgent   *config.AgentConfig
 	setupReg     *config.Registry
 	setupTools   *tools.Registry
+	setupSkill   *config.SkillConfig
 	systemPrompt string
 	history      []llm.Message
 	usage        llm.Usage
 	approver     tools.Approver
 	renderer     *ui.TerminalRenderer
+	bootResult   *BootstrapResult
+	savedModel   string
+	savedEnvVar  string
 }
 
 // Run executes the complete `weft setup` lifecycle in opts.RootDir:
 // 1. Ensure models/, agents/, skills/ exist; populate starter placeholders (excluding models/) if all are empty.
 // 2. Always show the unified model selector (default models pinned first, plus "+ Configure a new model (models.dev wizard)").
-// 3. Validate the weft directory and print all discovered issues before entering the Setup REPL.
-// 4. Enter Setup REPL directly on RootDir with only the embedded weft-setup-guide skill loaded (supporting /fix and /check).
+// 3. Validate the weft directory and display all discovered issues before entering the Setup TUI/REPL.
+// 4. Enter Setup TUI (full-screen Bubble Tea + Glamour on TTY; clean scanner REPL on non-TTY) directly on RootDir
+//    with only the embedded weft-setup-guide skill loaded (supporting /fix and /check).
 func Run(ctx context.Context, opts Options) error {
 	rootDir := opts.RootDir
 	if strings.TrimSpace(rootDir) == "" {
@@ -77,13 +82,15 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return err
 	}
-	if len(boot.CreatedDirs) > 0 {
-		fmt.Fprintf(opts.Stdout, "Initialized directories in %s: %s\n", rootDir, strings.Join(boot.CreatedDirs, ", "))
-	}
-	if boot.PopulatedPlaceholders && len(boot.CreatedFiles) > 0 {
-		fmt.Fprintln(opts.Stdout, "Populated starter placeholders (models/ left empty for guided setup):")
-		for _, f := range boot.CreatedFiles {
-			fmt.Fprintf(opts.Stdout, "  + %s\n", f)
+	if !opts.IsTTY {
+		if len(boot.CreatedDirs) > 0 {
+			fmt.Fprintf(opts.Stdout, "Initialized directories in %s: %s\n", rootDir, strings.Join(boot.CreatedDirs, ", "))
+		}
+		if boot.PopulatedPlaceholders && len(boot.CreatedFiles) > 0 {
+			fmt.Fprintln(opts.Stdout, "Populated starter placeholders (models/ left empty for guided setup):")
+			for _, f := range boot.CreatedFiles {
+				fmt.Fprintf(opts.Stdout, "  + %s\n", f)
+			}
 		}
 	}
 
@@ -92,8 +99,6 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	// Always present the unified model selection screen (default models pinned first,
-	// plus the "+ Configure a new model (models.dev wizard)" entry).
 	orderedModels := OrderedModelsForSetup(reg)
 	choice, err := RunSetupModelSelector(ctx, rootDir, orderedModels, opts.IsTTY, opts.Stdin, opts.Stdout, opts.HTTPClient, opts.ModelsDevURL)
 	if err != nil {
@@ -107,15 +112,23 @@ func Run(ctx context.Context, opts Options) error {
 	var (
 		activeModel *config.ModelConfig
 		cachedCat   = choice.Catalog
+		savedModel  string
+		savedEnvVar string
 	)
 	if choice.NewDraft != nil {
 		writtenPath, err := WriteModelDraft(rootDir, *choice.NewDraft)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(opts.Stdout, "Saved model to %s\n", relDisplayPath(rootDir, writtenPath))
+		savedModel = relDisplayPath(rootDir, writtenPath)
 		if strings.TrimSpace(choice.NewDraft.APIKeyValue) != "" && strings.TrimSpace(choice.NewDraft.EnvVar) != "" {
-			fmt.Fprintf(opts.Stdout, "Saved %s to ./.env (mode 0600)\n", choice.NewDraft.EnvVar)
+			savedEnvVar = choice.NewDraft.EnvVar
+		}
+		if !opts.IsTTY {
+			fmt.Fprintf(opts.Stdout, "Saved model to %s\n", savedModel)
+			if savedEnvVar != "" {
+				fmt.Fprintf(opts.Stdout, "Saved %s to ./.env (mode 0600)\n", savedEnvVar)
+			}
 		}
 		reg, err = config.Load(rootDir)
 		if err != nil {
@@ -134,8 +147,7 @@ func Run(ctx context.Context, opts Options) error {
 		activeModel = choice.Existing
 	}
 
-	// Build isolated setup registry: do NOT load user ./skills/, ./agents/, or ./AGENTS.md.
-	// Load ONLY the embedded weft-setup-guide skill.
+	// Build isolated setup registry: load ONLY the embedded weft-setup-guide skill.
 	setupSkill := EmbeddedSetupSkill()
 	setupReg := &config.Registry{
 		RootDir: rootDir,
@@ -181,18 +193,22 @@ func Run(ctx context.Context, opts Options) error {
 		setupAgent:   setupAgent,
 		setupReg:     setupReg,
 		setupTools:   setupTools,
+		setupSkill:   setupSkill,
 		systemPrompt: composeSetupSystemPrompt(rootDir, activeModel, setupSkill),
 		approver:     approver,
 		renderer:     ui.NewTerminalRenderer(opts.Stdout, opts.Stdout, true),
+		bootResult:   boot,
+		savedModel:   savedModel,
+		savedEnvVar:  savedEnvVar,
 	}
 	st.opts.ApprovalMode = approvalMode
 
+	if opts.IsTTY {
+		return tui.Run(ctx, &setupTUIController{st: st})
+	}
+
 	st.printBanner(setupSkill)
 	st.printPreREPLDiagnostics()
-
-	if opts.IsTTY {
-		return st.runReadlineLoop(ctx)
-	}
 	return st.runScannerLoop(ctx)
 }
 
@@ -258,52 +274,19 @@ func relDisplayPath(rootDir, fullPath string) string {
 	return fullPath
 }
 
-func (st *setupState) promptString() string {
-	return fmt.Sprintf("weft-setup[%s]> ", st.model.Name)
-}
-
-func (st *setupState) runReadlineLoop(ctx context.Context) error {
-	rl, err := readline.NewFromConfig(&readline.Config{
-		Prompt:          st.promptString(),
-		AutoComplete:    &setupCompleter{},
-		InterruptPrompt: "^C",
-		EOFPrompt:       "exit",
-		Stdin:           st.opts.Stdin,
-		Stdout:          st.opts.Stdout,
-		Stderr:          st.opts.Stderr,
-	})
-	if err != nil {
-		return st.runScannerLoop(ctx)
+func buildFixPrompt(rootDir string, diags []config.Diagnostic, extra string) string {
+	var sb strings.Builder
+	sb.WriteString("Please inspect and help fix the following configuration issues detected by `weft check` in this weft root directory:\n\n")
+	for i, d := range diags {
+		fmt.Fprintf(&sb, "%d. %s\n", i+1, formatDiagnostic(rootDir, d))
 	}
-	defer rl.Close()
-
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-		rl.SetPrompt(st.promptString())
-		line, err := rl.ReadLine()
-		if err != nil {
-			if errors.Is(err, readline.ErrInterrupt) {
-				if strings.TrimSpace(line) == "" {
-					fmt.Fprintln(st.opts.Stdout, "(use /exit or Ctrl+D to quit)")
-				}
-				continue
-			}
-			if errors.Is(err, io.EOF) {
-				fmt.Fprintln(st.opts.Stdout)
-				return nil
-			}
-			return err
-		}
-		quit, err := st.handleLine(ctx, line)
-		if err != nil {
-			fmt.Fprintf(st.opts.Stderr, "error: %v\n", err)
-		}
-		if quit {
-			return nil
-		}
+	if extra != "" {
+		sb.WriteString("\nAdditional user instructions:\n")
+		sb.WriteString(extra)
+		sb.WriteString("\n")
 	}
+	sb.WriteString("\nInspect the relevant files first, propose or apply clean fixes adhering to the weft specification, and explain what was resolved.")
+	return sb.String()
 }
 
 func (st *setupState) runScannerLoop(ctx context.Context) error {
@@ -365,19 +348,8 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 			fmt.Fprintln(st.opts.Stdout, "No configuration issues found — everything passes validation.")
 			return false, nil
 		}
-		var sb strings.Builder
-		sb.WriteString("Please inspect and help fix the following configuration issues detected by `weft check` in this weft root directory:\n\n")
-		for i, d := range diags {
-			fmt.Fprintf(&sb, "%d. %s\n", i+1, formatDiagnostic(st.rootDir, d))
-		}
-		if rest != "" {
-			sb.WriteString("\nAdditional user instructions:\n")
-			sb.WriteString(rest)
-			sb.WriteString("\n")
-		}
-		sb.WriteString("\nInspect the relevant files first, propose or apply clean fixes adhering to the weft specification, and explain what was resolved.")
 		fmt.Fprintf(st.opts.Stdout, "Sending %d configuration issue(s) to the setup assistant...\n", len(diags))
-		return false, st.executeTurn(ctx, sb.String())
+		return false, st.executeTurn(ctx, buildFixPrompt(st.rootDir, diags, rest))
 	case "/check":
 		reg, err := config.Load(st.rootDir)
 		if err != nil {
@@ -535,22 +507,301 @@ func (st *setupState) executeTurn(ctx context.Context, text string) error {
 	return nil
 }
 
-type setupCompleter struct{}
+// setupTUIController adapts setupState to the shared full-screen Bubble Tea TUI.
+type setupTUIController struct {
+	st *setupState
+}
 
-var setupSlashCommands = []string{"/help", "/fix", "/check", "/models", "/agents", "/skills", "/clear", "/usage", "/exit"}
+var setupSlashCommands = []tui.SlashCommand{
+	{Name: "/fix", ArgsHint: "[note]", Description: "Send current config check issues to assistant to fix"},
+	{Name: "/check", Description: "Validate ./models, ./agents, ./skills, and env vars"},
+	{Name: "/models", Description: "List configured models in ./models/"},
+	{Name: "/agents", Description: "List configured agents in ./agents/"},
+	{Name: "/skills", Description: "List configured skills in ./skills/"},
+	{Name: "/clear", Description: "Clear current setup conversation history"},
+	{Name: "/usage", Description: "Show cumulative token usage for this setup session"},
+	{Name: "/help", Description: "Show setup commands and keyboard shortcuts"},
+	{Name: "/exit", Description: "Exit setup mode"},
+}
 
-func (*setupCompleter) Do(line []rune, pos int) ([][]rune, int) {
-	prefix := string(line[:pos])
-	if !strings.HasPrefix(prefix, "/") || strings.ContainsRune(prefix, ' ') {
-		return nil, 0
-	}
-	sorted := slices.Clone(setupSlashCommands)
-	slices.Sort(sorted)
-	var out [][]rune
-	for _, cmd := range sorted {
-		if strings.HasPrefix(cmd, prefix) {
-			out = append(out, []rune(cmd[len(prefix):]))
+func (c *setupTUIController) Status() tui.StatusSnapshot {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+
+	think := "off"
+	if c.st.model.Thinking.Enabled {
+		if c.st.model.Thinking.Effort != "" {
+			think = c.st.model.Thinking.Effort
+		} else {
+			think = "on"
 		}
 	}
-	return out, len([]rune(prefix))
+	return tui.StatusSnapshot{
+		Mode:     "setup",
+		Version:  c.st.opts.Version,
+		User:     "setup",
+		Location: c.st.rootDir,
+		Agent:    "weft-setup",
+		Model:    c.st.model.Name,
+		Provider: c.st.model.Provider,
+		ModelID:  c.st.model.EffectiveModelID(),
+		Vision:   c.st.model.Vision,
+		Thinking: think,
+		Usage:    c.st.usage,
+	}
+}
+
+func (c *setupTUIController) Commands() []tui.SlashCommand {
+	return setupSlashCommands
+}
+
+func (c *setupTUIController) CompleteArg(string, string) []string {
+	return nil
+}
+
+func (c *setupTUIController) HistoryFile() string {
+	return ""
+}
+
+func (c *setupTUIController) InitialBlocks() []tui.Block {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+
+	var info strings.Builder
+	fmt.Fprintf(&info, "- **Root**: `%s`\n", c.st.rootDir)
+	fmt.Fprintf(&info, "- **Model**: `%s` (`%s` / `%s`, vision=`%v`)\n",
+		c.st.model.Name, c.st.model.Provider, c.st.model.EffectiveModelID(), c.st.model.Vision)
+	fmt.Fprintf(&info, "- **Loaded Skill**: `%s` (built-in specification guide; workspace skills disabled)\n", c.st.setupSkill.Name)
+	if c.st.bootResult != nil && c.st.bootResult.PopulatedPlaceholders && len(c.st.bootResult.CreatedFiles) > 0 {
+		fmt.Fprintf(&info, "- **Initialized Placeholders**: `%s`\n", strings.Join(c.st.bootResult.CreatedFiles, "`, `"))
+	}
+	if c.st.savedModel != "" {
+		fmt.Fprintf(&info, "- **Created Model**: `%s`", c.st.savedModel)
+		if c.st.savedEnvVar != "" {
+			fmt.Fprintf(&info, " (saved `%s` to `./.env`)", c.st.savedEnvVar)
+		}
+		info.WriteString("\n")
+	}
+
+	blocks := []tui.Block{
+		{
+			Kind:  tui.BlockSystem,
+			Title: "weft Setup Workspace",
+			Body:  strings.TrimSpace(info.String()),
+			Done:  true,
+		},
+	}
+
+	if reg, err := config.Load(c.st.rootDir); err == nil {
+		diags := reg.Validate()
+		if len(diags) == 0 {
+			blocks = append(blocks, tui.Block{
+				Kind: tui.BlockNotice,
+				Body: "Config check: OK (no issues found). Ask anything to configure your weft directory.",
+			})
+		} else {
+			items := make([]tui.DiagItem, 0, len(diags))
+			for _, d := range diags {
+				loc := ""
+				if d.File != "" {
+					loc = relDisplayPath(c.st.rootDir, d.File)
+				}
+				items = append(items, tui.DiagItem{
+					Severity: d.Severity,
+					Location: loc,
+					Message:  d.Message,
+				})
+			}
+			blocks = append(blocks, tui.Block{
+				Kind:  tui.BlockDiagnostics,
+				Title: fmt.Sprintf("Config Check · %d Issue(s) Detected", len(diags)),
+				Diags: items,
+				Body:  "Type `/fix` to send these issues to the setup assistant for quick resolution.",
+				Done:  true,
+			})
+		}
+	}
+	return blocks
+}
+
+func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.CommandResult {
+	c.st.mu.Lock()
+	defer c.st.mu.Unlock()
+
+	cmd, rest, _ := strings.Cut(line, " ")
+	cmd = strings.ToLower(strings.TrimSpace(cmd))
+	rest = strings.TrimSpace(rest)
+
+	switch cmd {
+	case "/exit", "/quit", "/q":
+		return tui.CommandResult{Quit: true}
+	case "/help", "/h":
+		var sb strings.Builder
+		sb.WriteString("| Command | Description |\n| --- | --- |\n")
+		for _, sc := range setupSlashCommands {
+			name := sc.Name
+			if sc.ArgsHint != "" {
+				name += " " + sc.ArgsHint
+			}
+			fmt.Fprintf(&sb, "| `%s` | %s |\n", name, sc.Description)
+		}
+		sb.WriteString("\n**Shortcuts**: `Enter` send · `Ctrl+J` / `Alt+Enter` newline · `Ctrl+T` toggle thinking · `PgUp/PgDn` or mouse wheel scroll · `Esc`/`Ctrl+C` interrupt · `Ctrl+D` quit")
+		return tui.CommandResult{Output: sb.String()}
+
+	case "/fix":
+		reg, err := config.Load(c.st.rootDir)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		diags := reg.Validate()
+		if len(diags) == 0 {
+			return tui.CommandResult{Output: "No configuration issues found — everything passes validation."}
+		}
+		display := fmt.Sprintf("/fix (%d issue(s))", len(diags))
+		if rest != "" {
+			display += " — " + rest
+		}
+		return tui.CommandResult{
+			TriggerTurn:   buildFixPrompt(c.st.rootDir, diags, rest),
+			DisplayPrompt: display,
+		}
+
+	case "/check":
+		reg, err := config.Load(c.st.rootDir)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		diags := reg.Validate()
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "**Discovered**: %d model(s), %d agent(s), %d skill(s) · `AGENTS.md`=%v\n\n",
+			len(reg.Models), len(reg.Agents), len(reg.Skills), reg.AgentsMD != "")
+		if len(diags) == 0 {
+			sb.WriteString("Status: **OK** (no errors or warnings)")
+			return tui.CommandResult{Output: sb.String()}
+		}
+		for _, d := range diags {
+			fmt.Fprintf(&sb, "- %s\n", formatDiagnostic(c.st.rootDir, d))
+		}
+		sb.WriteString("\nRun `/fix` to send these issues to the assistant.")
+		return tui.CommandResult{Output: sb.String()}
+
+	case "/models":
+		reg, err := config.Load(c.st.rootDir)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		ordered := OrderedModelsForSetup(reg)
+		if len(ordered) == 0 {
+			return tui.CommandResult{Output: "No models in `./models/`."}
+		}
+		var sb strings.Builder
+		sb.WriteString("| Name | Provider | Model ID | Vision | API Key |\n| --- | --- | --- | --- | --- |\n")
+		for _, m := range ordered {
+			name := m.Name
+			if m.Default {
+				name += " *"
+			}
+			fmt.Fprintf(&sb, "| `%s` | %s | `%s` | %v | `%s` |\n", name, m.Provider, m.EffectiveModelID(), m.Vision, m.MaskedAPIKey())
+		}
+		return tui.CommandResult{Output: sb.String()}
+
+	case "/agents":
+		reg, err := config.Load(c.st.rootDir)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		names := reg.AgentNames()
+		if len(names) == 0 {
+			return tui.CommandResult{Output: "No agents in `./agents/`."}
+		}
+		defName := reg.DefaultAgentName()
+		defModel, hasDefModel := reg.ExplicitDefaultModel()
+		var sb strings.Builder
+		sb.WriteString("| Name | Model | Description |\n| --- | --- | --- |\n")
+		for _, n := range names {
+			ag := reg.Agents[n]
+			name := ag.Name
+			if ag.Name == defName {
+				name += " *"
+			}
+			ms := ag.Model
+			if ms == "" {
+				if hasDefModel {
+					ms = defModel.Name + " (default)"
+				} else {
+					ms = "*(missing default model)*"
+				}
+			}
+			fmt.Fprintf(&sb, "| `%s` | %s | %s |\n", name, ms, ag.Description)
+		}
+		return tui.CommandResult{Output: sb.String()}
+
+	case "/skills":
+		reg, err := config.Load(c.st.rootDir)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		names := reg.SkillNames()
+		if len(names) == 0 {
+			return tui.CommandResult{Output: "No skills in `./skills/`."}
+		}
+		var sb strings.Builder
+		sb.WriteString("| Name | Files | Description |\n| --- | --- | --- |\n")
+		for _, n := range names {
+			sk := reg.Skills[n]
+			fmt.Fprintf(&sb, "| `%s` | %d | %s |\n", sk.Name, len(sk.Files), sk.Description)
+		}
+		return tui.CommandResult{Output: sb.String()}
+
+	case "/clear":
+		c.st.history = nil
+		return tui.CommandResult{
+			ClearHistory: true,
+			Output:       "Cleared setup conversation history.",
+		}
+
+	case "/usage":
+		u := c.st.usage
+		return tui.CommandResult{
+			Output: fmt.Sprintf("Setup session usage: **in**=%d · **out**=%d · **thinking**=%d · **cache_read**=%d · **cache_write**=%d",
+				u.InputTokens, u.OutputTokens, u.ThinkingTokens, u.CacheReadTokens, u.CacheWriteTokens),
+		}
+
+	default:
+		return tui.CommandResult{Output: fmt.Sprintf("Unknown command %q (type `/help`)", cmd), IsError: true}
+	}
+}
+
+func (c *setupTUIController) RunTurn(ctx context.Context, text string, obs agent.Observer, approver tools.Approver) error {
+	c.st.mu.Lock()
+	c.st.refreshActiveModel()
+	req := agent.EphemeralTurnRequest{
+		User:                 "setup",
+		WorkDir:              c.st.rootDir,
+		Agent:                c.st.setupAgent,
+		Model:                c.st.model,
+		SystemPromptOverride: c.st.systemPrompt,
+		History:              append([]llm.Message(nil), c.st.history...),
+		UserParts:            []llm.ContentPart{llm.TextPart(text)},
+	}
+	runner := &agent.Runner{
+		Registry:     c.st.setupReg,
+		Tools:        c.st.setupTools,
+		HTTPClient:   c.st.opts.HTTPClient,
+		Approver:     approver,
+		ApprovalMode: c.st.opts.ApprovalMode,
+		Observer:     obs,
+	}
+	c.st.mu.Unlock()
+
+	res, err := runner.RunEphemeralTurn(ctx, req)
+	if err != nil {
+		return err
+	}
+
+	c.st.mu.Lock()
+	c.st.history = res.Messages
+	c.st.usage.Add(res.Usage)
+	c.st.mu.Unlock()
+	return nil
 }
