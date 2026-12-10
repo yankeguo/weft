@@ -64,7 +64,7 @@ When your agent needs a rich ("fat") runtime environment—such as `python3`, `n
 FROM ghcr.io/yankeguo/weft:latest AS weft
 
 # Start from any fat base image containing the tools your agent needs
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates git curl jq python3 \

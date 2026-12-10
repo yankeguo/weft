@@ -74,8 +74,8 @@ Dockerfile
 FROM ghcr.io/yankeguo/weft:latest AS weft
 
 # Choose any base image containing the runtime tools your agents need
-# (e.g. ubuntu:24.04, debian:bookworm-slim, python:3.12-slim, node:22-slim).
-FROM ubuntu:24.04
+# (e.g. ubuntu:26.04, debian:trixie-slim, python:3.15-slim, node:26-slim).
+FROM ubuntu:26.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

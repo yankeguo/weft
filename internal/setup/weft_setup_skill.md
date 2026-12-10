@@ -144,7 +144,7 @@ Every `weft` root directory follows a strict, container-friendly layout:
 - Typical container layout (multi-stage fat image with `weft` as main process):
   ```dockerfile
   FROM ghcr.io/yankeguo/weft:latest AS weft
-  FROM ubuntu:24.04
+  FROM ubuntu:26.04
   COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft
   WORKDIR /weft
   COPY models/ ./models/

@@ -64,7 +64,7 @@ weft run --user feishu_ou_123 -y "在我的 workspace 里创建 notes.md"
 FROM ghcr.io/yankeguo/weft:latest AS weft
 
 # 选用任意包含所需工具链的 fat 基础镜像（Ubuntu / Debian / Python / Node 等均可）
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates git curl jq python3 \

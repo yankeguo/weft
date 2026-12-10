@@ -71,7 +71,14 @@ func TestBootstrapRoot(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read Dockerfile: %v", err)
 		}
-		for _, want := range []string{"ghcr.io/yankeguo/weft:latest AS weft", "COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft", "COPY mcp_servers/ ./mcp_servers/", `ENTRYPOINT ["/usr/local/bin/weft"]`} {
+		for _, want := range []string{
+			"ghcr.io/yankeguo/weft:latest AS weft",
+			"ubuntu:26.04, debian:trixie-slim, python:3.15-slim, node:26-slim",
+			"FROM ubuntu:26.04",
+			"COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft",
+			"COPY mcp_servers/ ./mcp_servers/",
+			`ENTRYPOINT ["/usr/local/bin/weft"]`,
+		} {
 			if !strings.Contains(string(dockerfileBytes), want) {
 				t.Fatalf("expected Dockerfile to contain %q:\n%s", want, string(dockerfileBytes))
 			}
