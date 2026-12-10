@@ -487,7 +487,14 @@ func (c *wsClient) dispatchCallback(connCtx context.Context, frame wsFrame) {
 	case <-connCtx.Done():
 		return
 	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		<-c.cbSem
+		return
+	}
 	c.cbWG.Add(1)
+	c.mu.Unlock()
 	go func() {
 		defer c.cbWG.Done()
 		defer func() { <-c.cbSem }()

@@ -1081,3 +1081,72 @@ func TestWeComInboundACLPreDownloadDedupMediaAndResponderFallback(t *testing.T) 
 	}
 	_ = drv.Close()
 }
+
+func TestWeComWSDispatchCallbackCloseRace(t *testing.T) {
+	for iter := 0; iter < 25; iter++ {
+		var (
+			active    atomic.Int32
+			recovered atomic.Int32
+			afterDone atomic.Bool
+		)
+		c := newWSClient("wecom-race", "ws://127.0.0.1:0/ws", "b", "s", nil, func(_ context.Context, frame wsFrame) {
+			if afterDone.Load() {
+				t.Errorf("callback executed after Close() returned")
+			}
+			active.Add(1)
+			defer active.Add(-1)
+			if frame.Headers.ReqID == "panic" {
+				panic("simulated callback panic")
+			}
+			time.Sleep(time.Millisecond)
+		})
+		c.SetLogger(func(format string, _ ...any) {
+			if strings.Contains(format, "recovered panic") {
+				recovered.Add(1)
+			}
+		})
+
+		connCtx, cancelConn := context.WithCancel(context.Background())
+		var prodWG sync.WaitGroup
+		for p := 0; p < 16; p++ {
+			prodWG.Add(1)
+			go func(id int) {
+				defer prodWG.Done()
+				for k := 0; k < 10; k++ {
+					reqID := ""
+					if id == 0 && k == 0 {
+						reqID = "panic"
+					}
+					c.dispatchCallback(connCtx, wsFrame{
+						Cmd:     cmdMsgCallback,
+						Headers: wsHeaders{ReqID: reqID},
+					})
+				}
+			}(p)
+		}
+
+		// Close concurrently with callback dispatchers.
+		time.Sleep(time.Millisecond)
+		var closeWG sync.WaitGroup
+		for j := 0; j < 2; j++ {
+			closeWG.Add(1)
+			go func() {
+				defer closeWG.Done()
+				_ = c.Close()
+			}()
+		}
+		closeWG.Wait()
+		afterDone.Store(true)
+		cancelConn()
+		prodWG.Wait()
+
+		if n := active.Load(); n != 0 {
+			t.Fatalf("iter %d: expected 0 active callbacks after Close(), got %d", iter, n)
+		}
+		// Any dispatch after Close() must be silently dropped without panicking or running.
+		c.dispatchCallback(context.Background(), wsFrame{Cmd: cmdMsgCallback})
+		if n := active.Load(); n != 0 {
+			t.Fatalf("iter %d: callback ran after Close()", iter)
+		}
+	}
+}
