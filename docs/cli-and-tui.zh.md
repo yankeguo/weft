@@ -31,7 +31,7 @@
 | `--thinking <effort>` | — | 临时覆盖思考强度（`none\|minimal\|low\|medium\|high\|xhigh\|max`）。 |
 | `--approval <mode>` | `WEFT_APPROVAL` | 有副作用工具审批策略：`ask \| auto \| readonly`。 |
 | `--isolation <mode>` | `WEFT_ISOLATION` | Linux 多 UID 系统级隔离模式：`auto`（默认，Linux UID 0 下自动开启）\| `strict`（不可用时快速失败）\| `off`。（`os.OpenRoot` 工作区监禁与 `bash` 环境变量白名单始终生效。） |
-| — | `WEFT_BASH_ENV_PASS` | 可选，以逗号分隔的额外环境变量名列表，用于显式放行指定宿主机变量进入沙箱 `bash` 子进程。 |
+| — | `WEFT_BASH_ENV_PASS` | 可选，逗号分隔的环境变量名或通配符模式（如 `GITHUB_TOKEN,JIRA_*`），用于显式放行特定外部服务密钥进入用户 `bash` 命令执行环境（优先读进程环境变量，回退读 `./.env`；`WEFT_*` 与沙箱保留变量始终禁止透传），适合 Skill 脚本访问外部服务。 |
 | `-y, --yes` | — | 自动放行所有有副作用工具（等价于 `--approval auto`）。 |
 | `-i, --image <path>` | — | （仅 `weft run`）附加本地图片文件，可重复传入多次。 |
 | `--output <text\|json>` | — | （仅 `weft run`）输出可读文本或 NDJSON 事件流（`thinking_delta`、`text_delta`、`tool_start`、`tool_result`、`subagent_start`、`subagent_end`、`usage`、`turn_end`）。 |

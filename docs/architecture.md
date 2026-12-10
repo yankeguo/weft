@@ -90,7 +90,7 @@ Inject API keys via container environment variables at runtime (process environm
 - Configuration files support `${VAR}`, `${VAR:-default}`, and `${VAR-default}` interpolation (with `$$` escaping a literal `$`).
 - Lookup order is **OS environment variables first**, falling back to `./.env` in the weft root.
 - `./.env` is parsed strictly into an in-memory map for config expansion—it is **never** merged into `os.Environ()`.
-- Sandboxed `bash` tool subprocesses run with a strict **allowlist environment** (`PATH`, per-user `HOME`/`TMPDIR`, locale/proxy/toolchain variables)—API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.), `.env` values, and `WEFT_*` control variables are never inherited (operators can explicitly allow specific variables via `WEFT_BASH_ENV_PASS`).
+- Sandboxed `bash` tool subprocesses run with a strict **allowlist environment** (`PATH`, per-user `HOME`/`TMPDIR`, locale/proxy/toolchain variables)—API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.), `.env` values, and `WEFT_*` control variables are never inherited by default. When skills require external service credentials in `bash`, operators can explicitly allowlist variable names or glob patterns via `WEFT_BASH_ENV_PASS` (e.g. `WEFT_BASH_ENV_PASS=GITHUB_TOKEN,JIRA_*`, resolved from OS env with fallback to `./.env`; `WEFT_*` and reserved sandbox variables are always blocked).
 - `weft check` and `weft setup` warn when model files appear to contain hardcoded secrets (`sk-`, `AIza`, `xai-`, `gsk_`, `ghp_`, `Bearer `) or reference unset environment variables.
 
 ---

@@ -88,15 +88,29 @@ func TestAllocateUIDConcurrencyAndPersistence(t *testing.T) {
 }
 
 func TestBuildBashEnvScrubsSecrets(t *testing.T) {
+	root := t.TempDir()
+	dotEnv := strings.Join([]string{
+		"DEEPSEEK_API_KEY=dotenv-llm-secret",
+		"JIRA_URL=https://jira.example.com",
+		"JIRA_TOKEN=dotenv-jira-token",
+		"GITHUB_TOKEN=dotenv-gh-token",
+		"HOME=/evil/home",
+		"WEFT_INTERNAL=must-not-pass",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(root, ".env"), []byte(dotEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
 	t.Setenv("OPENAI_API_KEY", "sk-openai-secret")
 	t.Setenv("WEFT_APPROVAL", "auto")
 	t.Setenv("SUPER_SECRET_TOKEN", "top-secret")
-	t.Setenv("ALLOWED_EXTRA_VAR", "hello-pass")
-	t.Setenv("WEFT_BASH_ENV_PASS", "ALLOWED_EXTRA_VAR")
+	t.Setenv("GITHUB_TOKEN", "os-gh-token-wins")
+	t.Setenv("WEFT_BASH_ENV_PASS", "GITHUB_TOKEN, JIRA_*, HOME, WEFT_*")
 
 	iso := &UserIsolation{
 		User:    "alice",
+		RootDir: root,
 		WorkDir: "/weft/data/users/alice/workspace",
 		HomeDir: "/weft/data/users/alice/home",
 		TmpDir:  "/weft/data/users/alice/tmp",
@@ -111,11 +125,12 @@ func TestBuildBashEnvScrubsSecrets(t *testing.T) {
 		}
 	}
 
-	for _, forbidden := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "WEFT_APPROVAL", "SUPER_SECRET_TOKEN", "WEFT_BASH_ENV_PASS"} {
+	for _, forbidden := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "WEFT_APPROVAL", "WEFT_INTERNAL", "SUPER_SECRET_TOKEN", "WEFT_BASH_ENV_PASS"} {
 		if _, leaked := envMap[forbidden]; leaked {
 			t.Fatalf("secret/internal env var %s leaked into bash env", forbidden)
 		}
 	}
+	// Reserved sandbox keys cannot be overridden even if listed in WEFT_BASH_ENV_PASS.
 	if envMap["HOME"] != iso.HomeDir {
 		t.Fatalf("HOME = %q, want %q", envMap["HOME"], iso.HomeDir)
 	}
@@ -125,8 +140,24 @@ func TestBuildBashEnvScrubsSecrets(t *testing.T) {
 	if envMap["USER"] != "alice" {
 		t.Fatalf("USER = %q, want alice", envMap["USER"])
 	}
-	if envMap["ALLOWED_EXTRA_VAR"] != "hello-pass" {
-		t.Fatalf("expected WEFT_BASH_ENV_PASS var to pass through, got %q", envMap["ALLOWED_EXTRA_VAR"])
+	// OS env overrides .env for GITHUB_TOKEN.
+	if envMap["GITHUB_TOKEN"] != "os-gh-token-wins" {
+		t.Fatalf("GITHUB_TOKEN = %q, want os-gh-token-wins", envMap["GITHUB_TOKEN"])
+	}
+	// Glob pattern JIRA_* passes matching vars from .env.
+	if envMap["JIRA_URL"] != "https://jira.example.com" || envMap["JIRA_TOKEN"] != "dotenv-jira-token" {
+		t.Fatalf("expected JIRA_* from .env, got url=%q token=%q", envMap["JIRA_URL"], envMap["JIRA_TOKEN"])
+	}
+
+	// Verify WEFT_BASH_ENV_PASS itself can also be configured in .env when unset in OS env.
+	t.Setenv("WEFT_BASH_ENV_PASS", "")
+	_ = os.Unsetenv("WEFT_BASH_ENV_PASS")
+	if err := os.WriteFile(filepath.Join(root, ".env"), []byte(dotEnv+"WEFT_BASH_ENV_PASS=JIRA_*\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec, keys, vals := ResolveBashEnvPass(root)
+	if spec != "JIRA_*" || len(keys) != 2 || vals["JIRA_TOKEN"] != "dotenv-jira-token" {
+		t.Fatalf("unexpected ResolveBashEnvPass from .env: spec=%q keys=%v vals=%v", spec, keys, vals)
 	}
 }
 

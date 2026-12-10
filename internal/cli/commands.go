@@ -88,6 +88,15 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 	fmt.Fprintf(a.Stdout, "Root dir:    %s\n", reg.RootDir)
 	fmt.Fprintf(a.Stdout, "User:        %s (workspace: %s)\n", base.User, filepath.Join(session.UsersRoot(reg.RootDir), base.User, "workspace"))
 	fmt.Fprintf(a.Stdout, "Isolation:   %s\n", formatIsolationStatus(isoStatus))
+	if spec, matchedKeys, _ := sandbox.ResolveBashEnvPass(reg.RootDir); spec != "" {
+		if len(matchedKeys) > 0 {
+			fmt.Fprintf(a.Stdout, "Bash env:    %s=%s (passing %d var(s): %s)\n",
+				sandbox.EnvBashPass, spec, len(matchedKeys), strings.Join(matchedKeys, ", "))
+		} else {
+			fmt.Fprintf(a.Stdout, "Bash env:    %s=%s (0 matching vars currently set)\n",
+				sandbox.EnvBashPass, spec)
+		}
+	}
 	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s)\n", len(reg.Models), len(reg.Agents), len(reg.Skills))
 
 	diags := reg.Validate()

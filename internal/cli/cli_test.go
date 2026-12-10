@@ -195,6 +195,9 @@ func TestCLICheckReportsIsolationAndValidatesMode(t *testing.T) {
 	}
 	_ = os.WriteFile(filepath.Join(root, "models", "m.md"), []byte("---\nprovider: openai\nmodel: gpt-5\ndefault: true\n---\n"), 0o644)
 
+	t.Setenv("JIRA_TOKEN", "super-secret-value-never-print")
+	t.Setenv("WEFT_BASH_ENV_PASS", "JIRA_*")
+
 	var out, errBuf bytes.Buffer
 	app := &App{
 		RootDir: root,
@@ -207,6 +210,12 @@ func TestCLICheckReportsIsolationAndValidatesMode(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Isolation:") {
 		t.Fatalf("expected check output to include Isolation line:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "WEFT_BASH_ENV_PASS=JIRA_*") || !strings.Contains(out.String(), "JIRA_TOKEN") {
+		t.Fatalf("expected check output to report WEFT_BASH_ENV_PASS matched names:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "super-secret-value-never-print") {
+		t.Fatalf("weft check must NEVER print env var values:\n%s", out.String())
 	}
 
 	out.Reset()

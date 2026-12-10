@@ -103,7 +103,8 @@ Every `weft` root directory follows a strict, container-friendly layout:
 ## 5. Secret & Container Best Practices
 
 - Never commit `.env` or `./data/` to Git, and never bake them into Docker images. Keep `.gitignore` covering `.env`, `data/`, `bin/` and `.dockerignore` covering `.git`, `.gitignore`, `.dockerignore`, `.env`, `.env.*`, `data/`, `bin/`, `Dockerfile`.
-- `.env` is read only into weft's isolated config lookup map and is never leaked into `bash` tool subprocesses. Real OS environment variables always take precedence over `.env` (ideal for Docker/Kubernetes).
+- `.env` is read only into weft's isolated config lookup map and is never leaked into `bash` tool subprocesses by default. Real OS environment variables always take precedence over `.env` (ideal for Docker/Kubernetes).
+- If a skill's scripts require specific external service credentials in `bash` (e.g. `GITHUB_TOKEN`, `JIRA_*`), set `WEFT_BASH_ENV_PASS=GITHUB_TOKEN,JIRA_*` (comma-separated names or glob patterns; resolved from OS env with fallback to `./.env`). LLM API keys not listed in `WEFT_BASH_ENV_PASS`, reserved sandbox keys (`HOME`, `TMPDIR`, etc.), and `WEFT_*` control variables are never exposed.
 - Typical container layout (multi-stage fat image with `weft` as main process):
   ```dockerfile
   FROM ghcr.io/yankeguo/weft:latest AS weft

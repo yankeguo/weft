@@ -253,6 +253,13 @@ Common Flags:
       --approval <mode>     Tool approval policy: ask | auto | readonly (env: WEFT_APPROVAL)
       --isolation <mode>    User isolation mode: auto | strict | off (env: WEFT_ISOLATION)
   -y, --yes                 Auto-approve all mutating tool calls
+
+Environment Variables:
+  WEFT_USER                 Default user identity (default: cli)
+  WEFT_APPROVAL             Default tool approval policy (ask | auto | readonly)
+  WEFT_ISOLATION            Linux multi-UID isolation mode (auto | strict | off)
+  WEFT_BASH_ENV_PASS        Comma-separated env var names or glob patterns (e.g. GITHUB_TOKEN,JIRA_*)
+                            explicitly passed to user bash commands (OS env > ./.env)
 `, a.version())
 }
 

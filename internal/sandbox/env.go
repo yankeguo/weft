@@ -2,12 +2,23 @@ package sandbox
 
 import (
 	"os"
+	"path"
+	"path/filepath"
+	"slices"
 	"strings"
+
+	"github.com/yankeguo/weft/internal/dotenv"
 )
+
+// EnvBashPass is the WEFT_* configuration environment variable listing
+// comma-separated variable names or glob patterns (e.g. "GITHUB_TOKEN,JIRA_*")
+// allowed to be passed into user-level sandboxed bash command executions.
+const EnvBashPass = "WEFT_BASH_ENV_PASS"
 
 // defaultBashEnvPass lists non-secret runtime environment variables safe to
 // inherit into sandboxed bash subprocesses. API keys, tokens, .env values, and
-// WEFT_* control variables are intentionally never inherited.
+// WEFT_* control variables are intentionally never inherited unless explicitly
+// allowlisted via WEFT_BASH_ENV_PASS.
 var defaultBashEnvPass = []string{
 	"LANG",
 	"LC_ALL",
@@ -31,14 +42,111 @@ var defaultBashEnvPass = []string{
 	"PYTHONPATH",
 }
 
+// reservedSandboxEnvKeys are always managed by weft's sandbox and cannot be
+// overridden through WEFT_BASH_ENV_PASS.
+var reservedSandboxEnvKeys = map[string]bool{
+	"PATH":            true,
+	"HOME":            true,
+	"PWD":             true,
+	"SHELL":           true,
+	"USER":            true,
+	"LOGNAME":         true,
+	"TMPDIR":          true,
+	"TEMP":            true,
+	"TMP":             true,
+	"XDG_CACHE_HOME":  true,
+	"XDG_CONFIG_HOME": true,
+	"XDG_DATA_HOME":   true,
+}
+
 const defaultSafePath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-// BuildBashEnv builds a clean, allowlist-based environment for a sandboxed bash
-// subprocess so host/container secrets (such as *_API_KEY or WEFT_*) are never
-// leaked into child processes.
+// ResolveBashEnvPass evaluates WEFT_BASH_ENV_PASS (OS env taking precedence over
+// <rootDir>/.env) and returns the raw allowlist spec, sorted matched variable
+// names, and their resolved values (OS env taking precedence over .env).
 //
-// Operators who explicitly need additional variables exposed to bash may list
-// their names in WEFT_BASH_ENV_PASS (comma-separated).
+// Each comma-separated entry supports exact names (e.g. "GITHUB_TOKEN") or
+// shell-style glob patterns (e.g. "JIRA_*", "MY_SVC_*"). Reserved sandbox keys
+// and WEFT_* control variables are never passed through.
+func ResolveBashEnvPass(rootDir string) (spec string, keys []string, values map[string]string) {
+	var dotEnv map[string]string
+	if strings.TrimSpace(rootDir) != "" {
+		if loaded, err := dotenv.LoadFile(filepath.Join(rootDir, ".env")); err == nil {
+			dotEnv = loaded
+		}
+	}
+
+	if v, ok := os.LookupEnv(EnvBashPass); ok {
+		spec = strings.TrimSpace(v)
+	} else if dotEnv != nil {
+		spec = strings.TrimSpace(dotEnv[EnvBashPass])
+	}
+	if spec == "" {
+		return "", nil, nil
+	}
+
+	var patterns []string
+	for _, item := range strings.Split(spec, ",") {
+		if pat := strings.TrimSpace(item); pat != "" {
+			patterns = append(patterns, pat)
+		}
+	}
+	if len(patterns) == 0 {
+		return "", nil, nil
+	}
+
+	// Build candidate pool with OS environment taking precedence over .env.
+	candidates := make(map[string]string, len(dotEnv)+16)
+	for k, v := range dotEnv {
+		if isPassableCandidate(k) {
+			candidates[k] = v
+		}
+	}
+	for _, entry := range os.Environ() {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || !isPassableCandidate(k) {
+			continue
+		}
+		candidates[k] = v
+	}
+
+	values = make(map[string]string)
+	for k, v := range candidates {
+		if matchesAnyPattern(patterns, k) {
+			values[k] = v
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	return spec, keys, values
+}
+
+func isPassableCandidate(key string) bool {
+	if key == "" || reservedSandboxEnvKeys[key] || strings.HasPrefix(key, "WEFT_") {
+		return false
+	}
+	return true
+}
+
+func matchesAnyPattern(patterns []string, key string) bool {
+	for _, pat := range patterns {
+		if pat == key {
+			return true
+		}
+		if matched, err := path.Match(pat, key); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildBashEnv builds a clean, allowlist-based environment for a sandboxed bash
+// subprocess so host/container secrets (such as LLM *_API_KEY or WEFT_*) are
+// never leaked by default into child processes.
+//
+// Operators who need specific service credentials exposed to skill scripts or
+// user commands can list variable names or glob patterns in WEFT_BASH_ENV_PASS
+// (e.g. "GITHUB_TOKEN,JIRA_*"), sourced from OS env with fallback to <root>/.env.
 func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 	pathVal := os.Getenv("PATH")
 	if strings.TrimSpace(pathVal) == "" {
@@ -47,30 +155,22 @@ func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 
 	homeDir := workDir
 	tmpDir := ""
+	rootDir := ""
 	userName := "weft"
 	if iso != nil {
 		if iso.HomeDir != "" {
 			homeDir = iso.HomeDir
 		}
 		tmpDir = iso.TmpDir
+		rootDir = iso.RootDir
 		if iso.User != "" {
 			userName = iso.User
 		}
 	}
 
-	seen := map[string]bool{
-		"PATH":            true,
-		"HOME":            true,
-		"PWD":             true,
-		"SHELL":           true,
-		"USER":            true,
-		"LOGNAME":         true,
-		"TMPDIR":          true,
-		"TEMP":            true,
-		"TMP":             true,
-		"XDG_CACHE_HOME":  true,
-		"XDG_CONFIG_HOME": true,
-		"XDG_DATA_HOME":   true,
+	seen := make(map[string]bool, len(reservedSandboxEnvKeys)+len(defaultBashEnvPass))
+	for k := range reservedSandboxEnvKeys {
+		seen[k] = true
 	}
 
 	env := []string{
@@ -106,17 +206,13 @@ func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 		}
 	}
 
-	if extra := strings.TrimSpace(os.Getenv("WEFT_BASH_ENV_PASS")); extra != "" {
-		for _, item := range strings.Split(extra, ",") {
-			key := strings.TrimSpace(item)
-			if key == "" || seen[key] {
-				continue
-			}
-			if val, ok := os.LookupEnv(key); ok {
-				env = append(env, key+"="+val)
-				seen[key] = true
-			}
+	_, extraKeys, extraVals := ResolveBashEnvPass(rootDir)
+	for _, key := range extraKeys {
+		if seen[key] {
+			continue
 		}
+		env = append(env, key+"="+extraVals[key])
+		seen[key] = true
 	}
 
 	return env

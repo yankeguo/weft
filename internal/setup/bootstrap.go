@@ -103,6 +103,10 @@ VOLUME ["/weft/data"]
 # uncomment to enforce fail-fast strict isolation in production:
 # ENV WEFT_ISOLATION=strict
 
+# Explicitly allow specific service env vars (exact names or globs) into user bash commands
+# for skills that need external API credentials (LLM keys & WEFT_* remain blocked):
+# ENV WEFT_BASH_ENV_PASS=GITHUB_TOKEN,JIRA_*
+
 ENTRYPOINT ["/usr/local/bin/weft"]
 `,
 	},

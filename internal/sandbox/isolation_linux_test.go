@@ -71,9 +71,11 @@ func TestLinuxMultiUIDAdversarialIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Inject a real secret into the parent weft process environment to verify bash scrubbing.
+	// Inject both LLM secrets (must be scrubbed) and skill service credentials (allowlisted via WEFT_BASH_ENV_PASS).
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-env-secret")
 	t.Setenv("OPENAI_API_KEY", "sk-openai-env-secret")
+	t.Setenv("SKILL_SVC_TOKEN", "svc-token-ok-99")
+	t.Setenv("WEFT_BASH_ENV_PASS", "SKILL_SVC_*")
 
 	// Resolve and isolate Alice and Bob in strict mode.
 	aliceCtx, err := session.ResolveUserContext(rootDir, "alice")
@@ -199,15 +201,18 @@ func TestLinuxMultiUIDAdversarialIsolation(t *testing.T) {
 		}
 	}
 
-	// 4. Verify container secret env vars are scrubbed from bash env.
+	// 4. Verify container secret env vars are scrubbed while WEFT_BASH_ENV_PASS skill vars pass through.
 	envRes := runBash(aliceEctx, "env")
 	if envRes.IsError {
 		t.Fatalf("env failed: %s", envRes.Parts[0].Text)
 	}
-	for _, secret := range []string{"sk-ant-env-secret", "sk-openai-env-secret", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"} {
+	for _, secret := range []string{"sk-ant-env-secret", "sk-openai-env-secret", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "WEFT_BASH_ENV_PASS"} {
 		if strings.Contains(envRes.Parts[0].Text, secret) {
 			t.Fatalf("SECURITY BREACH: bash env leaked %q:\n%s", secret, envRes.Parts[0].Text)
 		}
+	}
+	if !strings.Contains(envRes.Parts[0].Text, "SKILL_SVC_TOKEN=svc-token-ok-99") {
+		t.Fatalf("expected allowlisted SKILL_SVC_TOKEN in user bash env:\n%s", envRes.Parts[0].Text)
 	}
 
 	// 5. Verify Alice CAN read and execute her permitted skill script.

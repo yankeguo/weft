@@ -90,7 +90,7 @@ ENTRYPOINT ["/usr/local/bin/weft"]
 - 配置文件支持 `${VAR}`、`${VAR:-default}` 与 `${VAR-default}` 变量插值（`$$` 转义为字面量 `$`）。
 - 查找优先级：**进程环境变量优先**，缺失时回退至根目录 `./.env`。
 - `./.env` 仅解析进独立的内存映射表用于配置渲染，**不会**写入 `os.Environ()`。
-- 用户会话中的 `bash` 工具默认采用**环境变量白名单**运行（仅保留 `PATH`、独立 `HOME`/`TMPDIR` 与常规语言/代理/工具链变量），容器传入的 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 等密钥、`.env` 内容及 `WEFT_*` 变量**绝不会**被子进程继承（如需显式放行特定自定义变量，可通过 `WEFT_BASH_ENV_PASS` 逗号列表指定）。
+- 用户会话中的 `bash` 工具默认采用**环境变量白名单**运行（仅保留 `PATH`、独立 `HOME`/`TMPDIR` 与常规语言/代理/工具链变量），容器传入的 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 等密钥、`.env` 内容及 `WEFT_*` 变量默认**绝不会**被子进程继承。若某些 Skill 脚本需要在 `bash` 中访问外部服务密钥，可通过 `WEFT_BASH_ENV_PASS` 显式配置逗号分隔的变量名或通配符模式（如 `WEFT_BASH_ENV_PASS=GITHUB_TOKEN,JIRA_*`，按「进程环境变量优先、回退 `./.env`」解析；`WEFT_*` 控制变量与沙箱保留变量始终禁止覆盖/透传）。
 - `weft check` 与 `weft setup` 会自动检测疑似硬编码密钥（`sk-`、`AIza`、`xai-`、`gsk_`、`ghp_`、`Bearer `）以及未设置的环境变量并给出警告。
 
 ---
