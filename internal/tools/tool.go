@@ -126,6 +126,19 @@ func NewRegistry() *Registry {
 	}
 }
 
+// Clone returns a shallow copy of r so per-turn dynamic tools (such as MCP tools)
+// can be registered without mutating a shared base registry.
+func (r *Registry) Clone() *Registry {
+	cp := &Registry{
+		order: slices.Clone(r.order),
+		tools: make(map[string]Tool, len(r.tools)),
+	}
+	for k, v := range r.tools {
+		cp.tools[k] = v
+	}
+	return cp
+}
+
 // DefaultRegistry creates a registry with all built-in weft tools registered.
 func DefaultRegistry() *Registry {
 	r := NewRegistry()

@@ -6,17 +6,18 @@
 
 ## 1. CLI 子命令
 
-所有命令均在 weft 根目录（包含 `./models`、`./agents` 或 `./skills`）下执行。
+所有命令均在 weft 根目录（包含 `./models`、`./agents`、`./skills` 或 `./mcp_servers`）下执行。
 
 | 命令 | 说明 |
 | --- | --- |
 | `weft [chat] [flags]` | 启动交互式会话（TTY 下为全屏 TUI，管道下自动降级为行交互 REPL）。 |
 | `weft run [flags] [prompt]` | 单次非交互执行（支持 stdin 管道、`--image` 图片输入与 `--output json`）。 |
 | `weft setup` | 在当前目录初始化并进入引导式交互配置模式（不接受命令行参数）。 |
-| `weft check`（别名 `doctor`） | 校验 `./models`、`./agents`、`./skills` 及环境变量引用。 |
+| `weft check`（别名 `doctor`） | 校验 `./models`、`./agents`、`./skills`、`./mcp_servers` 及环境变量引用。 |
 | `weft models [show <name>]` | 列出所有模型（`*` 标记默认模型）或查看单个模型详情。 |
 | `weft agents [show <name>]` | 列出所有 Agent（`*` 标记默认 Agent）或查看单个 Agent 详情。 |
 | `weft skills [show <name>]` | 列出所有 Skill 或查看指定 Skill 的正文与伴随文件。 |
+| `weft mcp [list\|show <name>\|tools <name>]` | 列出 `./mcp_servers/` 中的 MCP 服务器、查看详情（自动脱敏密钥），或实时握手并列出发现的远端工具（`test` 为 `tools` 别名）。 |
 | `weft sessions [list\|show <id>\|delete <id>]` | 管理 `./data/users/<user>/sessions/` 下的持久化会话（`--all-users` 查看全部用户；`rm` 为 `delete` 别名）。 |
 | `weft version` / `-v` / `--version` | 打印 `weft` 版本号。 |
 | `weft help` / `-h` / `--help` | 打印帮助信息（任意子命令后加 `--help` 可查看对应说明）。 |
@@ -97,8 +98,9 @@ weft sessions --all-users
 | `/thinking [effort]` | 查看或动态调整思考强度（`none\|minimal\|low\|medium\|high\|xhigh\|max`）。 |
 | `/skills` | 列出当前 Agent 可用的全部 Skill。 |
 | `/skill <name> [prompt]` | 加载指定 Skill，并可选立即附带提示词发起回合。 |
+| `/mcp` | 列出已配置的 MCP 服务器及其在当前 Agent 下的启用状态。 |
 | `/image <path> [prompt]` | 附加本地图片（附带提示词则立即发送，否则暂存供下一条消息携带）。 |
-| `/reload` | 从启动根目录热重载 `./models`、`./agents`、`./skills` 与 `./.env`。 |
+| `/reload` | 从启动根目录热重载 `./models`、`./agents`、`./skills`、`./mcp_servers` 与 `./.env`。 |
 | `/user` | 查看根目录、当前用户、工作区路径、会话目录与图片资产数。 |
 | `/sessions` | 列出当前用户已保存的会话。 |
 | `/resume <id\|last>` | 恢复并切换至已有会话（同步还原历史记录与绑定 Agent）。 |
@@ -113,10 +115,11 @@ weft sessions --all-users
 | 命令 | 说明 |
 | --- | --- |
 | `/fix [note]` | 将当前 `weft check` 发现的全部问题（可附带补充要求）注入对话上下文，交由助手协助修复。 |
-| `/check` | 重新校验 `./models`、`./agents`、`./skills` 与环境变量（在 TUI 中渲染结构化诊断卡片）。 |
+| `/check` | 重新校验 `./models`、`./agents`、`./skills`、`./mcp_servers` 与环境变量（在 TUI 中渲染结构化诊断卡片）。 |
 | `/models` | 列出 `./models/` 中已配置的模型（默认模型置顶）。 |
 | `/agents` | 列出 `./agents/` 中已配置的 Agent。 |
 | `/skills` | 列出 `./skills/` 中已配置的 Skill。 |
+| `/mcp` | 列出 `./mcp_servers/` 中已配置的 MCP 服务器。 |
 | `/clear` | 清空当前 Setup 内存对话历史。 |
 | `/usage` | 查看本次 Setup 会话的累计 Token 用量。 |
 | `/help` | 查看 Setup 命令与快捷键。 |
@@ -128,7 +131,7 @@ weft sessions --all-users
 
 在空目录或已有 weft 根目录直接执行 `weft setup`，会依次完成以下 4 个阶段：
 
-1. **目录引导初始化**：确保 `./models/`、`./agents/`、`./skills/` 存在；当三者均为空时，自动生成 `.gitignore`、`.dockerignore`（忽略 `.git`、`.gitignore`、`.env`、`data/` 等）、multi-stage `Dockerfile` 示例与默认 `./agents/default.md`（保留 `./models/` 为空交由向导配置，且绝不覆盖已有文件）。
+1. **目录引导初始化**：确保 `./models/`、`./agents/`、`./skills/`、`./mcp_servers/` 存在；当四者均为空时，自动生成 `.gitignore`、`.dockerignore`（忽略 `.git`、`.gitignore`、`.env`、`data/` 等）、multi-stage `Dockerfile` 示例与默认 `./agents/default.md`（保留 `./models/`、`./skills/`、`./mcp_servers/` 为空，且绝不覆盖已有文件）。
 2. **统一模型选择器与 `models.dev` 向导**：
    - 列出已有模型并将 `default: true` 模型置顶（缺失密钥的模型会标注 `⚠ unset key`），底部常驻 `+ Configure a new model (models.dev wizard)` 入口。
    - 进入向导后实时拉取 `models.dev` 模型目录（拉取失败时自动降级为构建期内嵌的离线快照；若未内嵌则降级为 Custom / Manual 手动配置），支持模糊检索服务商与模型、调整协议/URL/默认标记/视觉/思考强度、录入可选 API Key（以 `0600` 权限原子写入 `./.env`，绝不写入 `.md`），并在保存前实时预览生成的 Markdown 文件。

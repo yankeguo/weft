@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
+	"github.com/yankeguo/weft/internal/mcp"
 	"github.com/yankeguo/weft/internal/sandbox"
 	"github.com/yankeguo/weft/internal/session"
 	"github.com/yankeguo/weft/internal/setup"
@@ -58,7 +60,7 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 	fs.SetOutput(a.Stderr)
 	base.bindBase(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(a.Stderr, "Usage: weft check [flags]\n\nValidate ./models, ./agents, ./skills, and environment variable references.")
+		fmt.Fprintln(a.Stderr, "Usage: weft check [flags]\n\nValidate ./models, ./agents, ./skills, ./mcp_servers, and environment variable references.")
 		fs.PrintDefaults()
 	}
 	if err := parseFlags(fs, args); err != nil {
@@ -97,7 +99,7 @@ func (a *App) cmdCheck(base commonFlags, args []string) error {
 				sandbox.EnvBashPass, spec)
 		}
 	}
-	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s)\n", len(reg.Models), len(reg.Agents), len(reg.Skills))
+	fmt.Fprintf(a.Stdout, "Discovered:  %d model(s), %d agent(s), %d skill(s), %d mcp server(s)\n", len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers))
 
 	diags := reg.Validate()
 	if len(diags) == 0 {
@@ -242,6 +244,7 @@ func (a *App) cmdAgents(base commonFlags, args []string) error {
 		fmt.Fprintf(a.Stdout, "Max Turns:   %d\n", ag.EffectiveMaxTurns())
 		fmt.Fprintf(a.Stdout, "Tools:       %v (disallowed: %v)\n", ag.Tools, ag.DisallowedTools)
 		fmt.Fprintf(a.Stdout, "Skills:      %v\n", ag.Skills)
+		fmt.Fprintf(a.Stdout, "MCP Servers: %s\n", formatMCPServersField(ag.MCPServers))
 		fmt.Fprintf(a.Stdout, "Subagents:   %v\n", ag.Subagents)
 		if ag.SystemPrompt != "" {
 			fmt.Fprintf(a.Stdout, "\nPrompt:\n%s\n", ag.SystemPrompt)
@@ -333,6 +336,226 @@ func (a *App) cmdSkills(base commonFlags, args []string) error {
 	}
 	a.renderCLITable([]string{"NAME", "FILES", "DESCRIPTION", "DIR"}, rows)
 	return nil
+}
+
+func (a *App) cmdMCP(ctx context.Context, base commonFlags, args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	base.bindBase(fs)
+	fs.Usage = func() {
+		fmt.Fprintln(a.Stderr, "Usage: weft mcp [flags] [list | show <name> | tools <name>]\n\nList configured MCP servers in ./mcp_servers/, inspect a server definition, or connect and list its remote tools.")
+		fs.PrintDefaults()
+	}
+	if err := parseFlags(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	reg, err := a.loadRootConfig()
+	if err != nil {
+		return err
+	}
+
+	action := "list"
+	if fs.NArg() > 0 {
+		action = fs.Arg(0)
+	}
+
+	switch action {
+	case "list":
+		names := reg.MCPServerNames()
+		if len(names) == 0 {
+			fmt.Fprintln(a.Stdout, "No MCP servers found in ./mcp_servers/. Add ./mcp_servers/<name>.md to configure one.")
+			return nil
+		}
+		rows := make([][]string, 0, len(names))
+		for _, n := range names {
+			srv := reg.MCPServers[n]
+			rows = append(rows, []string{
+				srv.Name,
+				srv.Transport,
+				fmt.Sprintf("%v", srv.Enabled),
+				srv.EffectiveApproval(),
+				srv.TargetSummary(),
+				config.RelDisplayPath(reg.RootDir, srv.SourcePath),
+			})
+		}
+		a.renderCLITable([]string{"NAME", "TRANSPORT", "ENABLED", "APPROVAL", "TARGET", "SOURCE"}, rows)
+		return nil
+
+	case "show":
+		if fs.NArg() < 2 {
+			return errors.New("usage: weft mcp show <name>")
+		}
+		srv, ok := reg.MCPServers[fs.Arg(1)]
+		if !ok {
+			return fmt.Errorf("mcp server %q not found", fs.Arg(1))
+		}
+		a.printMCPServerDetail(srv)
+		return nil
+
+	case "tools", "test", "inspect":
+		if fs.NArg() < 2 {
+			return fmt.Errorf("usage: weft mcp %s <name>", action)
+		}
+		srv, ok := reg.MCPServers[fs.Arg(1)]
+		if !ok {
+			return fmt.Errorf("mcp server %q not found", fs.Arg(1))
+		}
+		uctx, err := session.ResolveUserContext(reg.RootDir, base.User)
+		if err != nil {
+			return err
+		}
+		isoMode, err := base.effectiveIsolation()
+		if err != nil {
+			return err
+		}
+		iso, err := sandbox.PrepareUser(reg.RootDir, uctx, isoMode)
+		if err != nil {
+			return err
+		}
+
+		runCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stopSig()
+
+		client, err := mcp.ConnectOne(runCtx, srv, mcp.ConnectOptions{
+			HTTPClient: a.HTTPClient,
+			Isolation:  iso,
+			WorkDir:    uctx.WorkspaceDir,
+			ClientName: "weft",
+			ClientVer:  a.version(),
+		})
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+
+		initRes := client.InitResult()
+		fmt.Fprintf(a.Stdout, "Server:       %s (%s)\n", srv.Name, srv.Transport)
+		if initRes.ServerInfo.Name != "" {
+			fmt.Fprintf(a.Stdout, "Server Info:  %s %s\n", initRes.ServerInfo.Name, initRes.ServerInfo.Version)
+		}
+		if initRes.ProtocolVersion != "" {
+			fmt.Fprintf(a.Stdout, "Protocol:     %s\n", initRes.ProtocolVersion)
+		}
+		if initRes.Instructions != "" {
+			fmt.Fprintf(a.Stdout, "Instructions: %s\n", initRes.Instructions)
+		}
+
+		toolSpecs := client.Tools()
+		if len(toolSpecs) == 0 {
+			fmt.Fprintln(a.Stdout, "No tools exposed by this MCP server (after applying tool filters).")
+			return nil
+		}
+		rows := make([][]string, 0, len(toolSpecs))
+		for _, spec := range toolSpecs {
+			rt := mcp.NewRemoteTool(client, spec)
+			desc := strings.ReplaceAll(strings.TrimSpace(spec.Description), "\n", " ")
+			if len(desc) > 80 {
+				desc = desc[:77] + "..."
+			}
+			rows = append(rows, []string{
+				rt.Name(),
+				spec.Name,
+				fmt.Sprintf("%v", rt.Mutating()),
+				desc,
+			})
+		}
+		fmt.Fprintln(a.Stdout)
+		a.renderCLITable([]string{"EXPOSED NAME", "REMOTE NAME", "MUTATING", "DESCRIPTION"}, rows)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown mcp action %q (expected list|show|tools)", action)
+	}
+}
+
+func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
+	fmt.Fprintf(a.Stdout, "Name:        %s\n", srv.Name)
+	fmt.Fprintf(a.Stdout, "Enabled:     %v\n", srv.Enabled)
+	fmt.Fprintf(a.Stdout, "Transport:   %s\n", srv.Transport)
+	fmt.Fprintf(a.Stdout, "Source:      %s\n", srv.SourcePath)
+	if srv.Description != "" {
+		fmt.Fprintf(a.Stdout, "Description: %s\n", srv.Description)
+	}
+	fmt.Fprintf(a.Stdout, "Approval:    %s\n", srv.EffectiveApproval())
+	fmt.Fprintf(a.Stdout, "Timeout:     %s\n", srv.EffectiveTimeout())
+	switch srv.Transport {
+	case config.MCPTransportStdio:
+		fmt.Fprintf(a.Stdout, "Command:     %s\n", srv.Command)
+		if len(srv.Args) > 0 {
+			fmt.Fprintf(a.Stdout, "Args:        %v\n", srv.Args)
+		}
+		if srv.WorkDir != "" {
+			fmt.Fprintf(a.Stdout, "WorkDir:     %s\n", srv.WorkDir)
+		}
+		if len(srv.Env) > 0 {
+			keys := make([]string, 0, len(srv.Env))
+			for k := range srv.Env {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			fmt.Fprintln(a.Stdout, "Env:")
+			for _, k := range keys {
+				fmt.Fprintf(a.Stdout, "  %s = %s\n", k, maskSensitiveKV(k, srv.RawEnv[k], srv.Env[k]))
+			}
+		}
+	default:
+		fmt.Fprintf(a.Stdout, "URL:         %s\n", srv.URL)
+		if len(srv.Headers) > 0 {
+			keys := make([]string, 0, len(srv.Headers))
+			for k := range srv.Headers {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			fmt.Fprintln(a.Stdout, "Headers:")
+			for _, k := range keys {
+				fmt.Fprintf(a.Stdout, "  %s: %s\n", k, maskSensitiveKV(k, srv.RawHeaders[k], srv.Headers[k]))
+			}
+		}
+	}
+	if len(srv.Tools) > 0 || len(srv.DisallowedTools) > 0 {
+		fmt.Fprintf(a.Stdout, "Tools:       %v (disallowed: %v)\n", srv.Tools, srv.DisallowedTools)
+	}
+	if len(srv.MissingEnvVars) > 0 {
+		fmt.Fprintf(a.Stdout, "Missing Env: %s\n", strings.Join(srv.MissingEnvVars, ", "))
+	}
+	if srv.Instructions != "" {
+		fmt.Fprintf(a.Stdout, "\nInstructions:\n%s\n", srv.Instructions)
+	}
+}
+
+func formatMCPServersField(list []string) string {
+	if list == nil {
+		return "(all enabled)"
+	}
+	if len(list) == 0 {
+		return "(none)"
+	}
+	return fmt.Sprintf("%v", list)
+}
+
+func maskSensitiveKV(key, raw, expanded string) string {
+	if strings.Contains(raw, "${") {
+		if expanded == "" {
+			return raw + " (unresolved)"
+		}
+		return raw + " (resolved)"
+	}
+	lowKey := strings.ToLower(key)
+	for _, needle := range []string{"token", "secret", "key", "password", "passwd", "auth", "cookie", "credential"} {
+		if strings.Contains(lowKey, needle) {
+			return "****"
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	for _, prefix := range []string{"sk-", "AIza", "xai-", "gsk_", "ghp_", "Bearer "} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return "****"
+		}
+	}
+	return expanded
 }
 
 func (a *App) cmdSessions(base commonFlags, args []string) error {
@@ -556,6 +779,9 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 		approver = ui.NewTerminalApprover(a.Stdin, a.Stderr)
 	}
 
+	mcpMgr := mcp.NewManager(a.HTTPClient, a.version())
+	defer mcpMgr.Close()
+
 	runner := &agent.Runner{
 		Registry:     reg,
 		Store:        store,
@@ -565,6 +791,7 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 		ApprovalMode: approvalMode,
 		Observer:     obs,
 		Isolation:    iso,
+		MCPManager:   mcpMgr,
 	}
 
 	runCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)

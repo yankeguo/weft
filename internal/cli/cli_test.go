@@ -224,3 +224,199 @@ func TestCLICheckReportsIsolationAndValidatesMode(t *testing.T) {
 		t.Fatalf("expected invalid --isolation mode to return error")
 	}
 }
+
+func TestCLIMCPCommandsAndAgentToolExecution(t *testing.T) {
+	// 1. Mock Streamable HTTP MCP server exposing a read-only `add` tool.
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer mcp-live-secret" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Mcp-Session-Id", "cli-mcp-sess")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-03-26",
+					"serverInfo":      map[string]any{"name": "calc-mcp", "version": "1.0"},
+					"instructions":    "Use add to sum numbers.",
+				},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "add",
+							"description": "Add two integers",
+							"inputSchema": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"a": map[string]any{"type": "integer"},
+									"b": map[string]any{"type": "integer"},
+								},
+								"required": []string{"a", "b"},
+							},
+							"annotations": map[string]any{"readOnlyHint": true},
+						},
+					},
+				},
+			})
+		case "tools/call":
+			var p struct {
+				Arguments map[string]float64 `json:"arguments"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{
+						{"type": "text", "text": fmt.Sprintf("sum=%.0f", p.Arguments["a"]+p.Arguments["b"])},
+					},
+				},
+			})
+		}
+	}))
+	defer mcpSrv.Close()
+
+	// 2. Mock OpenAI LLM that calls mcp__calc__add on turn 1, then replies with the tool output on turn 2.
+	turn := 0
+	var capturedSystem string
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				if s, ok := m.Content.(string); ok {
+					capturedSystem = s
+				}
+			}
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		turn++
+		if turn == 1 {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_mcp_1\",\"type\":\"function\",\"function\":{\"name\":\"mcp__calc__add\",\"arguments\":\"{\\\"a\\\":17,\\\"b\\\":25}\"}}]}}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		// Echo back the tool result from the last message
+		toolOut := ""
+		if n := len(body.Messages); n > 0 {
+			toolOut, _ = body.Messages[n-1].Content.(string)
+		}
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"MCP returned %s\"}}]}\n\n", toolOut)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer llmSrv.Close()
+
+	root := t.TempDir()
+	if _, err := setup.BootstrapRoot(root); err != nil {
+		t.Fatalf("BootstrapRoot: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".env"), []byte("CALC_MCP_TOKEN=mcp-live-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	modelMD := fmt.Sprintf("---\nprovider: openai\nurl: %s\nmodel: mock-gpt\ndefault: true\ntools: true\n---\n", llmSrv.URL)
+	if err := os.WriteFile(filepath.Join(root, "models", "mock.md"), []byte(modelMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mcpMD := fmt.Sprintf(`---
+transport: streamable-http
+description: Calculator MCP
+url: %s/mcp
+headers:
+  Authorization: Bearer ${CALC_MCP_TOKEN}
+---
+Always prefer calc MCP for arithmetic.
+`, mcpSrv.URL)
+	if err := os.WriteFile(filepath.Join(root, "mcp_servers", "calc.md"), []byte(mcpMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runCLI := func(args ...string) (string, string, error) {
+		var out, errBuf bytes.Buffer
+		app := &App{
+			Stdin:      strings.NewReader(""),
+			Stdout:     &out,
+			Stderr:     &errBuf,
+			HTTPClient: mcpSrv.Client(),
+			RootDir:    root,
+			Version:    "test",
+		}
+		err := app.Run(context.Background(), args)
+		return out.String(), errBuf.String(), err
+	}
+
+	// weft check reports 1 mcp server
+	out, _, err := runCLI("check")
+	if err != nil || !strings.Contains(out, "1 mcp server(s)") {
+		t.Fatalf("weft check failed: err=%v\n%s", err, out)
+	}
+
+	// weft mcp list
+	out, _, err = runCLI("mcp")
+	if err != nil || !strings.Contains(out, "calc") || !strings.Contains(out, "streamable-http") {
+		t.Fatalf("weft mcp list failed: err=%v\n%s", err, out)
+	}
+
+	// weft mcp show calc masks resolved secrets
+	out, _, err = runCLI("mcp", "show", "calc")
+	if err != nil {
+		t.Fatalf("weft mcp show failed: %v", err)
+	}
+	if !strings.Contains(out, "${CALC_MCP_TOKEN} (resolved)") || strings.Contains(out, "mcp-live-secret") {
+		t.Fatalf("weft mcp show leaked or missed masked header:\n%s", out)
+	}
+
+	// weft mcp tools calc performs live handshake & lists exposed tool
+	out, _, err = runCLI("mcp", "tools", "calc")
+	if err != nil {
+		t.Fatalf("weft mcp tools failed: %v", err)
+	}
+	if !strings.Contains(out, "mcp__calc__add") || !strings.Contains(out, "calc-mcp 1.0") {
+		t.Fatalf("unexpected weft mcp tools output:\n%s", out)
+	}
+
+	// weft run (readonly mode still allows readOnlyHint=true MCP tool!)
+	out, _, err = runCLI("run", "--output", "json", "What is 17 + 25?")
+	if err != nil {
+		t.Fatalf("weft run with MCP failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "MCP returned sum=42") {
+		t.Fatalf("expected MCP tool result in final output:\n%s", out)
+	}
+	if !strings.Contains(capturedSystem, "<mcp_servers>") || !strings.Contains(capturedSystem, "Always prefer calc MCP") || !strings.Contains(capturedSystem, "Use add to sum numbers.") {
+		t.Fatalf("expected both Markdown and server initialize instructions in system prompt:\n%s", capturedSystem)
+	}
+}

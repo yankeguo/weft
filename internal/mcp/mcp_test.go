@@ -1,0 +1,599 @@
+package mcp
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/llm"
+	"github.com/yankeguo/weft/internal/tools"
+)
+
+// TestHelperStdioMCPServer acts as a real stdio JSON-RPC 2.0 MCP server subprocess
+// when invoked with GO_WANT_MCP_STDIO_HELPER=1 via os.Executable().
+func TestHelperStdioMCPServer(t *testing.T) {
+	if os.Getenv("GO_WANT_MCP_STDIO_HELPER") != "1" {
+		return
+	}
+
+	br := bufio.NewReader(os.Stdin)
+	writeMsg := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = os.Stdout.Write(append(b, '\n'))
+	}
+
+	// Emit a noisy non-JSON banner on stdout to ensure client safely ignores it.
+	_, _ = os.Stdout.WriteString("starting mock stdio mcp server...\n")
+
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			var req struct {
+				JSONRPC string          `json:"jsonrpc"`
+				ID      json.RawMessage `json:"id"`
+				Method  string          `json:"method"`
+				Params  json.RawMessage `json:"params"`
+			}
+			if json.Unmarshal(line, &req) != nil {
+				continue
+			}
+			if len(req.ID) == 0 || string(req.ID) == "null" {
+				// Notification (e.g. notifications/initialized)
+				continue
+			}
+			switch req.Method {
+			case "initialize":
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"protocolVersion": "2025-03-26",
+						"serverInfo":      map[string]any{"name": "mock-stdio-mcp", "version": "1.2.3"},
+						"instructions":    "Use stdio mock tools for tests.",
+					},
+				})
+				// Exercise server-initiated ping handling right after initialize.
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "srv-ping-1",
+					"method":  "ping",
+				})
+			case "tools/list":
+				var params struct {
+					Cursor string `json:"cursor"`
+				}
+				_ = json.Unmarshal(req.Params, &params)
+				if params.Cursor == "" {
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"tools": []map[string]any{
+								{
+									"name":        "echo_env",
+									"description": "Echo input and CUSTOM_MCP_TOKEN",
+									"inputSchema": map[string]any{
+										"type":       "object",
+										"properties": map[string]any{"msg": map[string]any{"type": "string"}},
+									},
+									"annotations": map[string]any{"readOnlyHint": true},
+								},
+								{
+									"name":        "mutate_thing",
+									"description": "Mutating operation",
+									"inputSchema": map[string]any{"type": "object"},
+								},
+							},
+							"nextCursor": "page2",
+						},
+					})
+				} else {
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"tools": []map[string]any{
+								{
+									"name":        "img_and_res",
+									"description": "Returns image and embedded resource",
+									"inputSchema": map[string]any{"type": "object"},
+									"annotations": map[string]any{"readOnlyHint": true},
+								},
+								{
+									"name":        "blocked_tool",
+									"description": "Should be filtered out by disallowed_tools",
+									"inputSchema": map[string]any{"type": "object"},
+								},
+							},
+						},
+					})
+				}
+			case "tools/call":
+				var p struct {
+					Name      string         `json:"name"`
+					Arguments map[string]any `json:"arguments"`
+				}
+				_ = json.Unmarshal(req.Params, &p)
+				switch p.Name {
+				case "echo_env":
+					msg, _ := p.Arguments["msg"].(string)
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"content": []map[string]any{
+								{"type": "text", "text": fmt.Sprintf("msg=%s token=%s", msg, os.Getenv("CUSTOM_MCP_TOKEN"))},
+							},
+						},
+					})
+				case "mutate_thing":
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"content": []map[string]any{{"type": "text", "text": "boom failed"}},
+							"isError": true,
+						},
+					})
+				case "img_and_res":
+					pngBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"content": []map[string]any{
+								{"type": "image", "mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(pngBytes)},
+								{"type": "resource", "resource": map[string]any{"uri": "file:///note.txt", "text": "embedded body"}},
+							},
+						},
+					})
+				default:
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"error":   map[string]any{"code": -32601, "message": "unknown tool"},
+					})
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	os.Exit(0)
+}
+
+func TestStdioTransportEndToEnd(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	cfg := &config.MCPServerConfig{
+		Name:            "local/stdio-srv",
+		Transport:       config.MCPTransportStdio,
+		Enabled:         true,
+		Timeout:         10 * time.Second,
+		Command:         exe,
+		Args:            []string{"-test.run=TestHelperStdioMCPServer"},
+		Env:             map[string]string{"GO_WANT_MCP_STDIO_HELPER": "1", "CUSTOM_MCP_TOKEN": "tok-42"},
+		DisallowedTools: []string{"blocked_*"},
+		Approval:        config.MCPApprovalAsk,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client, err := Connect(ctx, cfg, ConnectOptions{WorkDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Connect(stdio) failed: %v", err)
+	}
+	defer client.Close()
+
+	if got := client.InitResult().ServerInfo.Name; got != "mock-stdio-mcp" {
+		t.Fatalf("ServerInfo.Name = %q, want mock-stdio-mcp", got)
+	}
+	if got := client.InitResult().Instructions; got != "Use stdio mock tools for tests." {
+		t.Fatalf("Instructions = %q", got)
+	}
+
+	// Pagination combined page 1 + page 2 and filtered out blocked_tool -> 3 tools total.
+	specs := client.Tools()
+	if len(specs) != 3 {
+		t.Fatalf("got %d tools (%+v), want 3", len(specs), specs)
+	}
+
+	byRemote := map[string]*RemoteTool{}
+	for _, s := range specs {
+		byRemote[s.Name] = NewRemoteTool(client, s)
+	}
+
+	// readOnlyHint=true under approval=ask -> Mutating() == false; missing hint -> Mutating() == true.
+	if byRemote["echo_env"].Mutating() {
+		t.Fatalf("expected echo_env (readOnlyHint=true) to be non-mutating")
+	}
+	if !byRemote["mutate_thing"].Mutating() {
+		t.Fatalf("expected mutate_thing (no readOnlyHint) to be mutating")
+	}
+	if got := byRemote["echo_env"].Name(); got != "mcp__local_stdio-srv__echo_env" {
+		t.Fatalf("exposed name = %q", got)
+	}
+
+	// Call echo_env and verify env pass-through
+	res, err := byRemote["echo_env"].Execute(ctx, &tools.ExecContext{}, json.RawMessage(`{"msg":"hello"}`))
+	if err != nil || res.IsError {
+		t.Fatalf("echo_env failed: err=%v res=%+v", err, res)
+	}
+	if got := res.Parts[0].Text; got != "msg=hello token=tok-42" {
+		t.Fatalf("echo_env output = %q", got)
+	}
+
+	// Call mutate_thing returning isError=true
+	errRes, err := byRemote["mutate_thing"].Execute(ctx, &tools.ExecContext{}, json.RawMessage(`{}`))
+	if err != nil || !errRes.IsError || !strings.Contains(errRes.Parts[0].Text, "boom failed") {
+		t.Fatalf("mutate_thing expected IsError=true, got err=%v res=%+v", err, errRes)
+	}
+
+	// Call img_and_res with vision=true vs vision=false
+	visRes, err := byRemote["img_and_res"].Execute(ctx, &tools.ExecContext{Model: &config.ModelConfig{Vision: true}}, json.RawMessage(`{}`))
+	if err != nil || len(visRes.Parts) != 2 || visRes.Parts[0].Type != llm.PartImage || !strings.Contains(visRes.Parts[1].Text, "embedded body") {
+		t.Fatalf("vision img_and_res unexpected: err=%v parts=%+v", err, visRes.Parts)
+	}
+	noVisRes, err := byRemote["img_and_res"].Execute(ctx, &tools.ExecContext{Model: &config.ModelConfig{Vision: false}}, json.RawMessage(`{}`))
+	if err != nil || len(noVisRes.Parts) != 2 || noVisRes.Parts[0].Type != llm.PartText {
+		t.Fatalf("non-vision img_and_res should downgrade image to text placeholder: err=%v parts=%+v", err, noVisRes.Parts)
+	}
+}
+
+func TestSSETransportEndToEnd(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		sseEventsCh = make(chan string, 16)
+		sawAuth     bool
+		sawPingAck  atomic.Bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer sse-secret" {
+			mu.Lock()
+			sawAuth = true
+			mu.Unlock()
+		}
+		switch r.URL.Path {
+		case "/sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			flusher, _ := w.(http.Flusher)
+			fmt.Fprint(w, "event: endpoint\ndata: /messages?sessionId=s1\n\n")
+			flusher.Flush()
+
+			for {
+				select {
+				case msg := <-sseEventsCh:
+					fmt.Fprintf(w, "event: message\ndata: %s\n\n", msg)
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		case "/messages":
+			if r.URL.Query().Get("sessionId") != "s1" {
+				http.Error(w, "bad session", http.StatusBadRequest)
+				return
+			}
+			var incoming struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Result json.RawMessage `json:"result"`
+				Params json.RawMessage `json:"params"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			// Check ping response from client
+			if incoming.Method == "" && string(incoming.ID) == `"srv-ping"` {
+				sawPingAck.Store(true)
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			if len(incoming.ID) == 0 || string(incoming.ID) == "null" {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+
+			var resp any
+			switch incoming.Method {
+			case "initialize":
+				resp = map[string]any{
+					"jsonrpc": "2.0",
+					"id":      incoming.ID,
+					"result": map[string]any{
+						"protocolVersion": "2024-11-05",
+						"serverInfo":      map[string]any{"name": "mock-sse-mcp", "version": "0.9"},
+					},
+				}
+				// Also send a server ping over SSE to verify client replies cleanly.
+				pingBytes, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "srv-ping", "method": "ping"})
+				sseEventsCh <- string(pingBytes)
+			case "tools/list":
+				resp = map[string]any{
+					"jsonrpc": "2.0",
+					"id":      incoming.ID,
+					"result": map[string]any{
+						"tools": []map[string]any{
+							{
+								"name":        "sum",
+								"description": "Add two numbers",
+								"inputSchema": map[string]any{
+									"type": "object",
+									"properties": map[string]any{
+										"a": map[string]any{"type": "number"},
+										"b": map[string]any{"type": "number"},
+									},
+								},
+							},
+						},
+					},
+				}
+			case "tools/call":
+				var p struct {
+					Name      string             `json:"name"`
+					Arguments map[string]float64 `json:"arguments"`
+				}
+				_ = json.Unmarshal(incoming.Params, &p)
+				resp = map[string]any{
+					"jsonrpc": "2.0",
+					"id":      incoming.ID,
+					"result": map[string]any{
+						"content": []map[string]any{
+							{"type": "text", "text": fmt.Sprintf("%.0f", p.Arguments["a"]+p.Arguments["b"])},
+						},
+					},
+				}
+			}
+			b, _ := json.Marshal(resp)
+			sseEventsCh <- string(b)
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &config.MCPServerConfig{
+		Name:      "legacy-sse",
+		Transport: config.MCPTransportSSE,
+		Enabled:   true,
+		Timeout:   5 * time.Second,
+		URL:       srv.URL + "/sse",
+		Headers:   map[string]string{"Authorization": "Bearer sse-secret"},
+		Approval:  config.MCPApprovalNever,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := Connect(ctx, cfg, ConnectOptions{HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("Connect(sse) failed: %v", err)
+	}
+	defer client.Close()
+
+	if !sawAuth {
+		t.Fatalf("expected custom Authorization header on SSE requests")
+	}
+	if len(client.Tools()) != 1 || client.Tools()[0].Name != "sum" {
+		t.Fatalf("unexpected SSE tools: %+v", client.Tools())
+	}
+
+	rt := NewRemoteTool(client, client.Tools()[0])
+	if rt.Mutating() {
+		t.Fatalf("approval=never should make RemoteTool.Mutating() == false")
+	}
+	res, err := rt.Execute(ctx, &tools.ExecContext{}, json.RawMessage(`{"a":19,"b":23}`))
+	if err != nil || res.IsError || res.Parts[0].Text != "42" {
+		t.Fatalf("SSE sum failed: err=%v res=%+v", err, res)
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for !sawPingAck.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !sawPingAck.Load() {
+		t.Fatalf("expected SSE client to respond to server-initiated ping")
+	}
+}
+
+func TestResolveSSEEndpointFormats(t *testing.T) {
+	base, _ := url.Parse("https://mcp.example.com/v1/sse")
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"/v1/messages?id=1", "https://mcp.example.com/v1/messages?id=1"},
+		{`"/v1/messages?id=2"`, "https://mcp.example.com/v1/messages?id=2"},
+		{`{"uri":"/v1/messages?id=3"}`, "https://mcp.example.com/v1/messages?id=3"},
+		{"https://other.example.com/post", "https://other.example.com/post"},
+	}
+	for _, tc := range cases {
+		got, err := resolveSSEEndpoint(base, tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("resolveSSEEndpoint(%q) = %q, %v; want %q", tc.raw, got, err, tc.want)
+		}
+	}
+}
+
+func TestStreamableHTTPTransportJSONAndSSE(t *testing.T) {
+	for _, responseMode := range []string{"json", "sse"} {
+		t.Run("mode_"+responseMode, func(t *testing.T) {
+			var (
+				sawSessionOnList atomic.Bool
+				sawProtoOnCall   atomic.Bool
+				sawDelete        atomic.Bool
+			)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Test-Key") != "stream-key" {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				if r.Method == http.MethodDelete {
+					if r.Header.Get("Mcp-Session-Id") == "sess-xyz" {
+						sawDelete.Store(true)
+					}
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+
+				var req struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+					Params json.RawMessage `json:"params"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+
+				if len(req.ID) == 0 || string(req.ID) == "null" {
+					w.WriteHeader(http.StatusAccepted)
+					return
+				}
+
+				var payload any
+				switch req.Method {
+				case "initialize":
+					w.Header().Set("Mcp-Session-Id", "sess-xyz")
+					payload = map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"protocolVersion": "2025-03-26",
+							"serverInfo":      map[string]any{"name": "mock-http-mcp", "version": "2.0"},
+						},
+					}
+				case "tools/list":
+					if r.Header.Get("Mcp-Session-Id") == "sess-xyz" {
+						sawSessionOnList.Store(true)
+					}
+					payload = map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"tools": []map[string]any{
+								{
+									"name":        "greet",
+									"description": "Greet a user",
+									"inputSchema": map[string]any{
+										"type":       "object",
+										"properties": map[string]any{"who": map[string]any{"type": "string"}},
+									},
+									"annotations": map[string]any{"readOnlyHint": true},
+								},
+							},
+						},
+					}
+				case "tools/call":
+					if r.Header.Get("MCP-Protocol-Version") == "2025-03-26" {
+						sawProtoOnCall.Store(true)
+					}
+					var p struct {
+						Arguments map[string]string `json:"arguments"`
+					}
+					_ = json.Unmarshal(req.Params, &p)
+					payload = map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"content": []map[string]any{{"type": "text", "text": "hi " + p.Arguments["who"]}},
+						},
+					}
+				}
+
+				if responseMode == "sse" {
+					w.Header().Set("Content-Type", "text/event-stream")
+					// Emit an unrelated notification first, then the matching response.
+					fmt.Fprint(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n")
+					b, _ := json.Marshal(payload)
+					fmt.Fprintf(w, "event: message\ndata: %s\n\n", string(b))
+					return
+				}
+
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(payload)
+			}))
+			defer srv.Close()
+
+			cfg := &config.MCPServerConfig{
+				Name:      "remote-http",
+				Transport: config.MCPTransportStreamableHTTP,
+				Enabled:   true,
+				Timeout:   5 * time.Second,
+				URL:       srv.URL + "/mcp",
+				Headers:   map[string]string{"X-Test-Key": "stream-key"},
+				Approval:  config.MCPApprovalAlways,
+			}
+
+			mgr := NewManager(srv.Client(), "test")
+			ctx := context.Background()
+
+			// PrepareTools twice -> should reuse cached connection cleanly.
+			tools1, _, err := mgr.PrepareTools(ctx, []*config.MCPServerConfig{cfg}, nil, "alice", t.TempDir())
+			if err != nil {
+				t.Fatalf("PrepareTools failed: %v", err)
+			}
+			if len(tools1) != 1 {
+				t.Fatalf("got %d tools, want 1", len(tools1))
+			}
+			if !tools1[0].Mutating() {
+				t.Fatalf("approval=always must force Mutating() == true even when readOnlyHint=true")
+			}
+
+			res, err := tools1[0].Execute(ctx, &tools.ExecContext{}, json.RawMessage(`{"who":"weft"}`))
+			if err != nil || res.IsError || res.Parts[0].Text != "hi weft" {
+				t.Fatalf("streamable-http greet failed: err=%v res=%+v", err, res)
+			}
+
+			if !sawSessionOnList.Load() {
+				t.Fatalf("expected Mcp-Session-Id header on tools/list")
+			}
+			if !sawProtoOnCall.Load() {
+				t.Fatalf("expected MCP-Protocol-Version header on tools/call")
+			}
+
+			if err := mgr.Close(); err != nil {
+				t.Fatalf("Manager.Close failed: %v", err)
+			}
+			if !sawDelete.Load() {
+				t.Fatalf("expected DELETE session cleanup on Close()")
+			}
+		})
+	}
+}
+
+func TestExposedToolNameSanitizationAndLength(t *testing.T) {
+	if got := ExposedToolName("corp/jira.v2", "issue:create/item"); got != "mcp__corp_jira_v2__issue_create_item" {
+		t.Fatalf("unexpected sanitized name: %q", got)
+	}
+	longA := ExposedToolName("very-long-organization-server-name", "extremely_long_remote_tool_name_version_one_extra")
+	longB := ExposedToolName("very-long-organization-server-name", "extremely_long_remote_tool_name_version_two_extra")
+	if len(longA) != maxExposedToolNameLen || len(longB) != maxExposedToolNameLen {
+		t.Fatalf("expected truncated length %d, got %d and %d", maxExposedToolNameLen, len(longA), len(longB))
+	}
+	if longA == longB {
+		t.Fatalf("expected distinct hashed suffixes for colliding long names: %q", longA)
+	}
+}

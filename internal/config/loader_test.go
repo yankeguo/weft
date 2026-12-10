@@ -192,6 +192,164 @@ subagents:
 	}
 }
 
+func TestLoadMCPServersAndValidation(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("OS_MCP_TOKEN", "from-os-env")
+
+	writeFile(t, filepath.Join(root, ".env"), "DOTENV_MCP_TOKEN=from-dotenv\n")
+	writeFile(t, filepath.Join(root, "models", "m.md"), "---\nprovider: openai\nmodel: gpt-5\ndefault: true\n---\n")
+
+	// Valid stdio, sse, and nested streamable-http (via alias `http`) MCP servers.
+	writeFile(t, filepath.Join(root, "mcp_servers", "local.md"), `---
+transport: stdio
+description: Local stdio tool
+command: python3
+args:
+  - "-m"
+  - "my_server"
+env:
+  API_TOKEN: ${DOTENV_MCP_TOKEN}
+  MISSING_VAR: ${UNSET_STDIO_VAR}
+timeout: 30s
+approval: ask
+tools:
+  - "read_*"
+disallowed_tools:
+  - "read_secret"
+---
+Prefer calling read_summary first.
+`)
+	writeFile(t, filepath.Join(root, "mcp_servers", "legacy.md"), `---
+transport: sse
+url: https://mcp.example.com/sse
+headers:
+  Authorization: Bearer ${OS_MCP_TOKEN}
+enabled: false
+approval: never
+---
+`)
+	writeFile(t, filepath.Join(root, "mcp_servers", "corp", "github.md"), `---
+transport: http
+url: https://api.githubcopilot.com/mcp/
+headers:
+  Authorization: Bearer ${OS_MCP_TOKEN}
+approval: always
+---
+Use for PR lookups.
+`)
+
+	// Agents testing mcp_servers: omitted (nil -> all), [] (none), and explicit list + mcp__* tool glob.
+	writeFile(t, filepath.Join(root, "agents", "all.md"), `---
+default: true
+description: All MCP servers
+tools:
+  - read_file
+  - "mcp__corp_github__*"
+---
+Hi
+`)
+	writeFile(t, filepath.Join(root, "agents", "none.md"), `---
+description: No MCP servers
+mcp_servers: []
+---
+Hi
+`)
+	writeFile(t, filepath.Join(root, "agents", "scoped.md"), `---
+description: Scoped MCP servers
+mcp_servers:
+  - local
+  - ghost-server
+---
+Hi
+`)
+
+	reg, err := Load(root)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	if got := reg.MCPServerNames(); !slices.Equal(got, []string{"corp/github", "legacy", "local"}) {
+		t.Fatalf("MCPServerNames = %v", got)
+	}
+	local := reg.MCPServers["local"]
+	if local.Transport != MCPTransportStdio || !local.Enabled || local.Env["API_TOKEN"] != "from-dotenv" || local.Instructions != "Prefer calling read_summary first." {
+		t.Fatalf("unexpected local mcp server: %+v", local)
+	}
+	if !local.AllowsTool("read_file") || local.AllowsTool("read_secret") || local.AllowsTool("write_file") {
+		t.Fatalf("unexpected local AllowsTool behavior")
+	}
+	if !slices.Equal(local.MissingEnvVars, []string{"UNSET_STDIO_VAR"}) {
+		t.Fatalf("MissingEnvVars = %v", local.MissingEnvVars)
+	}
+
+	legacy := reg.MCPServers["legacy"]
+	if legacy.Enabled || legacy.Transport != MCPTransportSSE || legacy.Headers["Authorization"] != "Bearer from-os-env" {
+		t.Fatalf("unexpected legacy mcp server: %+v", legacy)
+	}
+
+	gh := reg.MCPServers["corp/github"]
+	if gh.Transport != MCPTransportStreamableHTTP || !gh.Enabled || gh.EffectiveApproval() != MCPApprovalAlways {
+		t.Fatalf("unexpected corp/github mcp server: %+v", gh)
+	}
+
+	// Agent MCP binding & glob tool permissions
+	if !reg.Agents["all"].AllowsMCPServer("local") || !reg.Agents["all"].AllowsMCPServer("corp/github") {
+		t.Fatalf("agent omitting mcp_servers should allow all servers")
+	}
+	if !reg.Agents["all"].AllowsTool("mcp__corp_github__list_prs") || reg.Agents["all"].AllowsTool("mcp__local__foo") {
+		t.Fatalf("unexpected glob AllowsTool on agent all")
+	}
+	if reg.Agents["none"].AllowsMCPServer("local") {
+		t.Fatalf("agent with mcp_servers: [] must disallow all MCP servers")
+	}
+	if !reg.Agents["scoped"].AllowsMCPServer("local") || reg.Agents["scoped"].AllowsMCPServer("corp/github") {
+		t.Fatalf("unexpected scoped agent AllowsMCPServer")
+	}
+
+	// Validation: no errors, should warn on UNSET_STDIO_VAR and unknown mcp_server "ghost-server",
+	// and must NOT emit an unknown tool warning for "mcp__corp_github__*".
+	diags := reg.Validate()
+	if HasErrors(diags) {
+		t.Fatalf("expected no validation errors, got %v", diags)
+	}
+	var lines []string
+	for _, d := range diags {
+		lines = append(lines, d.String())
+	}
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "UNSET_STDIO_VAR") || !strings.Contains(joined, `unknown mcp_server "ghost-server"`) {
+		t.Fatalf("missing expected MCP warnings in:\n%s", joined)
+	}
+	if strings.Contains(joined, "unknown tool") {
+		t.Fatalf("should not warn about mcp__* tool pattern:\n%s", joined)
+	}
+
+	// Broken MCP server definitions should yield validation errors + hardcoded secret warnings.
+	writeFile(t, filepath.Join(root, "mcp_servers", "broken_stdio.md"), "---\ntransport: stdio\napproval: bogus\nenv:\n  KEY: sk-hardcoded\n---\n")
+	writeFile(t, filepath.Join(root, "mcp_servers", "broken_http.md"), "---\ntransport: streamable-http\nurl: ftp://invalid\nheaders:\n  Authorization: Bearer raw-hardcoded-token\n---\n")
+	reg2, err := Load(root)
+	if err != nil {
+		t.Fatalf("Load2 failed: %v", err)
+	}
+	diags2 := reg2.Validate()
+	var lines2 []string
+	for _, d := range diags2 {
+		lines2 = append(lines2, d.String())
+	}
+	joined2 := strings.Join(lines2, "\n")
+	for _, want := range []string{
+		"requires a non-empty command",
+		`invalid approval "bogus"`,
+		"requires a valid http(s) url",
+		`env "KEY" appears to contain a hardcoded secret`,
+		`header "Authorization" appears to contain a hardcoded secret`,
+	} {
+		if !strings.Contains(joined2, want) {
+			t.Fatalf("expected diagnostic %q in:\n%s", want, joined2)
+		}
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

@@ -15,7 +15,20 @@ import (
 // 3. Active model's Markdown body (./models/<name>.md, if non-empty)
 // 4. <available_skills> catalog (progressive disclosure)
 // 5. <available_agents> catalog (if subagents are permitted)
+// 6. <mcp_servers> usage guidance (if active MCP servers provide instructions)
 func ComposeSystemPrompt(reg *config.Registry, ag *config.AgentConfig, model *config.ModelConfig, workDir, user string) string {
+	return ComposeSystemPromptWithMCP(reg, ag, model, workDir, user, nil)
+}
+
+// ComposeSystemPromptWithMCP builds the system prompt including optional runtime
+// instructions advertised by connected MCP servers.
+func ComposeSystemPromptWithMCP(
+	reg *config.Registry,
+	ag *config.AgentConfig,
+	model *config.ModelConfig,
+	workDir, user string,
+	serverInstructions map[string]string,
+) string {
 	var sections []string
 
 	// 1. Minimal runtime context
@@ -86,7 +99,46 @@ func ComposeSystemPrompt(reg *config.Registry, ag *config.AgentConfig, model *co
 		}
 	}
 
+	// 6. Active MCP server usage guidance (Markdown body and/or server initialize instructions)
+	if reg != nil {
+		mcps := PermittedMCPServers(reg, ag)
+		var mcpNotes []string
+		for _, srv := range mcps {
+			var parts []string
+			if srv.Instructions != "" {
+				parts = append(parts, srv.Instructions)
+			}
+			if rtIns := strings.TrimSpace(serverInstructions[srv.Name]); rtIns != "" && rtIns != srv.Instructions {
+				parts = append(parts, rtIns)
+			}
+			if len(parts) > 0 {
+				mcpNotes = append(mcpNotes, fmt.Sprintf("## MCP Server: %s\n%s", srv.Name, strings.Join(parts, "\n\n")))
+			}
+		}
+		if len(mcpNotes) > 0 {
+			sections = append(sections, "<mcp_servers>\n"+strings.Join(mcpNotes, "\n\n")+"\n</mcp_servers>")
+		}
+	}
+
 	return strings.Join(sections, "\n\n")
+}
+
+// PermittedMCPServers returns all enabled MCP servers from reg allowed for ag, sorted by name.
+func PermittedMCPServers(reg *config.Registry, ag *config.AgentConfig) []*config.MCPServerConfig {
+	if reg == nil {
+		return nil
+	}
+	var out []*config.MCPServerConfig
+	for _, name := range reg.MCPServerNames() {
+		srv := reg.MCPServers[name]
+		if srv == nil || !srv.Enabled {
+			continue
+		}
+		if ag == nil || ag.AllowsMCPServer(name) {
+			out = append(out, srv)
+		}
+	}
+	return out
 }
 
 // PermittedSkills returns all skills from reg that ag is allowed to access, sorted by name.

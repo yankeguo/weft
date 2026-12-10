@@ -16,6 +16,7 @@ import (
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
+	"github.com/yankeguo/weft/internal/mcp"
 	"github.com/yankeguo/weft/internal/sandbox"
 	"github.com/yankeguo/weft/internal/session"
 	"github.com/yankeguo/weft/internal/tools"
@@ -31,6 +32,7 @@ type replState struct {
 	store            *session.Store
 	uctx             *session.UserContext
 	isolation        *sandbox.UserIsolation
+	mcpMgr           *mcp.Manager
 	sess             *session.Session
 	ag               *config.AgentConfig
 	model            *config.ModelConfig
@@ -115,6 +117,9 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 		}
 	}
 
+	mcpMgr := mcp.NewManager(a.HTTPClient, a.version())
+	defer mcpMgr.Close()
+
 	st := &replState{
 		app:              a,
 		rootDir:          reg.RootDir,
@@ -122,6 +127,7 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 		store:            store,
 		uctx:             uctx,
 		isolation:        iso,
+		mcpMgr:           mcpMgr,
 		sess:             sess,
 		ag:               ag,
 		model:            model,
@@ -153,6 +159,13 @@ func (st *replState) printBanner() {
 	fmt.Fprintf(st.app.Stdout, "  agent:     %s\n", st.ag.Name)
 	fmt.Fprintf(st.app.Stdout, "  model:     %s (%s / %s, vision=%v, thinking=%s)\n",
 		st.model.Name, st.model.Provider, st.model.EffectiveModelID(), st.model.Vision, st.thinkingLabel())
+	if srvs := agent.PermittedMCPServers(st.reg, st.ag); len(srvs) > 0 {
+		names := make([]string, 0, len(srvs))
+		for _, srv := range srvs {
+			names = append(names, srv.Name)
+		}
+		fmt.Fprintf(st.app.Stdout, "  mcp:       %s\n", strings.Join(names, ", "))
+	}
 	fmt.Fprintf(st.app.Stdout, "  session:   %s (%d msgs, %d assets)\n",
 		st.sess.Meta.ID, len(st.sess.Messages), st.sess.AssetCount())
 	fmt.Fprintln(st.app.Stdout, "Type /help for commands, Ctrl+C to interrupt a turn, Ctrl+D or /exit to quit.")
@@ -202,8 +215,9 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
   /thinking [effort]         Override thinking effort (none|minimal|low|medium|high|xhigh|max)
   /skills                    List available skills for the active agent
   /skill <name> [prompt]     Load a skill and optionally send a prompt immediately
+  /mcp                       List configured MCP servers and active status
   /image <path> [prompt]     Attach a local image (immediately if prompt given, else queued for next message)
-  /reload                    Hot-reload ./models, ./agents, ./skills, ./.env from root
+  /reload                    Hot-reload ./models, ./agents, ./skills, ./mcp_servers, ./.env from root
   /user                      Show active user, workspace, session directory, and asset count
   /sessions                  List sessions for the current user
   /resume <id|last>          Switch to an existing session
@@ -277,6 +291,24 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		skillPrompt := buildSkillTurnPrompt(sk, msg)
 		return false, st.executeTurn(ctx, skillPrompt, nil)
 
+	case "/mcp":
+		names := st.reg.MCPServerNames()
+		if len(names) == 0 {
+			fmt.Fprintln(st.app.Stdout, "No MCP servers configured in ./mcp_servers/.")
+			return false, nil
+		}
+		for _, n := range names {
+			srv := st.reg.MCPServers[n]
+			status := "active"
+			if !srv.Enabled {
+				status = "disabled"
+			} else if !st.ag.AllowsMCPServer(n) {
+				status = "not bound to agent"
+			}
+			fmt.Fprintf(st.app.Stdout, "  - %-18s %-15s (%s)  %s\n", srv.Name, srv.Transport, status, srv.TargetSummary())
+		}
+		return false, nil
+
 	case "/image":
 		if rest == "" {
 			return false, errors.New("usage: /image <path> [optional prompt]")
@@ -301,6 +333,9 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 			return false, err
 		}
 		st.reg = newReg
+		if st.mcpMgr != nil {
+			_ = st.mcpMgr.Close()
+		}
 		var warnings []string
 		if ag, err := newReg.ResolveAgent(st.ag.Name); err == nil {
 			st.ag = ag
@@ -312,8 +347,8 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		} else {
 			warnings = append(warnings, fmt.Sprintf("bound model could not be resolved: %v", err))
 		}
-		fmt.Fprintf(st.app.Stdout, "Reloaded configs from %s: %d model(s), %d agent(s), %d skill(s).\n",
-			st.rootDir, len(st.reg.Models), len(st.reg.Agents), len(st.reg.Skills))
+		fmt.Fprintf(st.app.Stdout, "Reloaded configs from %s: %d model(s), %d agent(s), %d skill(s), %d mcp server(s).\n",
+			st.rootDir, len(st.reg.Models), len(st.reg.Agents), len(st.reg.Skills), len(st.reg.MCPServers))
 		for _, w := range warnings {
 			fmt.Fprintf(st.app.Stdout, "  warning: %s\n", w)
 		}
@@ -458,6 +493,7 @@ func (st *replState) executeTurn(ctx context.Context, text string, extraImages [
 		ApprovalMode: st.approvalMode,
 		Observer:     st.renderer,
 		Isolation:    st.isolation,
+		MCPManager:   st.mcpMgr,
 	}
 
 	res, err := runner.RunTurn(turnCtx, agent.TurnRequest{
@@ -519,8 +555,9 @@ var chatSlashCommands = []tui.SlashCommand{
 	{Name: "/thinking", ArgsHint: "[effort]", Description: "Override thinking effort (none|minimal|low|medium|high|xhigh|max)"},
 	{Name: "/skills", Description: "List available skills for the active agent"},
 	{Name: "/skill", ArgsHint: "<name> [prompt]", Description: "Load a skill and optionally run a prompt"},
+	{Name: "/mcp", Description: "List configured MCP servers and active status"},
 	{Name: "/image", ArgsHint: "<path> [prompt]", Description: "Attach a local image to the next or current turn"},
-	{Name: "/reload", Description: "Hot-reload models/, agents/, skills/, .env from root"},
+	{Name: "/reload", Description: "Hot-reload models/, agents/, skills/, mcp_servers/, .env from root"},
 	{Name: "/user", Description: "Show active user, workspace, session path, and asset count"},
 	{Name: "/sessions", Description: "List saved sessions for the current user"},
 	{Name: "/resume", ArgsHint: "<id|last>", Description: "Switch to an existing saved session"},
@@ -606,19 +643,27 @@ func (c *chatTUIController) InitialBlocks() []tui.Block {
 	c.st.mu.Lock()
 	defer c.st.mu.Unlock()
 
+	readyBody := fmt.Sprintf(
+		"- **Agent**: `%s` · **Model**: `%s` (`%s` / `%s`, vision=`%v`, thinking=`%s`)\n- **User**: `%s` · **Workspace**: `%s`\n- **Isolation**: `%s`\n- **Session**: `%s` (%d msgs, %d assets)",
+		c.st.ag.Name, c.st.model.Name, c.st.model.Provider, c.st.model.EffectiveModelID(),
+		c.st.model.Vision, c.st.thinkingLabel(),
+		c.st.uctx.User, c.st.uctx.WorkspaceDir,
+		formatUserIsolation(c.st.isolation),
+		c.st.sess.Meta.ID, len(c.st.sess.Messages), c.st.sess.AssetCount(),
+	)
+	if srvs := agent.PermittedMCPServers(c.st.reg, c.st.ag); len(srvs) > 0 {
+		names := make([]string, 0, len(srvs))
+		for _, srv := range srvs {
+			names = append(names, "`"+srv.Name+"`")
+		}
+		readyBody += "\n- **MCP Servers**: " + strings.Join(names, ", ")
+	}
 	blocks := []tui.Block{
 		{
 			Kind:  tui.BlockSystem,
 			Title: "Session Ready",
-			Body: fmt.Sprintf(
-				"- **Agent**: `%s` · **Model**: `%s` (`%s` / `%s`, vision=`%v`, thinking=`%s`)\n- **User**: `%s` · **Workspace**: `%s`\n- **Isolation**: `%s`\n- **Session**: `%s` (%d msgs, %d assets)",
-				c.st.ag.Name, c.st.model.Name, c.st.model.Provider, c.st.model.EffectiveModelID(),
-				c.st.model.Vision, c.st.thinkingLabel(),
-				c.st.uctx.User, c.st.uctx.WorkspaceDir,
-				formatUserIsolation(c.st.isolation),
-				c.st.sess.Meta.ID, len(c.st.sess.Messages), c.st.sess.AssetCount(),
-			),
-			Done: true,
+			Body:  readyBody,
+			Done:  true,
 		},
 	}
 	blocks = append(blocks, sessionMessagesToBlocks(c.st.sess)...)
@@ -805,6 +850,26 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 			DisplayPrompt: display,
 		}
 
+	case "/mcp":
+		names := c.st.reg.MCPServerNames()
+		if len(names) == 0 {
+			return tui.CommandResult{Output: "No MCP servers configured in `./mcp_servers/`."}
+		}
+		var sb strings.Builder
+		sb.WriteString("| Server | Transport | Status | Approval | Target |\n| --- | --- | --- | --- | --- |\n")
+		for _, n := range names {
+			srv := c.st.reg.MCPServers[n]
+			status := "active"
+			if !srv.Enabled {
+				status = "disabled"
+			} else if !c.st.ag.AllowsMCPServer(n) {
+				status = "unbound"
+			}
+			fmt.Fprintf(&sb, "| `%s` | `%s` | %s | `%s` | `%s` |\n",
+				srv.Name, srv.Transport, status, srv.EffectiveApproval(), srv.TargetSummary())
+		}
+		return tui.CommandResult{Output: sb.String()}
+
 	case "/image":
 		if rest == "" {
 			return tui.CommandResult{Output: "Usage: `/image <path> [optional prompt]`", IsError: true}
@@ -838,6 +903,9 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 			return tui.CommandResult{Output: err.Error(), IsError: true}
 		}
 		c.st.reg = newReg
+		if c.st.mcpMgr != nil {
+			_ = c.st.mcpMgr.Close()
+		}
 		var notes []string
 		if ag, err := newReg.ResolveAgent(c.st.ag.Name); err == nil {
 			c.st.ag = ag
@@ -849,8 +917,8 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 		} else {
 			notes = append(notes, fmt.Sprintf("- **Warning**: bound model could not be resolved: %v", err))
 		}
-		summary := fmt.Sprintf("Reloaded configs from `%s`: **%d** model(s), **%d** agent(s), **%d** skill(s).",
-			c.st.rootDir, len(newReg.Models), len(newReg.Agents), len(newReg.Skills))
+		summary := fmt.Sprintf("Reloaded configs from `%s`: **%d** model(s), **%d** agent(s), **%d** skill(s), **%d** mcp server(s).",
+			c.st.rootDir, len(newReg.Models), len(newReg.Agents), len(newReg.Skills), len(newReg.MCPServers))
 		if diags := newReg.Validate(); len(diags) > 0 {
 			notes = append(notes, fmt.Sprintf("- **Config check**: %d issue(s) found (run `weft check` for details)", len(diags)))
 		}
@@ -858,7 +926,7 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 			return tui.CommandResult{Output: summary + "\n\n" + strings.Join(notes, "\n")}
 		}
 		return tui.CommandResult{
-			Output:    fmt.Sprintf("Reloaded configs: %d model(s), %d agent(s), %d skill(s).", len(newReg.Models), len(newReg.Agents), len(newReg.Skills)),
+			Output:    fmt.Sprintf("Reloaded configs: %d model(s), %d agent(s), %d skill(s), %d mcp server(s).", len(newReg.Models), len(newReg.Agents), len(newReg.Skills), len(newReg.MCPServers)),
 			IsSuccess: true,
 		}
 
@@ -961,6 +1029,7 @@ func (c *chatTUIController) RunTurn(ctx context.Context, text string, obs agent.
 		ApprovalMode: c.st.approvalMode,
 		Observer:     obs,
 		Isolation:    c.st.isolation,
+		MCPManager:   c.st.mcpMgr,
 	}
 	c.st.mu.Unlock()
 

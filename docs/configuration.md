@@ -68,10 +68,12 @@ model: claude-sonnet             # Strongly bound model name from ./models/ (omi
 thinking: medium                 # Optional: overrides bound model's thinking configuration
 temperature: 0.3                 # Optional: overrides bound model's temperature
 max_turns: 50                    # Max tool-calling iterations per user turn (default: 50)
-tools:                           # Optional allowlist; omit or ["*"] for all built-in tools
+tools:                           # Optional allowlist; omit or ["*"] for all tools (supports globs like mcp__github__*)
   - "*"
-disallowed_tools: []             # Optional denylist applied after tools
+disallowed_tools: []             # Optional denylist applied after tools (glob-capable)
 skills:                          # Optional skill allowlist; omit or ["*"] for all discovered skills
+  - "*"
+mcp_servers:                     # Optional MCP server allowlist; omit or ["*"] for all enabled; [] disables all
   - "*"
 subagents:                       # Agents this agent may delegate to via delegate_agent (default: none)
   - reviewer
@@ -85,8 +87,9 @@ You are a pragmatic engineering assistant.
 ### Resolution & Permission Rules
 
 - **Default agent resolution order**: explicit `--agent <name>` → agent with `default: true` → `./agents/default.md` → built-in fallback agent.
-- **Built-in tool names** valid for `tools` / `disallowed_tools`: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`, `delegate_agent`, or `*`.
+- **Built-in tool names** valid for `tools` / `disallowed_tools`: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`, `delegate_agent`, `*`, plus glob patterns matching MCP tools (`mcp__<server>__<tool>`, e.g. `mcp__github__*`).
 - **`disallowed_tools`** always overrides `tools`.
+- **`mcp_servers`**: omitting the field or specifying `["*"]` connects all enabled servers from `./mcp_servers/`; specifying an empty list (`mcp_servers: []`) disables all MCP servers for this agent.
 - **`subagents`** defaults to empty (no delegation). Setting `["*"]` permits delegating to any agent except itself.
 
 ---
@@ -124,7 +127,82 @@ At startup, only `name`, `description`, and file location are injected into `<av
 
 ---
 
-## 4. Environment File (`./.env`)
+## 4. MCP Servers (`./mcp_servers/<name>.md`)
+
+The relative file path under `./mcp_servers/` without `.md` becomes the server name (supports nested subdirectories like `./mcp_servers/corp/jira.md`). Each file uses YAML front matter for transport and tool-filtering configuration, plus an optional Markdown body appended into `<mcp_servers>` in the system prompt whenever the server is active.
+
+Three MCP transports are supported natively:
+
+### Example 1: `stdio` (Local Subprocess)
+
+```markdown
+---
+transport: stdio                 # stdio | sse | streamable-http
+description: Local SQLite database inspector
+command: npx
+args:
+  - "-y"
+  - "@modelcontextprotocol/server-sqlite"
+  - "app.db"
+env:                             # Optional explicit env vars (supports ${VAR} from OS env > ./.env)
+  SQLITE_API_TOKEN: ${SQLITE_API_TOKEN}
+workdir: ""                      # Optional working directory (defaults to user workspace)
+enabled: true                    # Optional (default: true)
+timeout: 60s                     # Optional per-request timeout (default: 60s)
+approval: ask                    # ask (default) | always | never
+tools: ["*"]                     # Optional remote tool allowlist (glob-capable)
+disallowed_tools: []             # Optional remote tool denylist (glob-capable)
+---
+Use this server when inspecting or querying SQLite tables in the user's workspace.
+```
+
+### Example 2: `sse` (Legacy HTTP + SSE, 2024-11-05)
+
+```markdown
+---
+transport: sse
+description: Internal legacy MCP SSE endpoint
+url: https://mcp.internal.example.com/sse
+headers:
+  Authorization: Bearer ${INTERNAL_MCP_TOKEN}
+timeout: 60s
+approval: ask
+---
+Prefer read-only queries before mutating internal records.
+```
+
+### Example 3: `streamable-http` (Modern Streamable HTTP, 2025-03-26 / 2025-06-18)
+
+```markdown
+---
+transport: streamable-http
+description: GitHub MCP server
+url: https://api.githubcopilot.com/mcp/
+headers:
+  Authorization: Bearer ${GITHUB_MCP_TOKEN}
+timeout: 60s
+approval: ask
+tools:
+  - "get_*"
+  - "list_*"
+  - "search_*"
+---
+Use GitHub MCP tools for repository, issue, and pull-request lookups.
+```
+
+### MCP Field Notes
+
+- **Tool naming**: Each exposed remote tool is registered as `mcp__<server>__<tool>` (non-alphanumeric characters normalized to `_`; truncated deterministically to 64 chars if needed).
+- **Approval policy (`approval`)**:
+  - `ask` (default): treats tools annotated with `annotations.readOnlyHint: true` as non-mutating and requires approval for all other tools.
+  - `always`: marks all tools on this server as mutating (always asks in `ask` mode; blocked in `readonly` mode).
+  - `never`: marks all tools on this server as read-only / non-mutating.
+- **Linux multi-UID sandboxing**: In container mode, `stdio` MCP servers inherit the active user's non-root UID/GID, scrubbed allowlist base environment (plus only the server's explicit `env:` map), and isolated `workspace/` working directory, while `./mcp_servers/` is hardened to `0700 root:root`.
+- **Testing**: Run `weft mcp tools <name>` to perform a live MCP handshake and list all discovered remote tools.
+
+---
+
+## 5. Environment File (`./.env`)
 
 `./.env` stores local development secrets in standard `KEY=VALUE` format (supports `#` comments, `export KEY=VALUE`, single/double quotes, and `\n`/`\r`/`\t` escapes inside double quotes).
 
@@ -140,14 +218,14 @@ GEMINI_API_KEY=AIza...
 
 ---
 
-## 5. Configuration Validation (`weft check`)
+## 6. Configuration Validation (`weft check`)
 
 Run `weft check` (or `/check` inside `weft setup`) to validate:
 
-- YAML front matter syntax and supported `provider` values.
-- Unresolved `${VAR}` references and likely hardcoded API keys.
+- YAML front matter syntax, supported `provider` values, and valid MCP `transport` / `approval` / `command` / `url` fields.
+- Unresolved `${VAR}` references and likely hardcoded API keys or secrets (in `./models/*.md` and `./mcp_servers/*.md`).
 - Positive `timeout`, non-negative `max_turns` / `budget_tokens`, and Anthropic `max_tokens > budget_tokens`.
-- Missing default model when agents omit `model:`, multiple `default: true` declarations, and unknown `model`, `tools`, `skills`, or `subagents` cross-references.
+- Missing default model when agents omit `model:`, multiple `default: true` declarations, and unknown `model`, `tools`, `skills`, `mcp_servers`, or `subagents` cross-references.
 - Missing skill `description` fields.
 
 ---

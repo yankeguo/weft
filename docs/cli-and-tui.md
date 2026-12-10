@@ -6,17 +6,18 @@ English | [简体中文](./cli-and-tui.zh.md) · [Back to README](../README.md)
 
 ## 1. CLI Commands
 
-Run all commands from a weft root directory (containing `./models`, `./agents`, or `./skills`).
+Run all commands from a weft root directory (containing `./models`, `./agents`, `./skills`, or `./mcp_servers`).
 
 | Command | Description |
 | --- | --- |
 | `weft [chat] [flags]` | Start an interactive session (full-screen TUI on TTY; line REPL when piped). |
 | `weft run [flags] [prompt]` | Run a single turn (supports stdin pipe, `--image`, and `--output json`). |
 | `weft setup` | Initialize and interactively configure the current directory (takes no arguments). |
-| `weft check` (alias `doctor`) | Validate `./models`, `./agents`, `./skills`, and environment variable references. |
+| `weft check` (alias `doctor`) | Validate `./models`, `./agents`, `./skills`, `./mcp_servers`, and environment variable references. |
 | `weft models [show <name>]` | List configured models (`*` marks default) or inspect one model in detail. |
 | `weft agents [show <name>]` | List configured agents (`*` marks default) or inspect one agent in detail. |
 | `weft skills [show <name>]` | List discovered skills or print a skill's `SKILL.md` and companion files. |
+| `weft mcp [list\|show <name>\|tools <name>]` | List configured MCP servers in `./mcp_servers/`, inspect one (with secrets masked), or connect live and list discovered remote tools (`test` aliases `tools`). |
 | `weft sessions [list\|show <id>\|delete <id>]` | Manage persisted sessions under `./data/users/<user>/sessions/` (`--all-users` lists across all users; `rm` aliases `delete`). |
 | `weft version` / `-v` / `--version` | Print the `weft` version. |
 | `weft help` / `-h` / `--help` | Print CLI usage (pass `--help` after any subcommand for subcommand-specific help). |
@@ -97,8 +98,9 @@ When stdin is a TTY, both `weft` (`chat`) and `weft setup` launch a shared full-
 | `/thinking [effort]` | Inspect or dynamically override thinking effort (`none\|minimal\|low\|medium\|high\|xhigh\|max`). |
 | `/skills` | List skills permitted for the active agent. |
 | `/skill <name> [prompt]` | Load a skill into the turn and optionally send a prompt immediately. |
+| `/mcp` | List configured MCP servers and their active status for the current agent. |
 | `/image <path> [prompt]` | Attach a local image (sends immediately if prompt is provided, else queues for next message). |
-| `/reload` | Hot-reload `./models`, `./agents`, `./skills`, and `./.env` from the startup weft root. |
+| `/reload` | Hot-reload `./models`, `./agents`, `./skills`, `./mcp_servers`, and `./.env` from the startup weft root. |
 | `/user` | Show root dir, active user, workspace, session directory, and asset count. |
 | `/sessions` | List saved sessions for the current user. |
 | `/resume <id\|last>` | Load and switch to an existing session (restoring history and bound agent). |
@@ -113,10 +115,11 @@ When stdin is a TTY, both `weft` (`chat`) and `weft setup` launch a shared full-
 | Command | Description |
 | --- | --- |
 | `/fix [note]` | Inject all current `weft check` diagnostics (plus optional note) into the conversation so the setup assistant can inspect and fix them. |
-| `/check` | Re-validate `./models`, `./agents`, `./skills`, and env references (renders a structured diagnostics card). |
+| `/check` | Re-validate `./models`, `./agents`, `./skills`, `./mcp_servers`, and env references (renders a structured diagnostics card). |
 | `/models` | List configured models in `./models/` (default models pinned first). |
 | `/agents` | List configured agents in `./agents/`. |
 | `/skills` | List configured skills in `./skills/`. |
+| `/mcp` | List configured MCP servers in `./mcp_servers/`. |
 | `/clear` | Clear current in-memory setup conversation history. |
 | `/usage` | Show cumulative token usage for this setup session. |
 | `/help` | Show setup commands and keyboard shortcuts. |
@@ -128,7 +131,7 @@ When stdin is a TTY, both `weft` (`chat`) and `weft setup` launch a shared full-
 
 Running `weft setup` inside an empty or existing weft directory executes four steps:
 
-1. **Bootstrap**: Ensures `./models/`, `./agents/`, and `./skills/` exist. If all three are empty, writes minimal starter files: `.gitignore`, `.dockerignore` (ignoring `.git`, `.gitignore`, `.env`, `data/`, etc.), a multi-stage `Dockerfile` example, and `./agents/default.md` (keeping `./models/` empty for the wizard). Existing files are never overwritten.
+1. **Bootstrap**: Ensures `./models/`, `./agents/`, `./skills/`, and `./mcp_servers/` exist. If all four are empty, writes minimal starter files: `.gitignore`, `.dockerignore` (ignoring `.git`, `.gitignore`, `.env`, `data/`, etc.), a multi-stage `Dockerfile` example, and `./agents/default.md` (keeping `./models/`, `./skills/`, and `./mcp_servers/` empty). Existing files are never overwritten.
 2. **Unified Model Selector & `models.dev` Wizard**:
    - Displays all existing models with `default: true` models pinned first (marking any models with unset API key variables), plus `+ Configure a new model (models.dev wizard)` at the bottom.
    - Choosing the wizard fetches the live `models.dev` catalog (automatically falling back to the build-time embedded snapshot if live fetch fails, or to Custom/Manual endpoints if no snapshot was embedded), lets you filter providers and models, tune parameters (`protocol`, `url`, `default`, `vision`, `thinking`), enter an optional API key (written strictly to `./.env` with mode `0600`, never into `.md`), and preview the generated file before saving.

@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net/url"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -43,6 +45,53 @@ var validEfforts = map[string]bool{
 	EffortHigh:    true,
 	EffortXHigh:   true,
 	EffortMax:     true,
+}
+
+const (
+	MCPTransportStdio          = "stdio"
+	MCPTransportSSE            = "sse"
+	MCPTransportStreamableHTTP = "streamable-http"
+)
+
+const (
+	MCPApprovalAsk    = "ask"
+	MCPApprovalAlways = "always"
+	MCPApprovalNever  = "never"
+)
+
+// NormalizeMCPTransport normalizes common MCP transport aliases into canonical form.
+func NormalizeMCPTransport(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "streamable_http", "streamablehttp", "streamable-http", "http":
+		return MCPTransportStreamableHTTP
+	case "stdio":
+		return MCPTransportStdio
+	case "sse":
+		return MCPTransportSSE
+	default:
+		return s
+	}
+}
+
+// IsValidMCPTransport reports whether t is a supported MCP server transport.
+func IsValidMCPTransport(t string) bool {
+	switch NormalizeMCPTransport(t) {
+	case MCPTransportStdio, MCPTransportSSE, MCPTransportStreamableHTTP:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidMCPApproval reports whether policy is a supported MCP tool approval setting.
+func IsValidMCPApproval(policy string) bool {
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "", MCPApprovalAsk, MCPApprovalAlways, MCPApprovalNever:
+		return true
+	default:
+		return false
+	}
 }
 
 // IsValidProvider reports whether p is a supported model protocol.
@@ -293,6 +342,7 @@ type AgentConfig struct {
 	Tools           []string
 	DisallowedTools []string
 	Skills          []string
+	MCPServers      []string
 	Subagents       []string
 	MaxTurns        int
 	Temperature     *float64
@@ -308,17 +358,30 @@ func (a *AgentConfig) EffectiveMaxTurns() int {
 }
 
 // AllowsTool reports whether this agent permits invoking the named tool.
+// Entries in Tools and DisallowedTools support exact names as well as glob patterns (e.g. "mcp__github__*").
 func (a *AgentConfig) AllowsTool(name string) bool {
 	if a == nil {
 		return true
 	}
-	if slices.Contains(a.DisallowedTools, name) || slices.Contains(a.DisallowedTools, "*") {
+	if matchAnyToolPattern(a.DisallowedTools, name) {
 		return false
 	}
-	if len(a.Tools) == 0 || slices.Contains(a.Tools, "*") {
+	if len(a.Tools) == 0 {
 		return true
 	}
-	return slices.Contains(a.Tools, name)
+	return matchAnyToolPattern(a.Tools, name)
+}
+
+func matchAnyToolPattern(patterns []string, name string) bool {
+	for _, pat := range patterns {
+		if pat == "*" || pat == name {
+			return true
+		}
+		if matched, err := path.Match(pat, name); err == nil && matched {
+			return true
+		}
+	}
+	return false
 }
 
 // AllowsSkill reports whether this agent exposes the named skill.
@@ -327,6 +390,22 @@ func (a *AgentConfig) AllowsSkill(name string) bool {
 		return true
 	}
 	return slices.Contains(a.Skills, name)
+}
+
+// AllowsMCPServer reports whether this agent connects to the named MCP server.
+// Omitting mcp_servers (nil) allows all enabled MCP servers; an explicit empty
+// list (`mcp_servers: []`) disables all MCP servers for this agent.
+func (a *AgentConfig) AllowsMCPServer(name string) bool {
+	if a == nil || a.MCPServers == nil {
+		return true
+	}
+	if len(a.MCPServers) == 0 {
+		return false
+	}
+	if slices.Contains(a.MCPServers, "*") {
+		return true
+	}
+	return slices.Contains(a.MCPServers, name)
 }
 
 // AllowsSubagent reports whether this agent can delegate to the named target agent.
@@ -349,6 +428,80 @@ type SkillConfig struct {
 	FilePath    string
 	Body        string
 	Files       []string // Relative paths of companion files under BaseDir (excluding SKILL.md)
+}
+
+// MCPServerConfig represents a resolved ./mcp_servers/<name>.md file.
+type MCPServerConfig struct {
+	Name            string
+	SourcePath      string
+	Description     string
+	Transport       string            // stdio | sse | streamable-http
+	Enabled         bool              // default true
+	Timeout         time.Duration     // default 60s
+	Command         string            // stdio executable
+	Args            []string          // stdio arguments
+	Env             map[string]string // stdio environment variables (expanded)
+	RawEnv          map[string]string // stdio environment variables (raw, for validation/masking)
+	WorkDir         string            // optional stdio working directory
+	URL             string            // sse | streamable-http endpoint URL (expanded)
+	Headers         map[string]string // sse | streamable-http HTTP headers (expanded)
+	RawHeaders      map[string]string // sse | streamable-http HTTP headers (raw, for validation/masking)
+	Tools           []string          // optional remote tool allowlist (empty or ["*"] = all)
+	DisallowedTools []string          // optional remote tool denylist
+	Approval        string            // "" / "ask" | "always" | "never"
+	MissingEnvVars  []string
+	Instructions    string // optional Markdown body appended to system prompt when active
+}
+
+// EffectiveTimeout returns the configured MCP request timeout (default 60s).
+func (m *MCPServerConfig) EffectiveTimeout() time.Duration {
+	if m != nil && m.Timeout > 0 {
+		return m.Timeout
+	}
+	return 60 * time.Second
+}
+
+// EffectiveApproval returns the effective approval policy (default "ask").
+func (m *MCPServerConfig) EffectiveApproval() string {
+	if m == nil {
+		return MCPApprovalAsk
+	}
+	switch strings.ToLower(strings.TrimSpace(m.Approval)) {
+	case MCPApprovalAlways:
+		return MCPApprovalAlways
+	case MCPApprovalNever:
+		return MCPApprovalNever
+	default:
+		return MCPApprovalAsk
+	}
+}
+
+// AllowsTool reports whether a remote tool name exposed by this server should be registered.
+func (m *MCPServerConfig) AllowsTool(remoteName string) bool {
+	if m == nil {
+		return true
+	}
+	if matchAnyToolPattern(m.DisallowedTools, remoteName) {
+		return false
+	}
+	if len(m.Tools) == 0 {
+		return true
+	}
+	return matchAnyToolPattern(m.Tools, remoteName)
+}
+
+// TargetSummary returns a concise human-readable command or URL summary for CLI tables.
+func (m *MCPServerConfig) TargetSummary() string {
+	if m == nil {
+		return ""
+	}
+	if m.Transport == MCPTransportStdio {
+		if len(m.Args) == 0 {
+			return m.Command
+		}
+		return m.Command + " " + strings.Join(m.Args, " ")
+	}
+	return m.URL
 }
 
 // Diagnostic represents a configuration validation error or warning.
@@ -390,6 +543,7 @@ type Registry struct {
 	Models      map[string]*ModelConfig
 	Agents      map[string]*AgentConfig
 	Skills      map[string]*SkillConfig
+	MCPServers  map[string]*MCPServerConfig
 	Diagnostics []Diagnostic
 }
 
@@ -417,6 +571,16 @@ func (r *Registry) AgentNames() []string {
 func (r *Registry) SkillNames() []string {
 	names := make([]string, 0, len(r.Skills))
 	for k := range r.Skills {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// MCPServerNames returns all discovered MCP server names sorted lexicographically.
+func (r *Registry) MCPServerNames() []string {
+	names := make([]string, 0, len(r.MCPServers))
+	for k := range r.MCPServers {
 		names = append(names, k)
 	}
 	slices.Sort(names)
@@ -607,7 +771,7 @@ func (r *Registry) Validate() []Diagnostic {
 			})
 		}
 		for _, tname := range ag.Tools {
-			if !builtinToolNames[tname] {
+			if !builtinToolNames[tname] && !strings.HasPrefix(tname, "mcp__") {
 				diags = append(diags, Diagnostic{
 					Severity: "warning",
 					File:     ag.SourcePath,
@@ -616,7 +780,7 @@ func (r *Registry) Validate() []Diagnostic {
 			}
 		}
 		for _, tname := range ag.DisallowedTools {
-			if !builtinToolNames[tname] {
+			if !builtinToolNames[tname] && !strings.HasPrefix(tname, "mcp__") {
 				diags = append(diags, Diagnostic{
 					Severity: "warning",
 					File:     ag.SourcePath,
@@ -656,6 +820,18 @@ func (r *Registry) Validate() []Diagnostic {
 				})
 			}
 		}
+		for _, srv := range ag.MCPServers {
+			if srv == "*" {
+				continue
+			}
+			if _, ok := r.MCPServers[srv]; !ok {
+				diags = append(diags, Diagnostic{
+					Severity: "warning",
+					File:     ag.SourcePath,
+					Message:  fmt.Sprintf("agent %q references unknown mcp_server %q", name, srv),
+				})
+			}
+		}
 	}
 	if len(defaultAgents) > 1 {
 		diags = append(diags, Diagnostic{
@@ -677,6 +853,79 @@ func (r *Registry) Validate() []Diagnostic {
 				Severity: "warning",
 				File:     sk.FilePath,
 				Message:  fmt.Sprintf("skill %q is missing a description in front matter", name),
+			})
+		}
+	}
+
+	for _, name := range r.MCPServerNames() {
+		srv := r.MCPServers[name]
+		if !IsValidMCPTransport(srv.Transport) {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     srv.SourcePath,
+				Message:  fmt.Sprintf("mcp_server %q has unsupported transport %q (expected stdio|sse|streamable-http)", name, srv.Transport),
+			})
+		} else {
+			switch srv.Transport {
+			case MCPTransportStdio:
+				if strings.TrimSpace(srv.Command) == "" {
+					diags = append(diags, Diagnostic{
+						Severity: "error",
+						File:     srv.SourcePath,
+						Message:  fmt.Sprintf("mcp_server %q with transport stdio requires a non-empty command", name),
+					})
+				}
+			case MCPTransportSSE, MCPTransportStreamableHTTP:
+				u, err := url.Parse(strings.TrimSpace(srv.URL))
+				if err != nil || u.Scheme == "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					diags = append(diags, Diagnostic{
+						Severity: "error",
+						File:     srv.SourcePath,
+						Message:  fmt.Sprintf("mcp_server %q with transport %s requires a valid http(s) url", name, srv.Transport),
+					})
+				}
+			}
+		}
+		if !IsValidMCPApproval(srv.Approval) {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     srv.SourcePath,
+				Message:  fmt.Sprintf("mcp_server %q has invalid approval %q (expected ask|always|never)", name, srv.Approval),
+			})
+		}
+		headerKeys := make([]string, 0, len(srv.RawHeaders))
+		for k := range srv.RawHeaders {
+			headerKeys = append(headerKeys, k)
+		}
+		slices.Sort(headerKeys)
+		for _, k := range headerKeys {
+			if looksLikeHardcodedSecret(srv.RawHeaders[k]) {
+				diags = append(diags, Diagnostic{
+					Severity: "warning",
+					File:     srv.SourcePath,
+					Message:  fmt.Sprintf("mcp_server %q header %q appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name, k),
+				})
+			}
+		}
+		envKeys := make([]string, 0, len(srv.RawEnv))
+		for k := range srv.RawEnv {
+			envKeys = append(envKeys, k)
+		}
+		slices.Sort(envKeys)
+		for _, k := range envKeys {
+			if looksLikeHardcodedSecret(srv.RawEnv[k]) {
+				diags = append(diags, Diagnostic{
+					Severity: "warning",
+					File:     srv.SourcePath,
+					Message:  fmt.Sprintf("mcp_server %q env %q appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name, k),
+				})
+			}
+		}
+		for _, envVar := range srv.MissingEnvVars {
+			diags = append(diags, Diagnostic{
+				Severity: "warning",
+				File:     srv.SourcePath,
+				Message:  fmt.Sprintf("mcp_server %q references unset environment variable ${%s}", name, envVar),
 			})
 		}
 	}

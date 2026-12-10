@@ -8,7 +8,7 @@ English | [简体中文](./architecture.zh.md) · [Back to README](../README.md)
 
 ## 1. Single-Root Contract & Containerization
 
-`weft` always starts from a **weft root directory** containing `./models/`, `./agents/`, or `./skills/`.
+`weft` always starts from a **weft root directory** containing `./models/`, `./agents/`, `./skills/`, or `./mcp_servers/`.
 
 ```text
 <weft-root>/                      # Startup directory (e.g. WORKDIR /weft)
@@ -22,6 +22,8 @@ English | [简体中文](./architecture.zh.md) · [Back to README](../README.md)
 ├── skills/                       # Standard Agent Skills (progressive disclosure)
 │   └── code-review/
 │       └── SKILL.md
+├── mcp_servers/                  # MCP server definitions (stdio, sse, streamable-http)
+│   └── github.md
 └── data/                         # All runtime persistent state (single Docker VOLUME)
     └── users/
         ├── cli/
@@ -38,7 +40,7 @@ English | [简体中文](./architecture.zh.md) · [Back to README](../README.md)
 ### Startup Working Directory Behavior
 
 - During normal CLI/TUI execution (`weft`, `weft chat`, `weft run`), `weft` loads configuration from the startup root, resolves `./data/users/<user>/workspace/`, and calls `os.Chdir` into that workspace directory so file tools and shell commands operate inside the user's sandboxed workspace by default.
-- The original startup root directory is retained in memory, so `/reload` always re-reads `./models/`, `./agents/`, `./skills/`, and `./.env` from the weft root even after changing into the workspace.
+- The original startup root directory is retained in memory, so `/reload` always re-reads `./models/`, `./agents/`, `./skills/`, `./mcp_servers/`, and `./.env` from the weft root even after changing into the workspace (and cleanly resets cached MCP connections).
 - In `weft setup` mode, `weft` operates directly on the weft root directory so the setup assistant can inspect and edit configuration files in place without creating `./data/users/` sessions.
 
 ### Container Packaging
@@ -58,6 +60,7 @@ WORKDIR /weft
 COPY models/ ./models/
 COPY agents/ ./agents/
 COPY skills/ ./skills/
+COPY mcp_servers/ ./mcp_servers/
 VOLUME ["/weft/data"]
 ```
 
@@ -117,8 +120,8 @@ Every user principal (defaulting to `cli`, switchable via `--user <id>` or `WEFT
 2. **Linux Multi-UID OS Isolation (`--isolation auto | strict | off`, env `WEFT_ISOLATION`)**:
    - Automatically activates in `auto` mode when running on Linux as UID 0 (default in Docker containers); set `WEFT_ISOLATION=strict` to fail fast if UID isolation cannot be enforced.
    - Assigns each user a persistent, collision-free Linux UID/GID (`20000..60000`, stored in `data/users/.uidmap.json` with `flock` synchronization).
-   - Hardens directory permissions: `.env` (`0600`), `models/` & `agents/` & `sessions/` (`0700 root:root`), `data/` & `data/users/` & `skills/` (`0711 root:root` — traverse-only, no directory listing), `data/users/<user>/` (`0710 root:<user-gid>` — blocks cross-user traversal even if a user runs `chmod 777` inside their workspace), and `workspace/`/`home/`/`tmp/` (`0700 <uid>:<gid>`).
-   - Spawns `bash` via `syscall.Credential` under the user's non-root UID/GID with cleared supplementary groups (zero Linux capabilities), `umask 0077`, and a scrubbed allowlist environment. Files created via `write_file`/`edit_file` are `f.Chown`ed on the open descriptor to `<uid>:<gid>` so user `bash` processes own them cleanly.
+   - Hardens directory permissions: `.env` (`0600`), `models/` & `agents/` & `mcp_servers/` & `sessions/` (`0700 root:root`), `data/` & `data/users/` & `skills/` (`0711 root:root` — traverse-only, no directory listing), `data/users/<user>/` (`0710 root:<user-gid>` — blocks cross-user traversal even if a user runs `chmod 777` inside their workspace), and `workspace/`/`home/`/`tmp/` (`0700 <uid>:<gid>`).
+   - Spawns `bash` and `stdio` MCP servers via `syscall.Credential` under the user's non-root UID/GID with cleared supplementary groups (zero Linux capabilities), `umask 0077`, and a scrubbed allowlist environment (with `stdio` MCP servers receiving only their configured `env:` overrides on top). Files created via `write_file`/`edit_file` are `f.Chown`ed on the open descriptor to `<uid>:<gid>` so user `bash` processes own them cleanly.
 
 ### Key Storage Guarantees
 
@@ -140,7 +143,8 @@ System prompts are assembled in deterministic order:
 2. Agent Markdown body (`./agents/<name>.md`).
 3. Optional model Markdown addendum (`./models/<name>.md` body, if non-empty).
 4. `<available_skills>` — Progressive-disclosure summary (`name`, `description`, path) of skills permitted by the agent. Full instructions are loaded on demand via `load_skill`.
-5. `<available_agents>` — Summary of subagents permitted by the agent's `subagents:` field, callable via `delegate_agent`.
+5. `<mcp_servers>` — Active MCP server descriptions, Markdown usage guidance from `./mcp_servers/<name>.md`, and server-advertised `initialize` instructions.
+6. `<available_agents>` — Summary of subagents permitted by the agent's `subagents:` field, callable via `delegate_agent`.
 
 ---
 

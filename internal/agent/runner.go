@@ -9,6 +9,7 @@ import (
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
 	"github.com/yankeguo/weft/internal/llm/factory"
+	"github.com/yankeguo/weft/internal/mcp"
 	"github.com/yankeguo/weft/internal/sandbox"
 	"github.com/yankeguo/weft/internal/session"
 	"github.com/yankeguo/weft/internal/tools"
@@ -53,6 +54,7 @@ type Runner struct {
 	Observer        Observer
 	PathPolicy      func(op, absPath string) error
 	Isolation       *sandbox.UserIsolation
+	MCPManager      *mcp.Manager
 }
 
 // TurnRequest specifies all inputs for a single user turn.
@@ -203,6 +205,30 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		subMap[sub.Name] = sub
 	}
 
+	var mcpServerInstructions map[string]string
+	if p.model.Tools && (p.sess != nil || p.isolation != nil) {
+		allowedMCP := PermittedMCPServers(r.Registry, p.agent)
+		if len(allowedMCP) > 0 {
+			mgr := r.MCPManager
+			if mgr == nil {
+				localMgr := mcp.NewManager(r.HTTPClient, "")
+				defer localMgr.Close()
+				mgr = localMgr
+			}
+			mcpTools, serverIns, err := mgr.PrepareTools(ctx, allowedMCP, p.isolation, p.user, p.workDir)
+			if err != nil {
+				return nil, err
+			}
+			mcpServerInstructions = serverIns
+			if len(mcpTools) > 0 {
+				toolReg = toolReg.Clone()
+				for _, mt := range mcpTools {
+					toolReg.Register(mt)
+				}
+			}
+		}
+	}
+
 	var toolDefs []llm.ToolDefinition
 	if p.model.Tools {
 		toolDefs = toolReg.DefinitionsFor(p.agent, len(skillMap) > 0, len(subMap) > 0)
@@ -221,7 +247,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 	maxTurns := p.agent.EffectiveMaxTurns()
 	systemPrompt := p.systemPromptOverride
 	if systemPrompt == "" {
-		systemPrompt = ComposeSystemPrompt(r.Registry, p.agent, p.model, p.workDir, p.user)
+		systemPrompt = ComposeSystemPromptWithMCP(r.Registry, p.agent, p.model, p.workDir, p.user, mcpServerInstructions)
 	}
 
 	var totalUsage llm.Usage

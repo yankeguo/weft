@@ -10,7 +10,7 @@ Every model endpoint, agent persona, thinking policy, multimodal capability, and
 
 ## Highlights
 
-- **Filesystem-as-Configuration**: Define models (`./models/*.md`), agents (`./agents/*.md`), and skills (`./skills/*/SKILL.md`) in readable Markdown with `${VAR}` / `${VAR:-default}` secret interpolation and isolated `.env` loading.
+- **Filesystem-as-Configuration**: Define models (`./models/*.md`), agents (`./agents/*.md`), skills (`./skills/*/SKILL.md`), and MCP servers (`./mcp_servers/*.md`, supporting `stdio`, `sse`, and `streamable-http`) in readable Markdown with `${VAR}` / `${VAR:-default}` secret interpolation and isolated `.env` loading.
 - **Native Multi-Protocol LLM Layer**: Built on Go's standard HTTP client and an unlimited-line SSE parser supporting `openai`, `openai-responses`, `anthropic` (with `thinking.signature` / `redacted_thinking`), and `gemini` (with `thinkingConfig` & `thoughtSignature`).
 - **Full-Screen Terminal TUI**: Powered by Bubble Tea and Glamour with live Markdown/code rendering, collapsible thinking blocks (`Ctrl+T`), tool/subagent timers, inline approval cards, scrolling slash-command & argument autocomplete, and automatic plain-text fallback for pipes.
 - **Guided `weft setup` Mode**: Interactive model selector and `models.dev` configuration wizard, pre-session validation diagnostics, and `/fix` to resolve config issues with an embedded specification assistant.
@@ -24,6 +24,7 @@ Every model endpoint, agent persona, thinking policy, multimodal capability, and
 ├── models/               # Model definitions (<name>.md; supports nested folders)
 ├── agents/               # Agent definitions (<name>.md; strongly bound to a model)
 ├── skills/               # Agent Skills (<name>/SKILL.md + companion files)
+├── mcp_servers/          # MCP server definitions (<name>.md; stdio, sse, streamable-http)
 └── data/                 # Runtime state (mount a single Volume here in containers)
     └── users/<user>/
         ├── workspace/    # Working directory switched into automatically at startup
@@ -76,6 +77,7 @@ WORKDIR /weft
 COPY models/ ./models/
 COPY agents/ ./agents/
 COPY skills/ ./skills/
+COPY mcp_servers/ ./mcp_servers/
 
 VOLUME ["/weft/data"]
 ENTRYPOINT ["/usr/local/bin/weft"]
@@ -89,7 +91,7 @@ docker run --rm -it -e ANTHROPIC_API_KEY -v my-agent-data:/weft/data my-agent
 ## Documentation
 
 - [Architecture & Design](./docs/architecture.md) — Single-root contract, containerization, multi-user storage, secret isolation, LLM protocols, and tools.
-- [Configuration Reference](./docs/configuration.md) — Complete YAML front matter schemas for `models/`, `agents/`, `skills/`, and `.env`.
+- [Configuration Reference](./docs/configuration.md) — Complete YAML front matter schemas for `models/`, `agents/`, `skills/`, `mcp_servers/`, and `.env`.
 - [CLI, TUI & Setup Guide](./docs/cli-and-tui.md) — Subcommands, flags, environment variables, TUI shortcuts, slash commands, and `weft setup`.
 
 ## License

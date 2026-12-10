@@ -68,10 +68,12 @@ model: claude-sonnet             # 强绑定的模型名（省略时自动绑定
 thinking: medium                 # 可选：覆盖绑定模型的思考配置
 temperature: 0.3                 # 可选：覆盖绑定模型的温度参数
 max_turns: 50                    # 单次用户回合最大工具迭代轮次（默认 50）
-tools:                           # 可选工具白名单；省略或 ["*"] 表示允许全部内置工具
+tools:                           # 可选工具白名单；省略或 ["*"] 表示允许全部工具（支持如 mcp__github__* 通配符）
   - "*"
-disallowed_tools: []             # 可选工具黑名单（在 tools 之后生效）
+disallowed_tools: []             # 可选工具黑名单（在 tools 之后生效，支持通配符）
 skills:                          # 可选 Skill 白名单；省略或 ["*"] 表示可见全部 Skill
+  - "*"
+mcp_servers:                     # 可选 MCP 服务器白名单；省略或 ["*"] 表示连接全部已启用服务器；[] 表示禁用全部
   - "*"
 subagents:                       # 允许通过 delegate_agent 委派的子智能体列表（默认为空）
   - reviewer
@@ -85,8 +87,9 @@ subagents:                       # 允许通过 delegate_agent 委派的子智�
 ### 解析与权限规则
 
 - **默认 Agent 解析顺序**：命令行显式 `--agent <name>` → 标记 `default: true` 的 Agent → `./agents/default.md` → 内置兜底默认 Agent。
-- **内置工具名**（可用于 `tools` / `disallowed_tools`）：`read_file`、`write_file`、`edit_file`、`glob`、`grep`、`bash`、`load_skill`、`delegate_agent` 或 `*`。
+- **工具名与通配符**（可用于 `tools` / `disallowed_tools`）：内置工具 `read_file`、`write_file`、`edit_file`、`glob`、`grep`、`bash`、`load_skill`、`delegate_agent`、`*`，以及匹配 MCP 工具的通配符（格式为 `mcp__<server>__<tool>`，如 `mcp__github__*`）。
 - **`disallowed_tools`** 优先级始终高于 `tools`。
+- **`mcp_servers`**：省略该字段或设为 `["*"]` 时自动连接 `./mcp_servers/` 中所有已启用的服务器；显式设为 `mcp_servers: []` 时该 Agent 不连接任何 MCP 服务器。
 - **`subagents`** 默认为空（禁止委派）；设为 `["*"]` 时允许委派给除自身以外的所有 Agent。
 
 ---
@@ -124,7 +127,82 @@ metadata:
 
 ---
 
-## 4. 环境变量文件（`./.env`）
+## 4. MCP 服务器定义（`./mcp_servers/<name>.md`）
+
+`./mcp_servers/` 下去掉 `.md` 后缀的相对路径即服务器名称（支持子目录分组，例如 `./mcp_servers/corp/jira.md`）。每个文件通过 YAML Front Matter 定义传输协议与工具过滤规则，Markdown 正文可选填，激活时会自动注入系统提示词的 `<mcp_servers>` 段落中。
+
+原生零第三方依赖支持三种 MCP 传输协议：
+
+### 示例 1：`stdio`（本地子进程）
+
+```markdown
+---
+transport: stdio                 # stdio | sse | streamable-http
+description: 本地 SQLite 数据库查询服务
+command: npx
+args:
+  - "-y"
+  - "@modelcontextprotocol/server-sqlite"
+  - "app.db"
+env:                             # 可选显式环境变量（支持 ${VAR}，按进程环境 > ./.env 解析）
+  SQLITE_API_TOKEN: ${SQLITE_API_TOKEN}
+workdir: ""                      # 可选工作目录（默认使用当前用户 workspace）
+enabled: true                    # 可选（默认 true）
+timeout: 60s                     # 可选单次请求超时（默认 60s）
+approval: ask                    # ask（默认） | always | never
+tools: ["*"]                     # 可选远端工具白名单（支持通配符）
+disallowed_tools: []             # 可选远端工具黑名单（支持通配符）
+---
+当需要查看或查询用户工作区内的 SQLite 数据库时优先使用本服务。
+```
+
+### 示例 2：`sse`（经典 HTTP + SSE，2024-11-05）
+
+```markdown
+---
+transport: sse
+description: 内部传统 MCP SSE 端点
+url: https://mcp.internal.example.com/sse
+headers:
+  Authorization: Bearer ${INTERNAL_MCP_TOKEN}
+timeout: 60s
+approval: ask
+---
+修改内部记录前优先执行只读查询。
+```
+
+### 示例 3：`streamable-http`（现代 Streamable HTTP，2025-03-26 / 2025-06-18）
+
+```markdown
+---
+transport: streamable-http
+description: GitHub MCP 服务
+url: https://api.githubcopilot.com/mcp/
+headers:
+  Authorization: Bearer ${GITHUB_MCP_TOKEN}
+timeout: 60s
+approval: ask
+tools:
+  - "get_*"
+  - "list_*"
+  - "search_*"
+---
+使用 GitHub MCP 工具检索仓库、Issue 与 PR 信息。
+```
+
+### MCP 字段说明
+
+- **工具命名规则**：远端工具统一注册为 `mcp__<server>__<tool>`（非字母数字字符归一化为 `_`，超过 64 字符时按确定性哈希截断）。
+- **审批策略（`approval`）**：
+  - `ask`（默认）：若服务端将工具标注为 `annotations.readOnlyHint: true` 则视为只读免审批，其余工具触发审批。
+  - `always`：该服务器所有工具均视为有副作用（`ask` 模式弹窗确认，`readonly` 模式拦截）。
+  - `never`：该服务器所有工具均视为只读免审批。
+- **Linux 多 UID 隔离**：在容器模式下，`stdio` MCP 子进程自动继承当前用户的非 root UID/GID、清洗后的基础环境（仅叠加配置中显式声明的 `env:`）以及用户独立 `workspace/` 工作目录，且 `./mcp_servers/` 目录会被加固为 `0700 root:root`。
+- **连通性测试**：使用 `weft mcp tools <name>` 可发起实时握手并列出过滤后的远端工具清单。
+
+---
+
+## 5. 环境变量文件（`./.env`）
 
 `./.env` 使用标准 `KEY=VALUE` 格式保存本地开发密钥（支持 `#` 注释、`export KEY=VALUE`、单/双引号以及双引号内的 `\n`/`\r`/`\t` 转义）。
 
@@ -140,14 +218,14 @@ GEMINI_API_KEY=AIza...
 
 ---
 
-## 5. 配置校验（`weft check`）
+## 6. 配置校验（`weft check`）
 
 运行 `weft check`（或在 `weft setup` 中输入 `/check`）会自动检查：
 
-- YAML Front Matter 语法与受支持的 `provider` 协议。
-- 未设置的 `${VAR}` 环境变量引用及疑似硬编码 API Key。
+- YAML Front Matter 语法、受支持的 `provider` 协议以及 MCP 的 `transport` / `approval` / `command` / `url` 合法性。
+- `./models/*.md` 与 `./mcp_servers/*.md` 中未设置的 `${VAR}` 环境变量引用及疑似硬编码密钥。
 - `timeout` 为正时长、`max_turns`/`budget_tokens` 非负，以及 Anthropic `max_tokens > budget_tokens`。
-- Agent 未指定 `model:` 且缺少 `default: true` 默认模型、多个 `default: true` 声明，以及无效的 `model`、`tools`、`skills`、`subagents` 引用。
+- Agent 未指定 `model:` 且缺少 `default: true` 默认模型、多个 `default: true` 声明，以及无效的 `model`、`tools`、`skills`、`mcp_servers`、`subagents` 引用。
 - Skill 缺失 `description` 字段。
 
 ---

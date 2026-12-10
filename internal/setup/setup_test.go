@@ -43,6 +43,13 @@ func TestBootstrapRoot(t *testing.T) {
 		if len(skillEntries) != 0 {
 			t.Fatalf("expected skills/ to stay empty, got %d entries", len(skillEntries))
 		}
+		mcpEntries, err := os.ReadDir(filepath.Join(root, "mcp_servers"))
+		if err != nil {
+			t.Fatalf("read mcp_servers dir: %v", err)
+		}
+		if len(mcpEntries) != 0 {
+			t.Fatalf("expected mcp_servers/ to stay empty, got %d entries", len(mcpEntries))
+		}
 		for _, rel := range []string{".gitignore", ".dockerignore", "Dockerfile", "agents/default.md"} {
 			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
 				t.Fatalf("expected %s to exist: %v", rel, err)
@@ -64,7 +71,7 @@ func TestBootstrapRoot(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read Dockerfile: %v", err)
 		}
-		for _, want := range []string{"ghcr.io/yankeguo/weft:latest AS weft", "COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft", `ENTRYPOINT ["/usr/local/bin/weft"]`} {
+		for _, want := range []string{"ghcr.io/yankeguo/weft:latest AS weft", "COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft", "COPY mcp_servers/ ./mcp_servers/", `ENTRYPOINT ["/usr/local/bin/weft"]`} {
 			if !strings.Contains(string(dockerfileBytes), want) {
 				t.Fatalf("expected Dockerfile to contain %q:\n%s", want, string(dockerfileBytes))
 			}
@@ -106,7 +113,7 @@ func TestBootstrapRoot(t *testing.T) {
 		if res.PopulatedPlaceholders || len(res.CreatedFiles) != 0 {
 			t.Fatalf("expected no placeholders written, got %+v", res)
 		}
-		for _, d := range []string{"models", "agents", "skills"} {
+		for _, d := range []string{"models", "agents", "skills", "mcp_servers"} {
 			if info, err := os.Stat(filepath.Join(root, d)); err != nil || !info.IsDir() {
 				t.Fatalf("expected dir %s created", d)
 			}

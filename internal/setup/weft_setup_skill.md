@@ -1,6 +1,6 @@
 ---
 name: weft-setup-guide
-description: Authoritative specification of the weft filesystem layout, Markdown front matter schemas (models/, agents/, skills/), secret handling, and container conventions.
+description: Authoritative specification of the weft filesystem layout, Markdown front matter schemas (models/, agents/, skills/, mcp_servers/), secret handling, and container conventions.
 ---
 # weft Directory & Configuration Specification
 
@@ -29,6 +29,9 @@ Every `weft` root directory follows a strict, container-friendly layout:
 │       ├── scripts/              # Optional helper scripts
 │       ├── references/           # Optional reference documents
 │       └── assets/               # Optional templates/assets
+├── mcp_servers/                  # MCP server definitions: relative path without .md = server name.
+│   ├── filesystem.md             #   -> server name: "filesystem" (transport: stdio)
+│   └── github.md                 #   -> server name: "github" (transport: streamable-http or sse)
 └── data/                         # Runtime persistent data (single Docker VOLUME mount point).
     └── users/
         └── <user>/
@@ -82,10 +85,12 @@ Every `weft` root directory follows a strict, container-friendly layout:
   - `thinking` (optional): overrides the bound model's thinking configuration.
   - `temperature` (optional float): overrides the bound model's temperature.
   - `max_turns` (int, default `50`): maximum tool-calling iterations per user turn.
-  - `tools` (string list, optional): allowlist of built-in tools; omit or `["*"]` for all tools.
-  - `disallowed_tools` (string list, optional): denylist applied after `tools`.
+  - `tools` (string list, optional): allowlist of tools; omit or `["*"]` for all tools. Supports glob patterns such as `mcp__github__*`.
+  - `disallowed_tools` (string list, optional): denylist applied after `tools` (also supports glob patterns).
     - Built-in runtime tool names: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`, `delegate_agent`.
+    - MCP tools are exposed as `mcp__<server>__<tool>`.
   - `skills` (string list, optional): skill names exposed to this agent; omit or `["*"]` for all discovered skills.
+  - `mcp_servers` (string list, optional): MCP server names from `./mcp_servers/` connected for this agent. Omit or use `["*"]` for all enabled MCP servers; set `mcp_servers: []` to disable all MCP servers for this agent.
   - `subagents` (string list, optional): agent names this agent may delegate tasks to via `delegate_agent`; omit for none, `["*"]` for all except self.
 - **Markdown body**: the agent's system prompt / persona instructions.
 
@@ -100,7 +105,34 @@ Every `weft` root directory follows a strict, container-friendly layout:
   - `metadata` (optional arbitrary map)
 - **Markdown body**: actionable instructions, steps, templates, and references to companion files relative to the skill directory.
 
-## 5. Secret & Container Best Practices
+## 5. `./mcp_servers/<name>.md` Schema
+
+- **Server name**: relative file path under `mcp_servers/` without `.md` (supports flat `mcp_servers/github.md` or nested `mcp_servers/corp/jira.md`).
+- **Front matter** (YAML between `---` fences):
+  - `transport` (required): one of:
+    - `stdio` — local subprocess communicating via newline-delimited JSON-RPC 2.0 over stdin/stdout (inherits Linux multi-UID user sandboxing in container mode).
+    - `sse` — legacy MCP HTTP+SSE transport (2024-11-05): `GET` SSE stream (`event: endpoint`) + `POST` JSON-RPC messages.
+    - `streamable-http` — modern MCP Streamable HTTP transport (2025-03-26 / 2025-06-18): single HTTP endpoint supporting `application/json` and `text/event-stream` replies with `Mcp-Session-Id`.
+  - `enabled` (bool, default `true`): set `false` to disable without deleting the file.
+  - `description` (optional string): concise description shown in CLI/TUI and system prompt.
+  - `timeout` (optional duration, default `60s`): per-request timeout (e.g. `30s`, `2m`).
+  - `approval` (optional string, default `ask`):
+    - `ask` — require approval unless the server annotates the tool with `annotations.readOnlyHint: true`.
+    - `always` — always require approval (blocked under `--approval readonly`).
+    - `never` — treat all tools on this server as read-only / non-mutating.
+  - `tools` / `disallowed_tools` (optional string lists, glob-capable): filter remote tool names exposed by this server.
+  - **For `transport: stdio`**:
+    - `command` (required string, supports `${VAR}`): executable name or path.
+    - `args` (optional string list, supports `${VAR}`): command arguments.
+    - `env` (optional map, supports `${VAR}`): explicit environment variables passed to the subprocess. **NEVER hardcode secrets in `.md`**; reference `${SECRET_VAR}` and store values in `./.env`.
+    - `workdir` (optional string, supports `${VAR}`): working directory override (defaults to user workspace).
+  - **For `transport: sse` or `transport: streamable-http`**:
+    - `url` (required `http://` or `https://` URL, supports `${VAR}`).
+    - `headers` (optional map, supports `${VAR}`): HTTP headers such as `Authorization: Bearer ${API_TOKEN}`.
+- **Markdown body** (optional): usage guidance appended into `<mcp_servers>` in the system prompt whenever the server is active for an agent.
+- **Tool naming**: each exposed remote tool is registered as `mcp__<server>__<tool>` (non-alphanumeric characters normalized to `_`). Verify live connectivity and discovered tools with `weft mcp tools <name>`.
+
+## 6. Secret & Container Best Practices
 
 - Never commit `.env` or `./data/` to Git, and never bake them into Docker images. Keep `.gitignore` covering `.env`, `data/`, `bin/` and `.dockerignore` covering `.git`, `.gitignore`, `.dockerignore`, `.env`, `.env.*`, `data/`, `bin/`, `Dockerfile`.
 - `.env` is read only into weft's isolated config lookup map and is never leaked into `bash` tool subprocesses by default. Real OS environment variables always take precedence over `.env` (ideal for Docker/Kubernetes).
@@ -114,14 +146,15 @@ Every `weft` root directory follows a strict, container-friendly layout:
   COPY models/ ./models/
   COPY agents/ ./agents/
   COPY skills/ ./skills/
+  COPY mcp_servers/ ./mcp_servers/
   VOLUME ["/weft/data"]
   ENTRYPOINT ["/usr/local/bin/weft"]
   ```
 
-## 6. How to Assist the User in Setup Mode
+## 7. How to Assist the User in Setup Mode
 
 - Inspect existing files (`glob`, `read_file`) before proposing or making changes.
 - When the user asks to add a model, call `search_models_dev` first to retrieve exact model IDs, API URLs, context/output limits, vision support, reasoning efforts, and env variable names from `models.dev`.
-- Whenever you add or edit `./models/*.md`, `./agents/*.md`, or `./skills/*/SKILL.md`, ensure front matter YAML is valid and cross-references (`agent.model`, `agent.subagents`, `agent.skills`) match existing files.
-- Never put secret API key values in `.md` files; reference them as `${ENV_VAR}` and store local values in `./.env`.
+- Whenever you add or edit `./models/*.md`, `./agents/*.md`, `./skills/*/SKILL.md`, or `./mcp_servers/*.md`, ensure front matter YAML is valid and cross-references (`agent.model`, `agent.subagents`, `agent.skills`, `agent.mcp_servers`) match existing files.
+- Never put secret API key or token values in `.md` files; reference them as `${ENV_VAR}` and store local values in `./.env`.
 - Remind the user they can run `/check` to re-validate the directory or `/fix` to send remaining diagnostics into the conversation at any time.

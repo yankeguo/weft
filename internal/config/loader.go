@@ -15,11 +15,12 @@ import (
 )
 
 // IsWeftRoot reports whether dir looks like a weft root directory
-// (containing at least one of ./models, ./agents, or ./skills).
+// (containing at least one of ./models, ./agents, ./skills, or ./mcp_servers).
 func IsWeftRoot(dir string) bool {
 	return dirExists(filepath.Join(dir, "models")) ||
 		dirExists(filepath.Join(dir, "agents")) ||
-		dirExists(filepath.Join(dir, "skills"))
+		dirExists(filepath.Join(dir, "skills")) ||
+		dirExists(filepath.Join(dir, "mcp_servers"))
 }
 
 // Load discovers and parses all filesystem configurations from rootDir (defaulting to os.Getwd()).
@@ -37,10 +38,11 @@ func Load(rootDir string) (*Registry, error) {
 	}
 
 	reg := &Registry{
-		RootDir: absRoot,
-		Models:  make(map[string]*ModelConfig),
-		Agents:  make(map[string]*AgentConfig),
-		Skills:  make(map[string]*SkillConfig),
+		RootDir:    absRoot,
+		Models:     make(map[string]*ModelConfig),
+		Agents:     make(map[string]*AgentConfig),
+		Skills:     make(map[string]*SkillConfig),
+		MCPServers: make(map[string]*MCPServerConfig),
 	}
 
 	// Load optional .env in rootDir (isolated from os.Environ).
@@ -58,6 +60,7 @@ func Load(rootDir string) (*Registry, error) {
 	loadModelsDir(reg, filepath.Join(absRoot, "models"), lookup)
 	loadAgentsDir(reg, filepath.Join(absRoot, "agents"))
 	loadSkillsDir(reg, filepath.Join(absRoot, "skills"))
+	loadMCPServersDir(reg, filepath.Join(absRoot, "mcp_servers"), lookup)
 
 	return reg, nil
 }
@@ -257,6 +260,7 @@ type rawAgentFrontMatter struct {
 	Tools           []string        `yaml:"tools"`
 	DisallowedTools []string        `yaml:"disallowed_tools"`
 	Skills          []string        `yaml:"skills"`
+	MCPServers      []string        `yaml:"mcp_servers"`
 	Subagents       []string        `yaml:"subagents"`
 	MaxTurns        int             `yaml:"max_turns"`
 	Temperature     *float64        `yaml:"temperature"`
@@ -308,6 +312,7 @@ func loadAgentsDir(reg *Registry, dir string) {
 			Tools:           fm.Tools,
 			DisallowedTools: fm.DisallowedTools,
 			Skills:          fm.Skills,
+			MCPServers:      fm.MCPServers,
 			Subagents:       fm.Subagents,
 			MaxTurns:        fm.MaxTurns,
 			Temperature:     fm.Temperature,
@@ -368,6 +373,154 @@ func loadSkillsDir(reg *Registry, dir string) {
 			Files:       files,
 		}
 	}
+}
+
+type rawMCPServerFrontMatter struct {
+	Description     string            `yaml:"description"`
+	Transport       string            `yaml:"transport"`
+	Type            string            `yaml:"type"`
+	Protocol        string            `yaml:"protocol"`
+	Enabled         *bool             `yaml:"enabled"`
+	Timeout         string            `yaml:"timeout"`
+	Command         string            `yaml:"command"`
+	Args            []string          `yaml:"args"`
+	Env             map[string]string `yaml:"env"`
+	WorkDir         string            `yaml:"workdir"`
+	URL             string            `yaml:"url"`
+	Headers         map[string]string `yaml:"headers"`
+	Tools           []string          `yaml:"tools"`
+	DisallowedTools []string          `yaml:"disallowed_tools"`
+	Approval        string            `yaml:"approval"`
+}
+
+func loadMCPServersDir(reg *Registry, dir string, lookup func(string) (string, bool)) {
+	if !dirExists(dir) {
+		return
+	}
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
+			return nil
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".") && path != dir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".") || !strings.EqualFold(filepath.Ext(d.Name()), ".md") {
+			return nil
+		}
+
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return nil
+		}
+		name := strings.TrimSuffix(filepath.ToSlash(rel), filepath.Ext(rel))
+
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
+			return nil
+		}
+		fm, body, hasFM, err := frontmatter.Decode[rawMCPServerFrontMatter](raw)
+		if err != nil {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: err.Error()})
+			return nil
+		}
+		if !hasFM {
+			reg.Diagnostics = append(reg.Diagnostics, Diagnostic{Severity: "error", File: path, Message: "mcp_server file is missing YAML front matter"})
+			return nil
+		}
+
+		rawTransport := strings.TrimSpace(fm.Transport)
+		if rawTransport == "" {
+			rawTransport = strings.TrimSpace(fm.Type)
+		}
+		if rawTransport == "" {
+			rawTransport = strings.TrimSpace(fm.Protocol)
+		}
+		transport := NormalizeMCPTransport(rawTransport)
+
+		enabled := true
+		if fm.Enabled != nil {
+			enabled = *fm.Enabled
+		}
+
+		var timeout time.Duration
+		if strings.TrimSpace(fm.Timeout) != "" {
+			d, err := time.ParseDuration(strings.TrimSpace(fm.Timeout))
+			if err != nil || d <= 0 {
+				msg := fmt.Sprintf("invalid timeout %q: must be a positive duration", fm.Timeout)
+				if err != nil {
+					msg = fmt.Sprintf("invalid timeout %q: %v", fm.Timeout, err)
+				}
+				reg.Diagnostics = append(reg.Diagnostics, Diagnostic{
+					Severity: "error",
+					File:     path,
+					Message:  msg,
+				})
+			} else {
+				timeout = d
+			}
+		}
+
+		var missing []string
+		cmdExpanded, m1 := dotenv.Expand(strings.TrimSpace(fm.Command), lookup)
+		missing = append(missing, m1...)
+		urlExpanded, m2 := dotenv.Expand(strings.TrimSpace(fm.URL), lookup)
+		missing = append(missing, m2...)
+		workDirExpanded, m3 := dotenv.Expand(strings.TrimSpace(fm.WorkDir), lookup)
+		missing = append(missing, m3...)
+
+		argsExpanded := make([]string, 0, len(fm.Args))
+		for _, a := range fm.Args {
+			ea, ma := dotenv.Expand(a, lookup)
+			missing = append(missing, ma...)
+			argsExpanded = append(argsExpanded, ea)
+		}
+
+		envExpanded := make(map[string]string, len(fm.Env))
+		rawEnv := make(map[string]string, len(fm.Env))
+		for k, v := range fm.Env {
+			rawEnv[k] = v
+			ev, me := dotenv.Expand(v, lookup)
+			missing = append(missing, me...)
+			envExpanded[k] = ev
+		}
+
+		headersExpanded := make(map[string]string, len(fm.Headers))
+		rawHeaders := make(map[string]string, len(fm.Headers))
+		for k, v := range fm.Headers {
+			rawHeaders[k] = v
+			ev, mh := dotenv.Expand(v, lookup)
+			missing = append(missing, mh...)
+			headersExpanded[k] = ev
+		}
+
+		reg.MCPServers[name] = &MCPServerConfig{
+			Name:            name,
+			SourcePath:      path,
+			Description:     strings.TrimSpace(fm.Description),
+			Transport:       transport,
+			Enabled:         enabled,
+			Timeout:         timeout,
+			Command:         cmdExpanded,
+			Args:            argsExpanded,
+			Env:             envExpanded,
+			RawEnv:          rawEnv,
+			WorkDir:         workDirExpanded,
+			URL:             urlExpanded,
+			Headers:         headersExpanded,
+			RawHeaders:      rawHeaders,
+			Tools:           fm.Tools,
+			DisallowedTools: fm.DisallowedTools,
+			Approval:        strings.ToLower(strings.TrimSpace(fm.Approval)),
+			MissingEnvVars:  dedupeStrings(missing),
+			Instructions:    strings.TrimSpace(body),
+		}
+		return nil
+	})
 }
 
 func listCompanionFiles(skillDir string) []string {

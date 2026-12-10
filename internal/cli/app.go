@@ -117,7 +117,7 @@ func (a *App) loadRootConfig() (*config.Registry, error) {
 		return nil, err
 	}
 	if !config.IsWeftRoot(rootDir) {
-		return nil, fmt.Errorf("current directory %s is not a weft root (expected ./models, ./agents, or ./skills); run from your weft root directory or run `weft setup`", rootDir)
+		return nil, fmt.Errorf("current directory %s is not a weft root (expected ./models, ./agents, ./skills, or ./mcp_servers); run from your weft root directory or run `weft setup`", rootDir)
 	}
 	return config.Load(rootDir)
 }
@@ -189,6 +189,8 @@ func (a *App) Run(ctx context.Context, args []string) error {
 		return a.cmdAgents(base, rest)
 	case "skills":
 		return a.cmdSkills(base, rest)
+	case "mcp", "mcp-servers", "mcp_servers":
+		return a.cmdMCP(ctx, base, rest)
 	case "sessions":
 		return a.cmdSessions(base, rest)
 	case "run":
@@ -232,7 +234,7 @@ func (a *App) version() string {
 func (a *App) printUsage() {
 	fmt.Fprintf(a.Stdout, `weft %s — filesystem-configured AI agent in Go
 
-Must be invoked from a weft root directory containing ./models, ./agents, or ./skills.
+Must be invoked from a weft root directory containing ./models, ./agents, ./skills, or ./mcp_servers.
 At startup, working directory automatically switches to ./data/users/<user>/workspace/.
 
 Usage:
@@ -243,6 +245,7 @@ Usage:
   weft models [show <name>]         List or inspect models in ./models/
   weft agents [show <name>]         List or inspect agents in ./agents/
   weft skills [show <name>]         List or inspect skills in ./skills/
+  weft mcp [list|show|tools]        List, inspect, or test MCP servers in ./mcp_servers/
   weft sessions [list|show|delete]  Manage persisted sessions under ./data/users/<user>/sessions/
 
 Common Flags:

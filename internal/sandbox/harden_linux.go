@@ -48,6 +48,9 @@ func HardenRoot(rootDir string) error {
 	if err := tightenIfExists(filepath.Join(absRoot, "agents"), 0o700, 0, 0); err != nil {
 		return err
 	}
+	if err := tightenIfExists(filepath.Join(absRoot, "mcp_servers"), 0o700, 0, 0); err != nil {
+		return err
+	}
 
 	// Skills directory: traverse-only at top level (0711) so users cannot enumerate
 	// ungranted skills, and read-only (0755 dirs, 0644/0755 files) inside each skill

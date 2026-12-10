@@ -58,7 +58,7 @@ type setupState struct {
 }
 
 // Run executes the complete `weft setup` lifecycle in opts.RootDir:
-// 1. Ensure models/, agents/, skills/ exist; populate starter placeholders (excluding models/) if all are empty.
+// 1. Ensure models/, agents/, skills/, mcp_servers/ exist; populate starter placeholders (excluding models/) if all are empty.
 // 2. Always show the unified model selector (default models pinned first, plus "+ Configure a new model (models.dev wizard)").
 // 3. Validate the weft directory and display all discovered issues before entering the Setup TUI/REPL.
 // 4. Enter Setup TUI (full-screen Bubble Tea + Glamour on TTY; clean scanner REPL on non-TTY) directly on RootDir
@@ -315,10 +315,11 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 	case "/help", "/h":
 		fmt.Fprint(st.opts.Stdout, `Setup Commands:
   /fix [note]  Inject current config check issues into conversation and ask assistant to help fix them
-  /check       Validate all ./models, ./agents, ./skills, and env references
+  /check       Validate all ./models, ./agents, ./skills, ./mcp_servers, and env references
   /models      List current models in ./models/
   /agents      List current agents in ./agents/
   /skills      List current skills in ./skills/
+  /mcp         List current MCP servers in ./mcp_servers/
   /clear       Clear current setup conversation history
   /usage       Show cumulative token usage for this setup session
   /exit        Exit setup mode
@@ -342,8 +343,8 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 			return false, err
 		}
 		fmt.Fprintf(st.opts.Stdout, "Root dir:   %s\n", reg.RootDir)
-		fmt.Fprintf(st.opts.Stdout, "Discovered: %d model(s), %d agent(s), %d skill(s)\n",
-			len(reg.Models), len(reg.Agents), len(reg.Skills))
+		fmt.Fprintf(st.opts.Stdout, "Discovered: %d model(s), %d agent(s), %d skill(s), %d mcp server(s)\n",
+			len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers))
 		diags := reg.Validate()
 		if len(diags) == 0 {
 			fmt.Fprintln(st.opts.Stdout, "Status: OK (no errors or warnings)")
@@ -420,6 +421,23 @@ func (st *setupState) handleSlashCommand(ctx context.Context, line string) (bool
 		for _, n := range names {
 			sk := reg.Skills[n]
 			fmt.Fprintf(tw, "%s\t%d\t%s\n", sk.Name, len(sk.Files), sk.Description)
+		}
+		return false, tw.Flush()
+	case "/mcp":
+		reg, err := config.Load(st.rootDir)
+		if err != nil {
+			return false, err
+		}
+		names := reg.MCPServerNames()
+		if len(names) == 0 {
+			fmt.Fprintln(st.opts.Stdout, "No MCP servers in ./mcp_servers/.")
+			return false, nil
+		}
+		tw := tabwriter.NewWriter(st.opts.Stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "NAME\tTRANSPORT\tENABLED\tAPPROVAL\tTARGET")
+		for _, n := range names {
+			srv := reg.MCPServers[n]
+			fmt.Fprintf(tw, "%s\t%s\t%v\t%s\t%s\n", srv.Name, srv.Transport, srv.Enabled, srv.EffectiveApproval(), srv.TargetSummary())
 		}
 		return false, tw.Flush()
 	case "/clear":
@@ -500,10 +518,11 @@ type setupTUIController struct {
 
 var setupSlashCommands = []tui.SlashCommand{
 	{Name: "/fix", ArgsHint: "[note]", Description: "Send current config check issues to assistant to fix"},
-	{Name: "/check", Description: "Validate ./models, ./agents, ./skills, and env vars"},
+	{Name: "/check", Description: "Validate ./models, ./agents, ./skills, ./mcp_servers, and env vars"},
 	{Name: "/models", Description: "List configured models in ./models/"},
 	{Name: "/agents", Description: "List configured agents in ./agents/"},
 	{Name: "/skills", Description: "List configured skills in ./skills/"},
+	{Name: "/mcp", Description: "List configured MCP servers in ./mcp_servers/"},
 	{Name: "/clear", Description: "Clear current setup conversation history"},
 	{Name: "/usage", Description: "Show cumulative token usage for this setup session"},
 	{Name: "/help", Description: "Show setup commands and keyboard shortcuts"},
@@ -655,8 +674,8 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 			return tui.CommandResult{Output: err.Error(), IsError: true}
 		}
 		diags := reg.Validate()
-		summary := fmt.Sprintf("Discovered %d model(s), %d agent(s), %d skill(s).",
-			len(reg.Models), len(reg.Agents), len(reg.Skills))
+		summary := fmt.Sprintf("Discovered %d model(s), %d agent(s), %d skill(s), %d mcp server(s).",
+			len(reg.Models), len(reg.Agents), len(reg.Skills), len(reg.MCPServers))
 		if len(diags) == 0 {
 			return tui.CommandResult{
 				Output:    summary + " Config check: OK (no errors or warnings).",
@@ -732,6 +751,24 @@ func (c *setupTUIController) HandleCommand(_ context.Context, line string) tui.C
 		for _, n := range names {
 			sk := reg.Skills[n]
 			fmt.Fprintf(&sb, "| `%s` | %d | %s |\n", sk.Name, len(sk.Files), sk.Description)
+		}
+		return tui.CommandResult{Output: sb.String()}
+
+	case "/mcp":
+		reg, err := config.Load(c.st.rootDir)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		names := reg.MCPServerNames()
+		if len(names) == 0 {
+			return tui.CommandResult{Output: "No MCP servers in `./mcp_servers/`."}
+		}
+		var sb strings.Builder
+		sb.WriteString("| Name | Transport | Enabled | Approval | Target |\n| --- | --- | --- | --- | --- |\n")
+		for _, n := range names {
+			srv := reg.MCPServers[n]
+			fmt.Fprintf(&sb, "| `%s` | `%s` | `%v` | `%s` | `%s` |\n",
+				srv.Name, srv.Transport, srv.Enabled, srv.EffectiveApproval(), srv.TargetSummary())
 		}
 		return tui.CommandResult{Output: sb.String()}
 
