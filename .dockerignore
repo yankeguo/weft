@@ -1,0 +1,12 @@
+.git
+.github
+.gitignore
+.env
+bin/
+data/
+docs/
+LICENSE
+README.md
+README.zh.md
+Dockerfile
+.dockerignore

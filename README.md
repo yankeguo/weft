@@ -52,6 +52,39 @@ weft run --agent default -i ./screenshot.png --output json "Analyze this layout"
 weft run --user feishu_ou_123 -y "Create notes.md in my workspace"
 ```
 
+## Container Usage (Multi-Stage Fat Image)
+
+The official image (`ghcr.io/yankeguo/weft:latest`, or pinned `ghcr.io/yankeguo/weft:<version>`) is intentionally lightweight (Alpine + a single static `CGO_ENABLED=0` binary at `/usr/local/bin/weft`).
+
+When your agent needs a rich ("fat") runtime environment—such as `python3`, `node`, `git`, `jq`, or custom internal CLIs—pull the static `weft` binary into your own base image via a multi-stage `Dockerfile` and run `weft` as the container's main process:
+
+```dockerfile
+FROM ghcr.io/yankeguo/weft:latest AS weft
+
+# Start from any fat base image containing the tools your agent needs
+FROM ubuntu:24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates git curl jq python3 \
+ && rm -rf /var/lib/apt/lists/*
+
+# Copy the static weft binary (works across glibc and musl images)
+COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft
+
+WORKDIR /weft
+COPY models/ ./models/
+COPY agents/ ./agents/
+COPY skills/ ./skills/
+
+VOLUME ["/weft/data"]
+ENTRYPOINT ["/usr/local/bin/weft"]
+```
+
+```bash
+docker build -t my-agent .
+docker run --rm -it -e ANTHROPIC_API_KEY -v my-agent-data:/weft/data my-agent
+```
+
 ## Documentation
 
 - [Architecture & Design](./docs/architecture.md) — Single-root contract, containerization, multi-user storage, secret isolation, LLM protocols, and tools.

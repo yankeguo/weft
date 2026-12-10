@@ -43,13 +43,42 @@
 
 ### 容器打包思路
 
-由于全部静态配置均位于根目录，而全部可变运行时数据均收敛在 `./data/`，配置目录本身即可直接作为镜像构建上下文：
+官方多架构镜像（`linux/amd64`、`linux/arm64`）发布至 GHCR：
+
+- `ghcr.io/yankeguo/weft:latest` — 由 `main` 主分支构建推送
+- `ghcr.io/yankeguo/weft:<version>` — 由 Git Tag 去除前缀 `v` 后构建推送（例如 `v0.2.0` → `0.2.0`）
+
+由于全部静态配置均位于根目录，而全部可变运行时数据均收敛在 `./data/`，支持两种常见打包方式：
+
+1. **基于官方轻量镜像直接构建**（极小 Alpine 体积）：
 
 ```dockerfile
-FROM your-registry/weft:latest
+FROM ghcr.io/yankeguo/weft:latest
 WORKDIR /weft
-ADD . .
+COPY models/ ./models/
+COPY agents/ ./agents/
+COPY skills/ ./skills/
 VOLUME ["/weft/data"]
+```
+
+2. **Multi-Stage 嵌入自定义 Fat 镜像**（推荐：当 `bash` 工具需要 Python、Node、Git 或业务 CLI 时）：直接从官方镜像拷贝零依赖静态二进制 `/usr/local/bin/weft` 到任意 fat 基础镜像，并设置 `ENTRYPOINT ["/usr/local/bin/weft"]` 让 `weft` 作为主进程运行：
+
+```dockerfile
+FROM ghcr.io/yankeguo/weft:latest AS weft
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends git curl jq \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft
+
+WORKDIR /weft
+COPY models/ ./models/
+COPY agents/ ./agents/
+COPY skills/ ./skills/
+
+VOLUME ["/weft/data"]
+ENTRYPOINT ["/usr/local/bin/weft"]
 ```
 
 运行时通过容器环境变量注入 API Key（进程环境变量始终优先于 `./.env`）。

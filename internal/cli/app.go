@@ -16,7 +16,8 @@ import (
 	"github.com/yankeguo/weft/internal/tools"
 )
 
-const DefaultVersion = "0.1.0"
+// DefaultVersion is the fallback CLI version; overridden at build time via -ldflags.
+var DefaultVersion = "0.1.0"
 
 // App wires IO streams and runtime dependencies for the weft CLI.
 type App struct {

@@ -52,6 +52,39 @@ weft run --agent default -i ./screenshot.png --output json "分析这个界面�
 weft run --user feishu_ou_123 -y "在我的 workspace 里创建 notes.md"
 ```
 
+## 容器化使用（Multi-Stage 嵌入自定义 Fat 镜像）
+
+官方镜像 `ghcr.io/yankeguo/weft:latest`（以及按版本发布的 `ghcr.io/yankeguo/weft:<version>`）本身是极轻量化镜像（Alpine + 位于 `/usr/local/bin/weft` 的 `CGO_ENABLED=0` 静态二进制）。
+
+实际场景中，智能体通常需要丰富的工具链（如 `python3`、`node`、`git`、`jq` 或内部 CLI）。推荐通过 Docker **multi-stage** 直接从官方镜像拷贝静态 `weft` 二进制到你自己的 **fat 基础镜像** 中，并将 `weft` 作为容器主进程（`ENTRYPOINT`）：
+
+```dockerfile
+FROM ghcr.io/yankeguo/weft:latest AS weft
+
+# 选用任意包含所需工具链的 fat 基础镜像（Ubuntu / Debian / Python / Node 等均可）
+FROM ubuntu:24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates git curl jq python3 \
+ && rm -rf /var/lib/apt/lists/*
+
+# 拷贝零依赖静态二进制（同时兼容 glibc 与 musl 镜像）
+COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft
+
+WORKDIR /weft
+COPY models/ ./models/
+COPY agents/ ./agents/
+COPY skills/ ./skills/
+
+VOLUME ["/weft/data"]
+ENTRYPOINT ["/usr/local/bin/weft"]
+```
+
+```bash
+docker build -t my-agent .
+docker run --rm -it -e ANTHROPIC_API_KEY -v my-agent-data:/weft/data my-agent
+```
+
 ## 详细文档
 
 - [架构与核心设计](./docs/architecture.zh.md) — 单一根目录契约、容器化部署、多用户与会话资产存储、凭据隔离、多协议 LLM 层与内置工具。

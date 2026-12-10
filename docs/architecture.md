@@ -43,13 +43,42 @@ English | [简体中文](./architecture.zh.md) · [Back to README](../README.md)
 
 ### Container Packaging
 
-Because all configuration lives directly in the root and all mutable runtime data is confined to `./data/`, the root directory can serve directly as a Docker build context:
+Official multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR:
+
+- `ghcr.io/yankeguo/weft:latest` — built from `main`
+- `ghcr.io/yankeguo/weft:<version>` — built from git tags with any leading `v` trimmed (e.g. `v0.2.0` → `0.2.0`)
+
+Because all configuration lives directly in the root and all mutable runtime data is confined to `./data/`, you can package your agent in two ways:
+
+1. **Direct lightweight image** (minimal Alpine footprint):
 
 ```dockerfile
-FROM your-registry/weft:latest
+FROM ghcr.io/yankeguo/weft:latest
 WORKDIR /weft
-ADD . .
+COPY models/ ./models/
+COPY agents/ ./agents/
+COPY skills/ ./skills/
 VOLUME ["/weft/data"]
+```
+
+2. **Multi-stage fat image** (recommended when the agent's `bash` tool needs Python, Node, Git, or domain CLIs): copy the static `CGO_ENABLED=0` binary `/usr/local/bin/weft` into any fat base image and set `ENTRYPOINT ["/usr/local/bin/weft"]` so `weft` runs as the container's main process:
+
+```dockerfile
+FROM ghcr.io/yankeguo/weft:latest AS weft
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends git curl jq \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=weft /usr/local/bin/weft /usr/local/bin/weft
+
+WORKDIR /weft
+COPY models/ ./models/
+COPY agents/ ./agents/
+COPY skills/ ./skills/
+
+VOLUME ["/weft/data"]
+ENTRYPOINT ["/usr/local/bin/weft"]
 ```
 
 Inject API keys via container environment variables at runtime (process environment variables always override `./.env`).
