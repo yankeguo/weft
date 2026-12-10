@@ -59,6 +59,7 @@ type ExecContext struct {
 	PathPolicy     func(op, absPath string) error // Optional hook for custom path enforcement
 	Sandbox        *sandbox.FS                    // Kernel-confined os.Root filesystem for user sessions
 	Isolation      *sandbox.UserIsolation         // Per-user UID/GID and scrubbed bash environment
+	UserEnv        map[string]string              // Per-user environment variables (key existence checked by load_skill)
 	SubagentRunner SubagentRunner
 	Depth          int
 	MaxDepth       int

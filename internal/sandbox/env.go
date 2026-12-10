@@ -171,10 +171,7 @@ func ResolveBashEnvPass(rootDir string) (spec string, keys []string, values map[
 }
 
 func isPassableCandidate(key string) bool {
-	if key == "" || reservedSandboxEnvKeys[key] || blockedBashEnvKeys[key] || strings.HasPrefix(key, "WEFT_") {
-		return false
-	}
-	return true
+	return !dotenv.IsReservedOrBlockedEnvKey(key)
 }
 
 func matchesAnyPattern(patterns []string, key string) bool {
@@ -294,6 +291,33 @@ func BuildBashEnv(iso *UserIsolation, workDir string) []string {
 		}
 		env = append(env, key+"="+extraVals[key])
 		seen[key] = true
+	}
+
+	// Append per-user environment variables (from ./data/users/<user>/env.json),
+	// overriding earlier non-reserved entries while still enforcing the sandbox blocklist.
+	if iso != nil && len(iso.UserEnv) > 0 {
+		userKeys := make([]string, 0, len(iso.UserEnv))
+		for k := range iso.UserEnv {
+			if dotenv.ValidateUserEnvKey(k) == nil {
+				userKeys = append(userKeys, k)
+			}
+		}
+		slices.Sort(userKeys)
+		for _, key := range userKeys {
+			val := iso.UserEnv[key]
+			prefix := key + "="
+			replaced := false
+			for i, entry := range env {
+				if strings.HasPrefix(entry, prefix) {
+					env[i] = prefix + val
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				env = append(env, prefix+val)
+			}
+		}
 	}
 
 	return env

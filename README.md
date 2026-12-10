@@ -30,6 +30,7 @@ Every model endpoint, agent persona, thinking policy, multimodal capability, ski
 └── data/                 # Runtime state (mount a single Volume here in containers)
     ├── channels/<name>/  # Per-channel persistent state (threads.json, dedup.json, approvals.json)
     └── users/<user>/
+        ├── env.json      # Per-user secrets/env vars set via `/set` (0600 root:root)
         ├── workspace/    # Working directory switched into automatically at startup
         └── sessions/<id>/{session.jsonl, assets/}
 ```

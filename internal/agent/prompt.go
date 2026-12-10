@@ -3,10 +3,12 @@ package agent
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/yankeguo/weft/internal/config"
+	"github.com/yankeguo/weft/internal/session"
 )
 
 // ComposeSystemPrompt builds the complete system prompt in deterministic order:
@@ -24,6 +26,7 @@ func ComposeSystemPrompt(reg *config.Registry, ag *config.AgentConfig, model *co
 // PromptOptions supplies optional runtime sections for system prompt assembly.
 type PromptOptions struct {
 	ServerInstructions map[string]string
+	UnavailableMCP     map[string][]config.UserEnvSpec
 	ChannelContext     string
 }
 
@@ -96,7 +99,15 @@ func ComposeSystemPromptWithOptions(
 				if desc == "" {
 					desc = "(no description)"
 				}
-				fmt.Fprintf(&sb, "- %s: %s (location: %s)\n", sk.Name, desc, sk.FilePath)
+				if len(sk.UserEnv) > 0 {
+					envNames := make([]string, 0, len(sk.UserEnv))
+					for _, sp := range sk.UserEnv {
+						envNames = append(envNames, sp.Name)
+					}
+					fmt.Fprintf(&sb, "- %s: %s (location: %s; user_env: %s)\n", sk.Name, desc, sk.FilePath, strings.Join(envNames, ", "))
+				} else {
+					fmt.Fprintf(&sb, "- %s: %s (location: %s)\n", sk.Name, desc, sk.FilePath)
+				}
 			}
 			sb.WriteString("</available_skills>")
 			sections = append(sections, sb.String())
@@ -122,11 +133,30 @@ func ComposeSystemPromptWithOptions(
 		}
 	}
 
-	// 6. Active MCP server usage guidance (Markdown body and/or server initialize instructions)
+	// 6. Active MCP server usage guidance (Markdown body, server initialize instructions,
+	// or setup hints for servers awaiting per-user credentials)
 	if reg != nil && toolsEnabled {
 		mcps := PermittedMCPServers(reg, ag)
 		var mcpNotes []string
 		for _, srv := range mcps {
+			if missing := opts.UnavailableMCP[srv.Name]; len(missing) > 0 {
+				var sb strings.Builder
+				fmt.Fprintf(&sb, "## MCP Server: %s (unavailable — missing user credentials)\n", srv.Name)
+				if srv.Description != "" {
+					fmt.Fprintf(&sb, "Description: %s\n", singleLineText(srv.Description))
+				}
+				sb.WriteString("This MCP server is disabled for the current user until the following required user environment variable(s) are set:\n")
+				for _, spec := range missing {
+					if spec.Hint != "" {
+						fmt.Fprintf(&sb, "- `%s`: %s (set with `/set %s <value>`)\n", spec.Name, spec.Hint, spec.Name)
+					} else {
+						fmt.Fprintf(&sb, "- `%s` (set with `/set %s <value>`)\n", spec.Name, spec.Name)
+					}
+				}
+				sb.WriteString("If the user's request depends on this MCP server, share the hint(s) above and ask the user to run `/set <KEY> <value>` and then retry.")
+				mcpNotes = append(mcpNotes, sb.String())
+				continue
+			}
 			var parts []string
 			if srv.Instructions != "" {
 				parts = append(parts, srv.Instructions)
@@ -189,6 +219,116 @@ func PermittedSkills(reg *config.Registry, ag *config.AgentConfig) []*config.Ski
 		}
 	}
 	return out
+}
+
+// DeclaredUserEnv represents an aggregated user_env declaration across permitted
+// skills and MCP servers for display in `/env` and CLI listings.
+type DeclaredUserEnv struct {
+	Spec    config.UserEnvSpec
+	Sources []string // e.g. "skill:uploader", "mcp:remote"
+}
+
+// CollectDeclaredUserEnv aggregates all user_env declarations across the active agent's
+// permitted skills and enabled MCP servers in deterministic order.
+func CollectDeclaredUserEnv(reg *config.Registry, ag *config.AgentConfig) []DeclaredUserEnv {
+	if reg == nil {
+		return nil
+	}
+	var order []string
+	byName := make(map[string]*DeclaredUserEnv)
+	add := func(spec config.UserEnvSpec, source string) {
+		if spec.Name == "" {
+			return
+		}
+		entry, ok := byName[spec.Name]
+		if !ok {
+			entry = &DeclaredUserEnv{Spec: spec}
+			byName[spec.Name] = entry
+			order = append(order, spec.Name)
+		} else {
+			if entry.Spec.Hint == "" && spec.Hint != "" {
+				entry.Spec.Hint = spec.Hint
+			}
+			if spec.Required {
+				entry.Spec.Required = true
+			}
+			if spec.Secret {
+				entry.Spec.Secret = true
+			}
+		}
+		entry.Sources = append(entry.Sources, source)
+	}
+	for _, sk := range PermittedSkills(reg, ag) {
+		for _, sp := range sk.UserEnv {
+			add(sp, "skill:"+sk.Name)
+		}
+	}
+	for _, srv := range PermittedMCPServers(reg, ag) {
+		for _, sp := range srv.UserEnv {
+			add(sp, "mcp:"+srv.Name)
+		}
+	}
+	out := make([]DeclaredUserEnv, 0, len(order))
+	for _, name := range order {
+		out = append(out, *byName[name])
+	}
+	return out
+}
+
+// FormatUserEnvReport renders a secret-safe Markdown overview of declared and configured
+// per-user environment variables for `/env`.
+func FormatUserEnvReport(reg *config.Registry, ag *config.AgentConfig, userEnv map[string]string, user string) string {
+	declared := CollectDeclaredUserEnv(reg, ag)
+	declaredSet := make(map[string]bool, len(declared))
+	var sb strings.Builder
+
+	if len(declared) > 0 {
+		sb.WriteString("Declared user environment variables:\n")
+		for _, item := range declared {
+			declaredSet[item.Spec.Name] = true
+			src := strings.Join(item.Sources, ", ")
+			if val, ok := userEnv[item.Spec.Name]; ok && val != "" {
+				preview := session.MaskEnvValue(val)
+				if !item.Spec.Secret {
+					preview = val
+				}
+				fmt.Fprintf(&sb, "- `%s` (%s): **SET** (`%s`)\n", item.Spec.Name, src, preview)
+			} else {
+				req := "required"
+				if !item.Spec.Required {
+					req = "optional"
+				}
+				if item.Spec.Hint != "" {
+					fmt.Fprintf(&sb, "- `%s` (%s, %s): **NOT SET** — %s\n", item.Spec.Name, src, req, item.Spec.Hint)
+				} else {
+					fmt.Fprintf(&sb, "- `%s` (%s, %s): **NOT SET**\n", item.Spec.Name, src, req)
+				}
+			}
+		}
+	}
+
+	var extraKeys []string
+	for k, v := range userEnv {
+		if !declaredSet[k] && v != "" {
+			extraKeys = append(extraKeys, k)
+		}
+	}
+	slices.Sort(extraKeys)
+	if len(extraKeys) > 0 {
+		if sb.Len() > 0 {
+			sb.WriteString("\n")
+		}
+		sb.WriteString("Additional configured variables:\n")
+		for _, k := range extraKeys {
+			fmt.Fprintf(&sb, "- `%s`: **SET** (`%s`)\n", k, session.MaskEnvValue(userEnv[k]))
+		}
+	}
+
+	if sb.Len() == 0 {
+		fmt.Fprintf(&sb, "No user environment variables declared or configured for `%s`.\n", user)
+	}
+	sb.WriteString("\nUse `/set <KEY> <VALUE>` to save or `/unset <KEY>` to remove.")
+	return sb.String()
 }
 
 // PermittedSubagents returns all agents from reg that ag is allowed to delegate to, sorted by name.

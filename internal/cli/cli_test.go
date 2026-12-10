@@ -600,3 +600,89 @@ func TestCLIChannelsAndServeHTTP(t *testing.T) {
 		t.Fatal("weft serve did not shut down cleanly")
 	}
 }
+
+func TestCLIEnvCommandsAndShowUserEnv(t *testing.T) {
+	root := t.TempDir()
+	writeFile := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(filepath.Join(root, "models", "m1.md"), `---
+provider: openai
+default: true
+---
+`)
+	writeFile(filepath.Join(root, "skills", "uploader", "SKILL.md"), `---
+name: uploader
+description: Upload files
+user_env:
+  UPLOAD_TOKEN: 去 https://upload-manager.example.com/access_keys 获取
+---
+Use curl -H "X-API-Key: $UPLOAD_TOKEN" ...
+`)
+	writeFile(filepath.Join(root, "mcp_servers", "remote.md"), `---
+transport: streamable-http
+url: https://mcp.example.com/mcp
+user_env:
+  MY_MCP_TOKEN: 去 https://mcp.example.com/keys 获取
+headers:
+  Authorization: "Bearer $MY_MCP_TOKEN"
+---
+`)
+
+	runCLI := func(args ...string) (string, error) {
+		var out, errBuf bytes.Buffer
+		app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, RootDir: root}
+		err := app.Run(context.Background(), args)
+		return out.String() + errBuf.String(), err
+	}
+
+	// weft check passes with 0 warnings/errors for user_env placeholders.
+	checkOut, err := runCLI("check")
+	if err != nil {
+		t.Fatalf("weft check failed: %v\n%s", err, checkOut)
+	}
+
+	// weft skills show & weft mcp show display declared User Env hints & per-user headers.
+	skOut, err := runCLI("skills", "show", "uploader")
+	if err != nil || !strings.Contains(skOut, "UPLOAD_TOKEN") || !strings.Contains(skOut, "upload-manager.example.com/access_keys") {
+		t.Fatalf("unexpected skills show output: err=%v\n%s", err, skOut)
+	}
+	mcpOut, err := runCLI("mcp", "show", "remote")
+	if err != nil || !strings.Contains(mcpOut, "Bearer $MY_MCP_TOKEN (per-user)") || !strings.Contains(mcpOut, "MY_MCP_TOKEN") {
+		t.Fatalf("unexpected mcp show output: err=%v\n%s", err, mcpOut)
+	}
+
+	// weft env list -> shows NOT SET for both.
+	env0, err := runCLI("--user", "alice", "env", "list")
+	if err != nil || !strings.Contains(env0, "UPLOAD_TOKEN") || !strings.Contains(env0, "MY_MCP_TOKEN") || !strings.Contains(env0, "NOT SET") {
+		t.Fatalf("unexpected weft env list: err=%v\n%s", err, env0)
+	}
+
+	// weft env set -> saves masked, never echoes raw secret.
+	setOut, err := runCLI("--user", "alice", "env", "set", "UPLOAD_TOKEN", "sk-secret-alice-7777")
+	if err != nil || strings.Contains(setOut, "sk-secret-alice-7777") || !strings.Contains(setOut, "sk-s…7777") {
+		t.Fatalf("unexpected weft env set: err=%v\n%s", err, setOut)
+	}
+
+	// weft env list -> now shows SET for alice, still NOT SET for bob.
+	envAlice, err := runCLI("--user", "alice", "env", "list")
+	if err != nil || !strings.Contains(envAlice, "SET") || !strings.Contains(envAlice, "sk-s…7777") {
+		t.Fatalf("unexpected alice env list: err=%v\n%s", err, envAlice)
+	}
+	envBob, err := runCLI("--user", "bob", "env", "list")
+	if err != nil || strings.Contains(envBob, "sk-s…7777") {
+		t.Fatalf("bob env list leaked alice token: err=%v\n%s", err, envBob)
+	}
+
+	// weft env unset -> removes cleanly.
+	unsetOut, err := runCLI("--user", "alice", "env", "unset", "UPLOAD_TOKEN")
+	if err != nil || !strings.Contains(unsetOut, "Removed") {
+		t.Fatalf("unexpected weft env unset: err=%v\n%s", err, unsetOut)
+	}
+}

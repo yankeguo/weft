@@ -30,6 +30,7 @@
 └── data/                 # 运行时持久化数据（容器部署仅需挂载此单一 Volume）
     ├── channels/<name>/  # 各渠道独立持久化状态（threads.json、dedup.json、approvals.json）
     └── users/<user>/
+        ├── env.json      # 通过 `/set` 保存的每用户独立环境变量（0600 root:root）
         ├── workspace/    # 启动后自动切入的用户工作目录
         └── sessions/<id>/{session.jsonl, assets/}
 ```

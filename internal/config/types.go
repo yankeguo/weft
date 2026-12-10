@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"path"
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yankeguo/weft/internal/dotenv"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -542,11 +545,138 @@ func (a *AgentConfig) AllowsSubagent(name string) bool {
 	return slices.Contains(a.Subagents, name)
 }
 
+// UserEnvSpec declares a per-user environment variable used by a Skill or MCP server.
+// Users provide their own values via `/set <KEY> <VALUE>` (persisted per user in
+// ./data/users/<user>/env.json) without sharing credentials across users.
+type UserEnvSpec struct {
+	Name     string // POSIX env var name, e.g. UPLOAD_TOKEN
+	Hint     string // Human-readable instructions on how the user obtains this credential
+	Required bool   // Default true
+	Secret   bool   // Default true (masked in /env output)
+}
+
+// UserEnvSpecs supports flexible YAML front matter declarations for `user_env`:
+//
+//  1. Shorthand mapping:
+//     user_env:
+//       UPLOAD_TOKEN: Get your key from https://upload-manager.example.com/access_keys
+//  2. Structured mapping:
+//     user_env:
+//       UPLOAD_TOKEN:
+//         hint: Get your key from https://upload-manager.example.com/access_keys
+//         required: true
+//         secret: true
+//  3. Sequence (string names or structured objects):
+//     user_env:
+//       - name: UPLOAD_TOKEN
+//         hint: Get your key from https://upload-manager.example.com/access_keys
+type UserEnvSpecs []UserEnvSpec
+
+func (u *UserEnvSpecs) UnmarshalYAML(node *yaml.Node) error {
+	if node == nil || node.Kind == 0 || (node.Kind == yaml.ScalarNode && node.Tag == "!!null") {
+		*u = nil
+		return nil
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		var specs []UserEnvSpec
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			kNode := node.Content[i]
+			vNode := node.Content[i+1]
+			name := strings.TrimSpace(kNode.Value)
+			spec := UserEnvSpec{
+				Name:     name,
+				Required: true,
+				Secret:   true,
+			}
+			switch vNode.Kind {
+			case yaml.ScalarNode:
+				if vNode.Tag != "!!null" {
+					spec.Hint = strings.TrimSpace(vNode.Value)
+				}
+			case yaml.MappingNode:
+				var raw struct {
+					Hint        string `yaml:"hint"`
+					Description string `yaml:"description"`
+					Required    *bool  `yaml:"required"`
+					Secret      *bool  `yaml:"secret"`
+				}
+				if err := vNode.Decode(&raw); err != nil {
+					return fmt.Errorf("user_env.%s: %w", name, err)
+				}
+				spec.Hint = strings.TrimSpace(raw.Hint)
+				if spec.Hint == "" {
+					spec.Hint = strings.TrimSpace(raw.Description)
+				}
+				if raw.Required != nil {
+					spec.Required = *raw.Required
+				}
+				if raw.Secret != nil {
+					spec.Secret = *raw.Secret
+				}
+			default:
+				return fmt.Errorf("user_env.%s: expected hint string or object", name)
+			}
+			specs = append(specs, spec)
+		}
+		*u = specs
+		return nil
+
+	case yaml.SequenceNode:
+		var specs []UserEnvSpec
+		for idx, el := range node.Content {
+			spec := UserEnvSpec{
+				Required: true,
+				Secret:   true,
+			}
+			switch el.Kind {
+			case yaml.ScalarNode:
+				spec.Name = strings.TrimSpace(el.Value)
+			case yaml.MappingNode:
+				var raw struct {
+					Name        string `yaml:"name"`
+					Key         string `yaml:"key"`
+					Hint        string `yaml:"hint"`
+					Description string `yaml:"description"`
+					Required    *bool  `yaml:"required"`
+					Secret      *bool  `yaml:"secret"`
+				}
+				if err := el.Decode(&raw); err != nil {
+					return fmt.Errorf("user_env[%d]: %w", idx, err)
+				}
+				spec.Name = strings.TrimSpace(raw.Name)
+				if spec.Name == "" {
+					spec.Name = strings.TrimSpace(raw.Key)
+				}
+				spec.Hint = strings.TrimSpace(raw.Hint)
+				if spec.Hint == "" {
+					spec.Hint = strings.TrimSpace(raw.Description)
+				}
+				if raw.Required != nil {
+					spec.Required = *raw.Required
+				}
+				if raw.Secret != nil {
+					spec.Secret = *raw.Secret
+				}
+			default:
+				return fmt.Errorf("user_env[%d]: expected variable name or object", idx)
+			}
+			specs = append(specs, spec)
+		}
+		*u = specs
+		return nil
+
+	default:
+		return fmt.Errorf("user_env: expected mapping or list")
+	}
+}
+
 // SkillConfig represents a discovered ./skills/<name>/SKILL.md definition.
 type SkillConfig struct {
 	Name        string
 	Description string
 	Metadata    map[string]any
+	UserEnv     []UserEnvSpec // Optional per-user environment variables declared in front matter
 	BaseDir     string
 	FilePath    string
 	Body        string
@@ -561,16 +691,19 @@ type MCPServerConfig struct {
 	Transport       string            // stdio | sse | streamable-http
 	Enabled         bool              // default true
 	Timeout         time.Duration     // default 60s
-	Command         string            // stdio executable
+	Command         string            // stdio executable (expanded)
+	RawCommand      string            // stdio executable (raw template)
 	Args            []string          // stdio arguments (expanded)
-	RawArgs         []string          // stdio arguments (raw, for safe display/validation)
+	RawArgs         []string          // stdio arguments (raw, for safe display/per-user expansion)
 	Env             map[string]string // stdio environment variables (expanded)
-	RawEnv          map[string]string // stdio environment variables (raw, for validation/masking)
-	WorkDir         string            // optional stdio working directory
+	RawEnv          map[string]string // stdio environment variables (raw, for validation/masking/per-user expansion)
+	WorkDir         string            // optional stdio working directory (expanded)
+	RawWorkDir      string            // optional stdio working directory (raw template)
 	URL             string            // sse | streamable-http endpoint URL (expanded)
-	RawURL          string            // sse | streamable-http endpoint URL (raw, for safe display/validation)
+	RawURL          string            // sse | streamable-http endpoint URL (raw, for safe display/per-user expansion)
 	Headers         map[string]string // sse | streamable-http HTTP headers (expanded)
-	RawHeaders      map[string]string // sse | streamable-http HTTP headers (raw, for validation/masking)
+	RawHeaders      map[string]string // sse | streamable-http HTTP headers (raw, for validation/masking/per-user expansion)
+	UserEnv         []UserEnvSpec     // optional per-user environment variables declared in front matter
 	Tools           []string          // optional remote tool allowlist (empty or ["*"] = all)
 	DisallowedTools []string          // optional remote tool denylist
 	Approval        string            // "" / "ask" | "always" | "never"
@@ -639,19 +772,194 @@ func (m *MCPServerConfig) TargetSummary() string {
 	return m.DisplayURL()
 }
 
+// DeclaredUserEnvSet returns the set of variable names declared in UserEnv.
+func (m *MCPServerConfig) DeclaredUserEnvSet() map[string]bool {
+	if m == nil || len(m.UserEnv) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(m.UserEnv))
+	for _, spec := range m.UserEnv {
+		if spec.Name != "" {
+			set[spec.Name] = true
+		}
+	}
+	return set
+}
+
+// HasUserEnvPlaceholder reports whether raw references any variable declared in m.UserEnv
+// (via either ${VAR} or bare $VAR).
+func (m *MCPServerConfig) HasUserEnvPlaceholder(raw string) bool {
+	if m == nil || len(m.UserEnv) == 0 || !strings.ContainsRune(raw, '$') {
+		return false
+	}
+	for _, spec := range m.UserEnv {
+		if dotenv.ReferencesVar(raw, spec.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveForUser returns a per-user clone of m with Command, WorkDir, Args, URL, Env, and
+// Headers expanded against userEnv (highest precedence) with fallback to sysLookup (OS env > ./.env).
+// Both ${VAR} and bare $VAR (for declared user_env or keys set in userEnv) are expanded.
+//
+// For stdio transport, any declared user_env key that has a value is also injected directly
+// into the subprocess environment if not already mapped explicitly in Env.
+//
+// The returned missingRequired slice lists any required UserEnvSpec whose value is unset/empty
+// across both userEnv and sysLookup.
+func (m *MCPServerConfig) ResolveForUser(
+	userEnv map[string]string,
+	sysLookup func(string) (string, bool),
+) (*MCPServerConfig, []UserEnvSpec) {
+	if m == nil {
+		return nil, nil
+	}
+	declared := m.DeclaredUserEnvSet()
+
+	var missingRequired []UserEnvSpec
+	for _, spec := range m.UserEnv {
+		if !spec.Required {
+			continue
+		}
+		val, ok := userEnv[spec.Name]
+		if (!ok || val == "") && sysLookup != nil {
+			val, ok = sysLookup(spec.Name)
+		}
+		if !ok || val == "" {
+			missingRequired = append(missingRequired, spec)
+		}
+	}
+
+	// Fast path when there are no per-user env declarations and no user env overrides.
+	if len(m.UserEnv) == 0 && len(userEnv) == 0 {
+		return m, nil
+	}
+
+	cp := *m
+	rawCmd := m.RawCommand
+	if rawCmd == "" {
+		rawCmd = m.Command
+	}
+	cp.Command, _ = dotenv.ExpandUserTemplate(rawCmd, userEnv, declared, sysLookup)
+
+	rawWD := m.RawWorkDir
+	if rawWD == "" {
+		rawWD = m.WorkDir
+	}
+	cp.WorkDir, _ = dotenv.ExpandUserTemplate(rawWD, userEnv, declared, sysLookup)
+
+	rawURL := m.RawURL
+	if rawURL == "" {
+		rawURL = m.URL
+	}
+	cp.URL, _ = dotenv.ExpandUserTemplate(rawURL, userEnv, declared, sysLookup)
+
+	srcArgs := m.RawArgs
+	if len(srcArgs) == 0 {
+		srcArgs = m.Args
+	}
+	if len(srcArgs) > 0 {
+		cp.Args = make([]string, len(srcArgs))
+		for i, a := range srcArgs {
+			cp.Args[i], _ = dotenv.ExpandUserTemplate(a, userEnv, declared, sysLookup)
+		}
+	}
+
+	srcEnv := m.RawEnv
+	if len(srcEnv) == 0 {
+		srcEnv = m.Env
+	}
+	if len(srcEnv) > 0 || (m.Transport == MCPTransportStdio && len(m.UserEnv) > 0) {
+		cp.Env = make(map[string]string, len(srcEnv)+len(m.UserEnv))
+		for k, v := range srcEnv {
+			cp.Env[k], _ = dotenv.ExpandUserTemplate(v, userEnv, declared, sysLookup)
+		}
+		if m.Transport == MCPTransportStdio {
+			for _, spec := range m.UserEnv {
+				if _, exists := cp.Env[spec.Name]; exists {
+					continue
+				}
+				if v, ok := userEnv[spec.Name]; ok && v != "" {
+					cp.Env[spec.Name] = v
+				} else if sysLookup != nil {
+					if sv, ok := sysLookup(spec.Name); ok && sv != "" {
+						cp.Env[spec.Name] = sv
+					}
+				}
+			}
+		}
+	}
+
+	srcHeaders := m.RawHeaders
+	if len(srcHeaders) == 0 {
+		srcHeaders = m.Headers
+	}
+	if len(srcHeaders) > 0 {
+		cp.Headers = make(map[string]string, len(srcHeaders))
+		for k, v := range srcHeaders {
+			cp.Headers[k], _ = dotenv.ExpandUserTemplate(v, userEnv, declared, sysLookup)
+		}
+	}
+
+	return &cp, missingRequired
+}
+
+// EnvFingerprint returns a deterministic SHA-256 fingerprint of this resolved MCP server's
+// effective connection parameters (command, args, workdir, url, env, headers) so cached
+// connections are automatically refreshed whenever a user updates credentials via /set.
+func (m *MCPServerConfig) EnvFingerprint() string {
+	if m == nil {
+		return ""
+	}
+	h := sha256.New()
+	write := func(parts ...string) {
+		for _, p := range parts {
+			_, _ = h.Write([]byte(p))
+			_, _ = h.Write([]byte{0})
+		}
+	}
+	write("t", m.Transport, "c", m.Command, "w", m.WorkDir, "u", m.URL)
+	for _, a := range m.Args {
+		write("a", a)
+	}
+	if len(m.Env) > 0 {
+		keys := make([]string, 0, len(m.Env))
+		for k := range m.Env {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			write("e", k, m.Env[k])
+		}
+	}
+	if len(m.Headers) > 0 {
+		keys := make([]string, 0, len(m.Headers))
+		for k := range m.Headers {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			write("h", k, m.Headers[k])
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)[:12])
+}
+
 // DisplayURL returns a secret-safe representation of the server URL (preferring RawURL
-// when it contains ${VAR} interpolation, otherwise redacting userinfo and sensitive query params).
+// when it contains ${VAR} or declared $VAR interpolation, otherwise redacting userinfo and sensitive query params).
 func (m *MCPServerConfig) DisplayURL() string {
 	if m == nil {
 		return ""
 	}
-	if strings.Contains(m.RawURL, "${") {
+	if strings.Contains(m.RawURL, "${") || m.HasUserEnvPlaceholder(m.RawURL) {
 		return m.RawURL
 	}
 	return RedactURL(m.URL)
 }
 
-// DisplayArgs returns stdio arguments suitable for terminal display without expanding ${VAR} secrets.
+// DisplayArgs returns stdio arguments suitable for terminal display without expanding ${VAR} or declared $VAR secrets.
 func (m *MCPServerConfig) DisplayArgs() []string {
 	if m == nil {
 		return nil
@@ -659,7 +967,7 @@ func (m *MCPServerConfig) DisplayArgs() []string {
 	if len(m.RawArgs) == len(m.Args) && len(m.RawArgs) > 0 {
 		out := make([]string, len(m.RawArgs))
 		for i, raw := range m.RawArgs {
-			if strings.Contains(raw, "${") {
+			if strings.Contains(raw, "${") || m.HasUserEnvPlaceholder(raw) {
 				out[i] = raw
 			} else {
 				out[i] = m.Args[i]
@@ -969,6 +1277,16 @@ type Registry struct {
 	MCPServers  map[string]*MCPServerConfig
 	Channels    map[string]*ChannelConfig
 	Diagnostics []Diagnostic
+	dotEnv      map[string]string
+}
+
+// EnvLookup returns a system-level environment lookup function (OS env > ./.env)
+// matching the lookup used when loading this Registry.
+func (r *Registry) EnvLookup() func(string) (string, bool) {
+	if r == nil {
+		return dotenv.Lookup(nil)
+	}
+	return dotenv.Lookup(r.dotEnv)
 }
 
 // ModelNames returns all discovered model names sorted lexicographically.
@@ -1363,10 +1681,12 @@ func (r *Registry) Validate() []Diagnostic {
 				Message:  fmt.Sprintf("skill %q is missing a description in front matter", name),
 			})
 		}
+		diags = append(diags, validateUserEnvSpecs("skill", name, sk.FilePath, sk.UserEnv)...)
 	}
 
 	for _, name := range r.MCPServerNames() {
 		srv := r.MCPServers[name]
+		diags = append(diags, validateUserEnvSpecs("mcp_server", name, srv.SourcePath, srv.UserEnv)...)
 		if !IsValidMCPTransport(srv.Transport) {
 			diags = append(diags, Diagnostic{
 				Severity: "error",
@@ -1376,7 +1696,7 @@ func (r *Registry) Validate() []Diagnostic {
 		} else {
 			switch srv.Transport {
 			case MCPTransportStdio:
-				if strings.TrimSpace(srv.Command) == "" {
+				if strings.TrimSpace(srv.Command) == "" && !srv.HasUserEnvPlaceholder(srv.RawCommand) {
 					diags = append(diags, Diagnostic{
 						Severity: "error",
 						File:     srv.SourcePath,
@@ -1384,13 +1704,24 @@ func (r *Registry) Validate() []Diagnostic {
 					})
 				}
 			case MCPTransportSSE, MCPTransportStreamableHTTP:
-				u, err := url.Parse(strings.TrimSpace(srv.URL))
-				if err != nil || u.Scheme == "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-					diags = append(diags, Diagnostic{
-						Severity: "error",
-						File:     srv.SourcePath,
-						Message:  fmt.Sprintf("mcp_server %q with transport %s requires a valid http(s) url", name, srv.Transport),
-					})
+				if srv.HasUserEnvPlaceholder(srv.RawURL) {
+					trimmedRaw := strings.TrimSpace(srv.RawURL)
+					if !strings.HasPrefix(trimmedRaw, "http://") && !strings.HasPrefix(trimmedRaw, "https://") {
+						diags = append(diags, Diagnostic{
+							Severity: "error",
+							File:     srv.SourcePath,
+							Message:  fmt.Sprintf("mcp_server %q with transport %s requires a valid http(s) url", name, srv.Transport),
+						})
+					}
+				} else {
+					u, err := url.Parse(strings.TrimSpace(srv.URL))
+					if err != nil || u.Scheme == "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+						diags = append(diags, Diagnostic{
+							Severity: "error",
+							File:     srv.SourcePath,
+							Message:  fmt.Sprintf("mcp_server %q with transport %s requires a valid http(s) url", name, srv.Transport),
+						})
+					}
 				}
 			}
 		}
@@ -1427,7 +1758,7 @@ func (r *Registry) Validate() []Diagnostic {
 			}
 		}
 		for _, arg := range srv.RawArgs {
-			if looksLikeHardcodedSecret(arg) {
+			if looksLikeHardcodedSecret(arg) && !srv.HasUserEnvPlaceholder(arg) {
 				diags = append(diags, Diagnostic{
 					Severity: "warning",
 					File:     srv.SourcePath,
@@ -1442,7 +1773,7 @@ func (r *Registry) Validate() []Diagnostic {
 		}
 		slices.Sort(headerKeys)
 		for _, k := range headerKeys {
-			if looksLikeHardcodedSecret(srv.RawHeaders[k]) {
+			if looksLikeHardcodedSecret(srv.RawHeaders[k]) && !srv.HasUserEnvPlaceholder(srv.RawHeaders[k]) {
 				diags = append(diags, Diagnostic{
 					Severity: "warning",
 					File:     srv.SourcePath,
@@ -1456,7 +1787,7 @@ func (r *Registry) Validate() []Diagnostic {
 		}
 		slices.Sort(envKeys)
 		for _, k := range envKeys {
-			if looksLikeHardcodedSecret(srv.RawEnv[k]) {
+			if looksLikeHardcodedSecret(srv.RawEnv[k]) && !srv.HasUserEnvPlaceholder(srv.RawEnv[k]) {
 				diags = append(diags, Diagnostic{
 					Severity: "warning",
 					File:     srv.SourcePath,
@@ -1464,7 +1795,11 @@ func (r *Registry) Validate() []Diagnostic {
 				})
 			}
 		}
+		declaredUserEnv := srv.DeclaredUserEnvSet()
 		for _, envVar := range srv.MissingEnvVars {
+			if declaredUserEnv[envVar] {
+				continue
+			}
 			diags = append(diags, Diagnostic{
 				Severity: "warning",
 				File:     srv.SourcePath,
@@ -1693,6 +2028,34 @@ func matchesKnownToolPattern(pat string) bool {
 		}
 	}
 	return false
+}
+
+func validateUserEnvSpecs(kind, owner, file string, specs []UserEnvSpec) []Diagnostic {
+	if len(specs) == 0 {
+		return nil
+	}
+	var diags []Diagnostic
+	seen := make(map[string]bool, len(specs))
+	for _, spec := range specs {
+		if err := dotenv.ValidateUserEnvKey(spec.Name); err != nil {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     file,
+				Message:  fmt.Sprintf("%s %q has invalid user_env entry: %v", kind, owner, err),
+			})
+			continue
+		}
+		if seen[spec.Name] {
+			diags = append(diags, Diagnostic{
+				Severity: "warning",
+				File:     file,
+				Message:  fmt.Sprintf("%s %q declares duplicate user_env %q", kind, owner, spec.Name),
+			})
+			continue
+		}
+		seen[spec.Name] = true
+	}
+	return diags
 }
 
 func looksLikeChannelSecret(raw string) bool {

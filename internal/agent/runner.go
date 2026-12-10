@@ -178,6 +178,25 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 	if iso == nil {
 		iso = r.Isolation
 	}
+	userEnv, err := session.LoadUserEnv(req.UserContext.UserDir)
+	if err != nil {
+		return nil, fmt.Errorf("load user env: %w", err)
+	}
+	if len(userEnv) > 0 {
+		if iso == nil {
+			iso = &sandbox.UserIsolation{
+				Mode:    sandbox.ModeOff,
+				User:    req.UserContext.User,
+				WorkDir: req.UserContext.WorkDir,
+			}
+			if r.Registry != nil {
+				iso.RootDir = r.Registry.RootDir
+			}
+		}
+		iso = iso.WithUserEnv(userEnv)
+	} else if iso != nil {
+		iso = iso.WithoutUserEnv()
+	}
 	approver := req.Approver
 	if approver == nil {
 		approver = r.Approver
@@ -196,6 +215,7 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 		thinkingOverride: req.ThinkingOverride,
 		sess:             req.Session,
 		isolation:        iso,
+		userEnv:          userEnv,
 		extraTools:       req.ExtraTools,
 		channelContext:   req.ChannelContext,
 		approver:         approver,
@@ -219,6 +239,7 @@ type loopParams struct {
 	sess                 *session.Session // nil for isolated in-memory loops
 	messages             []llm.Message    // used when sess == nil
 	isolation            *sandbox.UserIsolation
+	userEnv              map[string]string
 	approver             tools.Approver
 	approvalMode         tools.ApprovalMode
 	depth                int
@@ -262,7 +283,10 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		subMap[sub.Name] = sub
 	}
 
-	var mcpServerInstructions map[string]string
+	var (
+		mcpServerInstructions map[string]string
+		unavailableMCP        map[string][]config.UserEnvSpec
+	)
 	if p.model.Tools && (p.sess != nil || p.isolation != nil) {
 		allowedMCP := PermittedMCPServers(r.Registry, p.agent)
 		if len(allowedMCP) > 0 {
@@ -272,18 +296,25 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 				defer localMgr.Close()
 				mgr = localMgr
 			}
-			mcpTools, serverIns, err := mgr.PrepareTools(ctx, allowedMCP, p.isolation, p.user, p.sessionID, p.workDir)
+			var sysLookup func(string) (string, bool)
+			if r.Registry != nil {
+				sysLookup = r.Registry.EnvLookup()
+			}
+			prep, err := mgr.PrepareToolsWithEnv(ctx, allowedMCP, p.isolation, p.user, p.sessionID, p.workDir, p.userEnv, sysLookup)
 			if err != nil {
 				return nil, err
 			}
-			mcpServerInstructions = serverIns
-			if len(mcpTools) > 0 {
-				if !clonedToolReg {
-					toolReg = toolReg.Clone()
-					clonedToolReg = true
-				}
-				for _, mt := range mcpTools {
-					toolReg.Register(mt)
+			if prep != nil {
+				mcpServerInstructions = prep.Instructions
+				unavailableMCP = prep.UnavailableMCP
+				if len(prep.Tools) > 0 {
+					if !clonedToolReg {
+						toolReg = toolReg.Clone()
+						clonedToolReg = true
+					}
+					for _, mt := range prep.Tools {
+						toolReg.Register(mt)
+					}
 				}
 			}
 		}
@@ -309,6 +340,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 	if systemPrompt == "" {
 		systemPrompt = ComposeSystemPromptWithOptions(r.Registry, p.agent, p.model, p.workDir, p.user, PromptOptions{
 			ServerInstructions: mcpServerInstructions,
+			UnavailableMCP:     unavailableMCP,
 			ChannelContext:     p.channelContext,
 		})
 	}
@@ -346,6 +378,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 		sessionID:    p.sessionID,
 		workDir:      p.workDir,
 		isolation:    p.isolation,
+		userEnv:      p.userEnv,
 		approver:     turnApprover,
 		approvalMode: turnApprovalMode,
 		observer:     p.observer,
@@ -444,6 +477,7 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 			PathPolicy:     r.PathPolicy,
 			Sandbox:        sbFS,
 			Isolation:      p.isolation,
+			UserEnv:        p.userEnv,
 			SubagentRunner: subRunner,
 			Depth:          p.depth,
 		}
@@ -627,6 +661,7 @@ type subagentAdapter struct {
 	sessionID    string
 	workDir      string
 	isolation    *sandbox.UserIsolation
+	userEnv      map[string]string
 	approver     tools.Approver
 	approvalMode tools.ApprovalMode
 	observer     Observer
@@ -670,6 +705,7 @@ func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task str
 		model:        model,
 		messages:     []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart(task)}}},
 		isolation:    iso,
+		userEnv:      a.userEnv,
 		approver:     a.approver,
 		approvalMode: a.approvalMode,
 		depth:        depth,

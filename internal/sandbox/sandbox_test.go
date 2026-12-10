@@ -435,3 +435,53 @@ func TestWriteInboundFileConfinementAndDedup(t *testing.T) {
 		t.Fatalf("ReadFile(p2) = (%q, %v)", string(d2), err)
 	}
 }
+
+func TestBuildBashEnvAppendsUserEnvSafely(t *testing.T) {
+	t.Setenv("WEFT_BASH_ENV_PASS", "UPLOAD_TOKEN")
+	t.Setenv("UPLOAD_TOKEN", "shared_default")
+
+	iso := (&UserIsolation{
+		Mode:    ModeOff,
+		User:    "alice",
+		RootDir: t.TempDir(),
+		WorkDir: t.TempDir(),
+	}).WithUserEnv(map[string]string{
+		"UPLOAD_TOKEN": "alice_personal_token",
+		"EXTRA_KEY":    "extra_val",
+		"PATH":         "/evil/path",
+		"LD_PRELOAD":   "/evil.so",
+		"WEFT_SECRET":  "blocked",
+	})
+
+	envList := BuildBashEnv(iso, iso.WorkDir)
+	envMap := make(map[string]string, len(envList))
+	for _, entry := range envList {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["UPLOAD_TOKEN"] != "alice_personal_token" {
+		t.Fatalf("expected user env UPLOAD_TOKEN override, got %q", envMap["UPLOAD_TOKEN"])
+	}
+	if envMap["EXTRA_KEY"] != "extra_val" {
+		t.Fatalf("expected user env EXTRA_KEY, got %q", envMap["EXTRA_KEY"])
+	}
+	if envMap["PATH"] == "/evil/path" {
+		t.Fatal("user env must NOT override reserved PATH")
+	}
+	if _, ok := envMap["LD_PRELOAD"]; ok {
+		t.Fatal("user env must NOT inject blocked LD_PRELOAD")
+	}
+	if _, ok := envMap["WEFT_SECRET"]; ok {
+		t.Fatal("user env must NOT inject WEFT_*")
+	}
+
+	stripped := iso.WithoutUserEnv()
+	if len(stripped.UserEnv) != 0 {
+		t.Fatalf("WithoutUserEnv did not clear UserEnv: %v", stripped.UserEnv)
+	}
+	if iso.UserEnv["UPLOAD_TOKEN"] != "alice_personal_token" {
+		t.Fatal("WithoutUserEnv mutated original iso")
+	}
+}

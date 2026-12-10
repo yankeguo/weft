@@ -123,7 +123,25 @@ metadata:
 3. Reference `references/checklist.md` in this skill's base directory when auditing security-sensitive code.
 ```
 
-At startup, only `name`, `description`, and file location are injected into `<available_skills>`. When relevant, the agent calls `load_skill(name)` to load the full `SKILL.md` body and companion file list.
+At startup, only `name`, `description`, file location, and any declared `user_env` names are injected into `<available_skills>`. When relevant, the agent calls `load_skill(name)` to load the full `SKILL.md` body, companion file list, and `[SET]` / `[NOT SET]` status (never secret values) of any `user_env` variables.
+
+### Per-User Environment Variables (`user_env`) in Skills
+
+Skills that call external services with per-user credentials can declare `user_env` in `SKILL.md` front matter (supports shorthand `KEY: "hint"`, detailed `{hint, required, secret}` maps, or a list):
+
+```markdown
+---
+name: upload-file
+description: Upload local files to the internal file service and return a share URL.
+user_env:
+  UPLOAD_TOKEN: Obtain your personal token from https://upload-manager.example.com/access_keys
+---
+Upload files using:
+`curl -H "X-API-Key: $UPLOAD_TOKEN" -F "file=@<path>" https://upload.example.com/api/upload`
+```
+
+- When `UPLOAD_TOKEN` is unset for the current user, `load_skill` informs the agent of the `hint` so it instructs the user to run `/set UPLOAD_TOKEN <value>`.
+- `/set` persists values per user in `./data/users/<user>/env.json` (`0600 root:root`, never recorded in `session.jsonl` or sent to the LLM) and appends them to that user's sandboxed `bash` environment automatically. Reserved sandbox keys (`PATH`, `HOME`, etc.), loader/shell injection keys (`LD_*`, `DYLD_*`, `BASH_ENV`, etc.), and `WEFT_*` are always blocked.
 
 ---
 
@@ -202,7 +220,8 @@ Use GitHub MCP tools for repository, issue, and pull-request lookups.
 - **Connection scope (`scope`)**:
   - `user` (default): caches and reuses one live connection per `(server, user, workspace)` across sessions within a CLI/TUI process (avoids repeated cold starts for stateless servers).
   - `session`: isolates each connection per `(server, user, session)` and automatically closes the previous session's connection on `/new`, `/clear`, or `/resume` (recommended for stateful servers such as browser automation or in-memory REPLs).
-- **Linux multi-UID sandboxing**: In container mode, `stdio` MCP servers inherit the active user's non-root UID/GID, scrubbed allowlist base environment (plus only the server's explicit `env:` map), and isolated `workspace/` working directory, while `./mcp_servers/` is hardened to `0700 root:root`.
+- **Per-user credentials (`user_env`)**: MCP servers can also declare `user_env` with hints just like skills (and reference variables via `${MY_MCP_TOKEN}` or `$MY_MCP_TOKEN` in `headers`, `env`, `url`, or `args`; for `stdio`, declared `user_env` keys are also injected directly into the server's subprocess environment without leaking unrelated user tokens). If a required `user_env` variable is unset for the current user, `weft` skips connecting that server gracefully rather than failing the turn and instructs the agent to share the hint and `/set <KEY> <VALUE>` command; updating credentials via `/set` or `/unset` immediately refreshes cached connections for that user.
+- **Linux multi-UID sandboxing**: In container mode, `stdio` MCP servers inherit the active user's non-root UID/GID, scrubbed allowlist base environment (plus only the server's explicit `env:` and declared `user_env:`), and isolated `workspace/` working directory, while `./mcp_servers/` is hardened to `0700 root:root`.
 - **Testing**: Run `weft mcp tools <name>` to perform a live MCP handshake and list all discovered remote tools.
 
 ---

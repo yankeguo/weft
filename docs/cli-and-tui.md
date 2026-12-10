@@ -20,6 +20,7 @@ Run all commands from a weft root directory (containing `./models`, `./agents`, 
 | `weft skills [show <name>]` | List discovered skills or print a skill's `SKILL.md` and companion files. |
 | `weft mcp [list\|show <name>\|tools <name>]` | List configured MCP servers in `./mcp_servers/`, inspect one (with secrets masked), or connect live and list discovered remote tools (`test` aliases `tools`). |
 | `weft channels [list\|show <name>]` | List configured IM/HTTP channels in `./channels/` or inspect one (with secrets masked). |
+| `weft env [list\|set\|unset]` | List, set, or unset per-user environment variables stored in `./data/users/<user>/env.json` (used by skills & MCP servers). |
 | `weft sessions [list\|show <id>\|delete <id>]` | Manage persisted sessions under `./data/users/<user>/sessions/` (`--all-users` lists across all users; `rm` aliases `delete`). |
 | `weft version` / `-v` / `--version` | Print the `weft` version. |
 | `weft help` / `-h` / `--help` | Print CLI usage (pass `--help` after any subcommand for subcommand-specific help). |
@@ -106,6 +107,9 @@ When stdin and stdout are an interactive TTY (and `--no-tui` is not set), both `
 | `/skill <name> [prompt]` | Load a skill into the turn and optionally send a prompt immediately. |
 | `/tools` | List built-in and connected MCP tools permitted for the active agent. |
 | `/mcp` | List configured MCP servers and their live connection status (`connected`, `idle`, `disabled`, `not allowed`) and tool counts. |
+| `/env` | List declared `user_env` variables (with hints and `SET`/`NOT SET` status) and configured per-user variables (masked). |
+| `/set <KEY> <VALUE>` | Save a per-user environment variable (also supports `/set KEY=VALUE`); never logged to `session.jsonl` or TUI history. |
+| `/unset <KEY>` | Remove a saved per-user environment variable and refresh cached MCP connections for the current user. |
 | `/image <path> [prompt] \| clear` | Attach a local image (sends immediately if prompt is provided, else queues for next message), or `clear` queued attachments. |
 | `/reload` | Hot-reload `./models`, `./agents`, `./skills`, `./mcp_servers`, and `./.env` from the startup weft root. |
 | `/user` | Show root dir, active user, workspace, session directory, and asset count. |

@@ -543,6 +543,120 @@ auth_token: literal_http_secret
 	}
 }
 
+func TestUserEnvParsingValidationAndResolution(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "models", "m1.md"), `---
+provider: openai
+default: true
+---
+`)
+	// Skill with shorthand + detailed mapping user_env.
+	writeFile(t, filepath.Join(root, "skills", "uploader", "SKILL.md"), `---
+name: uploader
+description: Upload files to internal storage
+user_env:
+  UPLOAD_TOKEN: 去 https://upload-manager.example.com/access_keys 获取
+  UPLOAD_REGION:
+    hint: 可选区域代码
+    required: false
+    secret: false
+---
+Use curl -H "X-API-Key: $UPLOAD_TOKEN" ...
+`)
+	// Skill with list-form user_env.
+	writeFile(t, filepath.Join(root, "skills", "reporter", "SKILL.md"), `---
+name: reporter
+description: Generate reports
+user_env:
+  - name: REPORT_KEY
+    hint: 从报表平台获取
+---
+Body
+`)
+	// Remote HTTP MCP with bare $MY_MCP_TOKEN in Authorization header.
+	writeFile(t, filepath.Join(root, "mcp_servers", "remote.md"), `---
+transport: streamable-http
+url: https://mcp.example.com/mcp
+user_env:
+  MY_MCP_TOKEN: 去 https://mcp.example.com/keys 获取个人 Token
+headers:
+  Authorization: "Bearer $MY_MCP_TOKEN"
+---
+`)
+	// Stdio MCP with declared user_env (auto-injected + referenced).
+	writeFile(t, filepath.Join(root, "mcp_servers", "local.md"), `---
+transport: stdio
+command: /bin/echo
+user_env:
+  STDIO_SECRET: 本地服务个人秘钥
+env:
+  MAPPED_SECRET: "${STDIO_SECRET}"
+---
+`)
+
+	reg, err := Load(root)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	diags := reg.Validate()
+	if len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics (no false missing/hardcoded warnings for user_env), got: %v", diags)
+	}
+
+	sk := reg.Skills["uploader"]
+	if sk == nil || len(sk.UserEnv) != 2 {
+		t.Fatalf("unexpected uploader skill user_env: %+v", sk)
+	}
+	if sk.UserEnv[0].Name != "UPLOAD_TOKEN" || !sk.UserEnv[0].Required || !sk.UserEnv[0].Secret || !strings.Contains(sk.UserEnv[0].Hint, "upload-manager.example.com") {
+		t.Fatalf("unexpected first user_env: %+v", sk.UserEnv[0])
+	}
+	if sk.UserEnv[1].Name != "UPLOAD_REGION" || sk.UserEnv[1].Required || sk.UserEnv[1].Secret {
+		t.Fatalf("unexpected second user_env: %+v", sk.UserEnv[1])
+	}
+	if rep := reg.Skills["reporter"]; rep == nil || len(rep.UserEnv) != 1 || rep.UserEnv[0].Name != "REPORT_KEY" {
+		t.Fatalf("unexpected reporter skill user_env: %+v", rep)
+	}
+
+	remote := reg.MCPServers["remote"]
+	if remote == nil || len(remote.MissingEnvVars) != 0 {
+		t.Fatalf("expected remote MissingEnvVars empty, got: %+v", remote)
+	}
+	_, missing := remote.ResolveForUser(nil, reg.EnvLookup())
+	if len(missing) != 1 || missing[0].Name != "MY_MCP_TOKEN" {
+		t.Fatalf("expected MY_MCP_TOKEN missing when unset, got: %+v", missing)
+	}
+	resolvedRemote, missing2 := remote.ResolveForUser(map[string]string{"MY_MCP_TOKEN": "tok_alice"}, reg.EnvLookup())
+	if len(missing2) != 0 || resolvedRemote.Headers["Authorization"] != "Bearer tok_alice" {
+		t.Fatalf("unexpected resolved remote: missing=%v headers=%v", missing2, resolvedRemote.Headers)
+	}
+	fp1 := resolvedRemote.EnvFingerprint()
+	resolvedRemote2, _ := remote.ResolveForUser(map[string]string{"MY_MCP_TOKEN": "tok_bob"}, reg.EnvLookup())
+	if fp1 == resolvedRemote2.EnvFingerprint() {
+		t.Fatal("expected distinct EnvFingerprint for different user tokens")
+	}
+
+	local := reg.MCPServers["local"]
+	resolvedLocal, missingLocal := local.ResolveForUser(map[string]string{"STDIO_SECRET": "sec_123"}, reg.EnvLookup())
+	if len(missingLocal) != 0 || resolvedLocal.Env["MAPPED_SECRET"] != "sec_123" || resolvedLocal.Env["STDIO_SECRET"] != "sec_123" {
+		t.Fatalf("unexpected resolved stdio MCP env: missing=%v env=%v", missingLocal, resolvedLocal.Env)
+	}
+
+	// Invalid / reserved user_env key produces an error diagnostic.
+	writeFile(t, filepath.Join(root, "skills", "bad", "SKILL.md"), `---
+name: bad
+description: bad skill
+user_env:
+  PATH: cannot override PATH
+  LD_PRELOAD: cannot override LD_PRELOAD
+---
+`)
+	reg2, _ := Load(root)
+	diags2 := reg2.Validate()
+	if !HasErrors(diags2) {
+		t.Fatalf("expected error diagnostic for reserved/blocked user_env keys, got: %v", diags2)
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

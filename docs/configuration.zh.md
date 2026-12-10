@@ -123,7 +123,25 @@ metadata:
 3. 涉及安全敏感逻辑时，先阅读本 Skill 目录下的 `references/checklist.md`。
 ```
 
-启动时仅将 `name`、`description` 与路径注入 `<available_skills>`；当任务匹配时，Agent 通过 `load_skill(name)` 按需加载完整 `SKILL.md` 正文与伴随文件清单。
+启动时仅将 `name`、`description`、路径及声明的 `user_env` 变量名注入 `<available_skills>`；当任务匹配时，Agent 通过 `load_skill(name)` 按需加载完整 `SKILL.md` 正文、伴随文件清单以及每个 `user_env` 变量的 `[SET]` / `[NOT SET]` 状态（绝不暴露密钥明文）。
+
+### Skill 级每用户独立环境变量（`user_env`）
+
+当 Skill 需要每位用户使用自己的外部服务凭据时，可在 `SKILL.md` 的 Front Matter 中声明 `user_env`（支持简写 `KEY: "提示语"`、详细对象 `{hint, required, secret}` 或列表形式）：
+
+```markdown
+---
+name: upload-file
+description: 上传本地文件至内部文件服务并返回分享链接
+user_env:
+  UPLOAD_TOKEN: 请前往内部网站 https://upload-manager.example.com/access_keys 获取个人令牌
+---
+使用如下命令上传文件：
+`curl -H "X-API-Key: $UPLOAD_TOKEN" -F "file=@<path>" https://upload.example.com/api/upload`
+```
+
+- 若当前用户尚未配置 `UPLOAD_TOKEN`，`load_skill` 会将该变量的 `hint` 返回给 Agent，引导用户先执行 `/set UPLOAD_TOKEN <你的令牌>`；
+- `/set` 会在进入 LLM 之前被拦截（绝不写入 `session.jsonl` 也不发送给模型），按用户持久化保存在 `./data/users/<user>/env.json`（`0600 root:root`），并自动追加到该用户的 `bash` 沙箱环境中（沙箱保留变量 `PATH`/`HOME` 等、`LD_*`/`DYLD_*`/`BASH_ENV` 与 `WEFT_*` 始终禁止覆盖）。
 
 ---
 
@@ -202,7 +220,8 @@ tools:
 - **连接作用域（`scope`）**：
   - `user`（默认）：在当前进程内按 `(server, user, workspace)` 缓存复用连接，跨会话免冷启动（适合无状态 MCP 服务器）。
   - `session`：按 `(server, user, session)` 严格隔离连接，在 `/new`、`/clear` 或 `/resume` 切换会话时自动关闭旧会话的 MCP 连接（适合浏览器自动化、内存 REPL 等有状态 MCP 服务器）。
-- **Linux 多 UID 隔离**：在容器模式下，`stdio` MCP 子进程自动继承当前用户的非 root UID/GID、清洗后的基础环境（仅叠加配置中显式声明的 `env:`）以及用户独立 `workspace/` 工作目录，且 `./mcp_servers/` 目录会被加固为 `0700 root:root`。
+- **每用户独立凭据（`user_env`）**：MCP 服务器同样支持在 Front Matter 中声明 `user_env` 与获取提示，并在 `headers`、`env`、`url`、`args` 中使用 `${MY_MCP_TOKEN}` 或 `$MY_MCP_TOKEN` 占位（例如 `Authorization: "Bearer $MY_MCP_TOKEN"`；`stdio` 模式还会自动将本服务器声明的 `user_env` 注入其子进程环境，且绝不泄露其他 Skill 的无关用户密钥）。当用户尚未设置某项必填 `user_env` 时，`weft` 会优雅跳过该 MCP 连接（不中断对话），并向 Agent 注入提示引导用户执行 `/set <KEY> <VALUE>`；用户执行 `/set` 或 `/unset` 后会自动失效该用户的旧连接并在下一轮按新凭据重连。
+- **Linux 多 UID 隔离**：在容器模式下，`stdio` MCP 子进程自动继承当前用户的非 root UID/GID、清洗后的基础环境（仅叠加配置中显式声明的 `env:` 与本服务器声明的 `user_env:`）以及用户独立 `workspace/` 工作目录，且 `./mcp_servers/` 目录会被加固为 `0700 root:root`。
 - **连通性测试**：使用 `weft mcp tools <name>` 可发起实时握手并列出过滤后的远端工具清单。
 
 ---

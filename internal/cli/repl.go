@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -268,6 +269,9 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
   /skills                    List available skills for the active agent
   /skill <name> [prompt]     Load a skill and optionally send a prompt immediately
   /mcp                       List configured MCP servers and live connection status
+  /env                       List declared and configured per-user environment variables
+  /set <KEY> <VALUE>         Save a per-user environment variable (for skills & MCP)
+  /unset <KEY>               Remove a saved per-user environment variable
   /image <path> [prompt]     Attach a local image (or '/image clear' to unstage pending images)
   /reload                    Hot-reload ./models, ./agents, ./skills, ./mcp_servers, ./.env from root
   /user                      Show active user, workspace, session directory, and asset count
@@ -496,6 +500,47 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		fmt.Fprintln(st.app.Stdout, agent.ComposeSystemPromptWithMCP(st.reg, st.ag, st.model, st.uctx.WorkDir, st.uctx.User, st.liveMCPInstructions()))
 		return false, nil
 
+	case "/env":
+		userEnv, err := session.LoadUserEnv(st.uctx.UserDir)
+		if err != nil {
+			return false, err
+		}
+		fmt.Fprintln(st.app.Stdout, agent.FormatUserEnvReport(st.reg, st.ag, userEnv, st.uctx.User))
+		return false, nil
+
+	case "/set":
+		key, val, err := session.ParseSetArgs(rest)
+		if err != nil {
+			return false, err
+		}
+		if err := session.SetUserEnv(st.uctx.UserDir, key, val); err != nil {
+			return false, err
+		}
+		if st.mcpMgr != nil {
+			_ = st.mcpMgr.CloseUser(st.uctx.User)
+		}
+		fmt.Fprintf(st.app.Stdout, "Saved user environment variable %s (%s)\n", key, session.MaskEnvValue(val))
+		return false, nil
+
+	case "/unset":
+		key := strings.TrimSpace(rest)
+		if key == "" {
+			return false, errors.New("usage: /unset <KEY>")
+		}
+		existed, err := session.UnsetUserEnv(st.uctx.UserDir, key)
+		if err != nil {
+			return false, err
+		}
+		if st.mcpMgr != nil {
+			_ = st.mcpMgr.CloseUser(st.uctx.User)
+		}
+		if !existed {
+			fmt.Fprintf(st.app.Stdout, "User environment variable %s is not set.\n", key)
+		} else {
+			fmt.Fprintf(st.app.Stdout, "Removed user environment variable %s.\n", key)
+		}
+		return false, nil
+
 	default:
 		return false, fmt.Errorf("unknown command %q (type /help)", cmd)
 	}
@@ -703,6 +748,9 @@ var chatSlashCommands = []tui.SlashCommand{
 	{Name: "/skills", Description: "List available skills for the active agent"},
 	{Name: "/skill", ArgsHint: "<name> [prompt]", Description: "Load a skill and optionally run a prompt"},
 	{Name: "/mcp", Description: "List configured MCP servers and live connection status"},
+	{Name: "/env", Description: "List declared and configured per-user environment variables"},
+	{Name: "/set", ArgsHint: "<KEY> <VALUE>", Description: "Save a per-user environment variable (for skills & MCP)"},
+	{Name: "/unset", ArgsHint: "<KEY>", Description: "Remove a saved per-user environment variable"},
 	{Name: "/image", ArgsHint: "<path|clear> [prompt]", Description: "Attach a local image or clear staged images"},
 	{Name: "/reload", Description: "Hot-reload models/, agents/, skills/, mcp_servers/, .env from root"},
 	{Name: "/user", Description: "Show active user, workspace, session path, and asset count"},
@@ -761,6 +809,17 @@ func (c *chatTUIController) CompleteArg(cmd, prefix string) []string {
 	case "/skill":
 		for _, sk := range agent.PermittedSkills(c.st.reg, c.st.ag) {
 			candidates = append(candidates, sk.Name)
+		}
+	case "/set":
+		for _, d := range agent.CollectDeclaredUserEnv(c.st.reg, c.st.ag) {
+			candidates = append(candidates, d.Spec.Name)
+		}
+	case "/unset":
+		if vars, err := session.LoadUserEnv(c.st.uctx.UserDir); err == nil {
+			for k := range vars {
+				candidates = append(candidates, k)
+			}
+			slices.Sort(candidates)
 		}
 	case "/thinking":
 		candidates = thinkingEfforts
@@ -1196,6 +1255,49 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 	case "/prompt":
 		prompt := agent.ComposeSystemPromptWithMCP(c.st.reg, c.st.ag, c.st.model, c.st.uctx.WorkDir, c.st.uctx.User, c.st.liveMCPInstructions())
 		return tui.CommandResult{Output: wrapMarkdownFence(prompt, "markdown")}
+
+	case "/env":
+		userEnv, err := session.LoadUserEnv(c.st.uctx.UserDir)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		return tui.CommandResult{Output: agent.FormatUserEnvReport(c.st.reg, c.st.ag, userEnv, c.st.uctx.User)}
+
+	case "/set":
+		key, val, err := session.ParseSetArgs(rest)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		if err := session.SetUserEnv(c.st.uctx.UserDir, key, val); err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		if c.st.mcpMgr != nil {
+			_ = c.st.mcpMgr.CloseUser(c.st.uctx.User)
+		}
+		return tui.CommandResult{
+			Output:    fmt.Sprintf("Saved user environment variable `%s` (`%s`).", key, session.MaskEnvValue(val)),
+			IsSuccess: true,
+		}
+
+	case "/unset":
+		key := strings.TrimSpace(rest)
+		if key == "" {
+			return tui.CommandResult{Output: "Usage: `/unset <KEY>`", IsError: true}
+		}
+		existed, err := session.UnsetUserEnv(c.st.uctx.UserDir, key)
+		if err != nil {
+			return tui.CommandResult{Output: err.Error(), IsError: true}
+		}
+		if c.st.mcpMgr != nil {
+			_ = c.st.mcpMgr.CloseUser(c.st.uctx.User)
+		}
+		if !existed {
+			return tui.CommandResult{Output: fmt.Sprintf("User environment variable `%s` is not set.", key), IsError: true}
+		}
+		return tui.CommandResult{
+			Output:    fmt.Sprintf("Removed user environment variable `%s`.", key),
+			IsSuccess: true,
+		}
 
 	default:
 		return tui.CommandResult{Output: fmt.Sprintf("Unknown command %q (type `/help`)", cmd), IsError: true}

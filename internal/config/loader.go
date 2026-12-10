@@ -57,6 +57,7 @@ func Load(rootDir string) (*Registry, error) {
 		})
 		envMap = map[string]string{}
 	}
+	reg.dotEnv = envMap
 	lookup := dotenv.Lookup(envMap)
 
 	loadModelsDir(reg, filepath.Join(absRoot, "models"), lookup)
@@ -332,6 +333,7 @@ type rawSkillFrontMatter struct {
 	Name        string         `yaml:"name"`
 	Description string         `yaml:"description"`
 	Metadata    map[string]any `yaml:"metadata"`
+	UserEnv     UserEnvSpecs   `yaml:"user_env"`
 }
 
 func loadSkillsDir(reg *Registry, dir string) {
@@ -380,6 +382,7 @@ func loadSkillsDir(reg *Registry, dir string) {
 			Name:        name,
 			Description: strings.TrimSpace(fm.Description),
 			Metadata:    fm.Metadata,
+			UserEnv:     []UserEnvSpec(fm.UserEnv),
 			BaseDir:     skillDir,
 			FilePath:    skillFile,
 			Body:        strings.TrimSpace(body),
@@ -401,6 +404,7 @@ type rawMCPServerFrontMatter struct {
 	WorkDir         string            `yaml:"workdir"`
 	URL             string            `yaml:"url"`
 	Headers         map[string]string `yaml:"headers"`
+	UserEnv         UserEnvSpecs      `yaml:"user_env"`
 	Tools           []string          `yaml:"tools"`
 	DisallowedTools []string          `yaml:"disallowed_tools"`
 	Approval        string            `yaml:"approval"`
@@ -480,12 +484,14 @@ func loadMCPServersDir(reg *Registry, dir string, lookup func(string) (string, b
 		}
 
 		var missing []string
-		cmdExpanded, m1 := dotenv.Expand(strings.TrimSpace(fm.Command), lookup)
+		rawCmd := strings.TrimSpace(fm.Command)
+		cmdExpanded, m1 := dotenv.Expand(rawCmd, lookup)
 		missing = append(missing, m1...)
 		rawURL := strings.TrimSpace(fm.URL)
 		urlExpanded, m2 := dotenv.Expand(rawURL, lookup)
 		missing = append(missing, m2...)
-		workDirExpanded, m3 := dotenv.Expand(strings.TrimSpace(fm.WorkDir), lookup)
+		rawWorkDir := strings.TrimSpace(fm.WorkDir)
+		workDirExpanded, m3 := dotenv.Expand(rawWorkDir, lookup)
 		missing = append(missing, m3...)
 
 		argsExpanded := make([]string, 0, len(fm.Args))
@@ -515,6 +521,19 @@ func loadMCPServersDir(reg *Registry, dir string, lookup func(string) (string, b
 			headersExpanded[k] = ev
 		}
 
+		declaredUserEnv := make(map[string]bool, len(fm.UserEnv))
+		for _, spec := range fm.UserEnv {
+			if spec.Name != "" {
+				declaredUserEnv[spec.Name] = true
+			}
+		}
+		var filteredMissing []string
+		for _, mv := range dedupeStrings(missing) {
+			if !declaredUserEnv[mv] {
+				filteredMissing = append(filteredMissing, mv)
+			}
+		}
+
 		reg.MCPServers[name] = &MCPServerConfig{
 			Name:            name,
 			SourcePath:      path,
@@ -523,20 +542,23 @@ func loadMCPServersDir(reg *Registry, dir string, lookup func(string) (string, b
 			Enabled:         enabled,
 			Timeout:         timeout,
 			Command:         cmdExpanded,
+			RawCommand:      rawCmd,
 			Args:            argsExpanded,
 			RawArgs:         rawArgs,
 			Env:             envExpanded,
 			RawEnv:          rawEnv,
 			WorkDir:         workDirExpanded,
+			RawWorkDir:      rawWorkDir,
 			URL:             urlExpanded,
 			RawURL:          rawURL,
 			Headers:         headersExpanded,
 			RawHeaders:      rawHeaders,
+			UserEnv:         []UserEnvSpec(fm.UserEnv),
 			Tools:           fm.Tools,
 			DisallowedTools: fm.DisallowedTools,
 			Approval:        strings.ToLower(strings.TrimSpace(fm.Approval)),
 			Scope:           strings.ToLower(strings.TrimSpace(fm.Scope)),
-			MissingEnvVars:  dedupeStrings(missing),
+			MissingEnvVars:  filteredMissing,
 			Instructions:    strings.TrimSpace(body),
 		}
 		return nil

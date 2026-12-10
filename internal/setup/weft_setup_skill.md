@@ -41,6 +41,7 @@ Every `weft` root directory follows a strict, container-friendly layout:
 │   │   └── <channel-name>/       #   threads.json, dedup.json, approvals.json
 │   └── users/
         └── <user>/
+            ├── env.json          # Per-user secrets/env vars set via `/set` (0600 root:root)
             ├── workspace/        # Per-user isolated working directory (CLI defaults to user "cli").
             └── sessions/
                 └── <session-id>/
@@ -108,6 +109,7 @@ Every `weft` root directory follows a strict, container-friendly layout:
 - **Front matter**:
   - `name` (optional, defaults to directory name)
   - `description` (required: clear trigger description telling agents when to load this skill)
+  - `user_env` (optional: map or list of per-user environment variables with hints, e.g. `UPLOAD_TOKEN: "Get key at https://..."` or `{hint, required, secret}`; users set their own values via `/set KEY VALUE` and `load_skill` reports `[SET]`/`[NOT SET]` status without leaking values)
   - `metadata` (optional arbitrary map)
 - **Markdown body**: actionable instructions, steps, templates, and references to companion files relative to the skill directory.
 
@@ -130,6 +132,7 @@ Every `weft` root directory follows a strict, container-friendly layout:
     - `user` — reuse one connection per `(server, user, workspace)` across sessions (recommended for stateless servers).
     - `session` — isolate connections per `(server, user, session)` and close them on `/new`, `/clear`, or `/resume` (recommended for stateful servers such as browsers or in-memory REPLs).
   - `tools` / `disallowed_tools` (optional string lists, glob-capable): filter remote tool names exposed by this server.
+  - `user_env` (optional: map or list of per-user environment variables with hints, e.g. `MY_MCP_TOKEN: "Get personal token at https://..."`); referenced via `${VAR}` or `$VAR` in `headers`, `env`, `url`, `args` (and auto-injected into `stdio` subprocess env). Missing required `user_env` defers that server gracefully and surfaces the hint + `/set` command to the agent.
   - **For `transport: stdio`**:
     - `command` (required string, supports `${VAR}`): executable name or path.
     - `args` (optional string list, supports `${VAR}`): command arguments.

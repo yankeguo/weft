@@ -826,7 +826,10 @@ func (m *chatModel) submitInput(raw string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	m.recordHistory(text)
+	// Never persist /set commands (which often carry tokens/secrets) to prompt history.
+	if !strings.HasPrefix(strings.ToLower(text), "/set ") && !strings.EqualFold(text, "/set") {
+		m.recordHistory(text)
+	}
 	m.input.Reset()
 	m.historyIdx = -1
 	m.historyDraft = ""

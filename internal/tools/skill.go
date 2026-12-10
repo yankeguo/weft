@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/yankeguo/weft/internal/sandbox"
 )
 
 // LoadSkillTool implements progressive disclosure for ./skills/<name>/SKILL.md.
@@ -68,6 +70,35 @@ func (t *LoadSkillTool) Execute(_ context.Context, ectx *ExecContext, args json.
 		fmt.Fprintf(&sb, "Companion files (relative to base directory):\n")
 		for _, f := range sk.Files {
 			fmt.Fprintf(&sb, "- %s\n", f)
+		}
+	}
+	if len(sk.UserEnv) > 0 {
+		var passVals map[string]string
+		if ectx.Isolation != nil && ectx.Isolation.RootDir != "" {
+			_, _, passVals = sandbox.ResolveBashEnvPass(ectx.Isolation.RootDir)
+		}
+		sb.WriteString("User environment variables:\n")
+		for _, spec := range sk.UserEnv {
+			isSet := false
+			if ectx.UserEnv != nil && ectx.UserEnv[spec.Name] != "" {
+				isSet = true
+			} else if passVals != nil && passVals[spec.Name] != "" {
+				isSet = true
+			}
+			if isSet {
+				fmt.Fprintf(&sb, "- %s: [SET] (available as $%s in bash; do not ask for or print its value)\n", spec.Name, spec.Name)
+			} else {
+				reqTag := "required"
+				if !spec.Required {
+					reqTag = "optional"
+				}
+				if spec.Hint != "" {
+					fmt.Fprintf(&sb, "- %s: [NOT SET] (%s) — Hint: %s\n", spec.Name, reqTag, spec.Hint)
+				} else {
+					fmt.Fprintf(&sb, "- %s: [NOT SET] (%s)\n", spec.Name, reqTag)
+				}
+				fmt.Fprintf(&sb, "  -> Tell the user how to obtain it and ask them to run `/set %s <value>` before running commands that depend on `$%s`.\n", spec.Name, spec.Name)
+			}
 		}
 	}
 	sb.WriteString("\n")

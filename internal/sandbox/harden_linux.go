@@ -273,6 +273,9 @@ func PrepareUser(rootDir string, uctx *session.UserContext, mode Mode) (*UserIso
 	if err := tightenIfExists(filepath.Join(uctx.UserDir, "user.yaml"), 0o600, 0, 0); err != nil {
 		return nil, err
 	}
+	if err := tightenIfExists(filepath.Join(uctx.UserDir, "env.json"), 0o600, 0, 0); err != nil {
+		return nil, err
+	}
 	if err := tightenIfExists(filepath.Join(uctx.UserDir, ".history"), 0o600, 0, 0); err != nil {
 		return nil, err
 	}

@@ -193,6 +193,8 @@ func (a *App) Run(ctx context.Context, args []string) error {
 		return a.cmdMCP(ctx, base, rest)
 	case "channels", "channel":
 		return a.cmdChannels(base, rest)
+	case "env":
+		return a.cmdEnv(base, rest)
 	case "serve":
 		return a.cmdServe(ctx, base, rest)
 	case "sessions":
@@ -262,6 +264,7 @@ Usage:
   weft skills [show <name>]         List or inspect skills in ./skills/
   weft mcp [list|show|tools]        List, inspect, or test MCP servers in ./mcp_servers/
   weft channels [list|show <name>]  List or inspect configured channels in ./channels/
+  weft env [list|set|unset]         Manage per-user environment variables (./data/users/<user>/env.json)
   weft sessions [list|show|delete]  Manage persisted sessions under ./data/users/<user>/sessions/
 
 Common Flags:

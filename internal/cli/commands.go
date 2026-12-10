@@ -422,6 +422,20 @@ func (a *App) cmdSkills(base commonFlags, args []string) error {
 			if len(sk.Files) > 0 {
 				fmt.Fprintf(a.Stdout, "Files:       %s\n", strings.Join(sk.Files, ", "))
 			}
+			if len(sk.UserEnv) > 0 {
+				fmt.Fprintln(a.Stdout, "User Env:")
+				for _, spec := range sk.UserEnv {
+					req := "required"
+					if !spec.Required {
+						req = "optional"
+					}
+					if spec.Hint != "" {
+						fmt.Fprintf(a.Stdout, "  %s (%s): %s\n", spec.Name, req, spec.Hint)
+					} else {
+						fmt.Fprintf(a.Stdout, "  %s (%s)\n", spec.Name, req)
+					}
+				}
+			}
 			fmt.Fprintf(a.Stdout, "\n%s\n", sk.Body)
 			return nil
 		default:
@@ -521,11 +535,15 @@ func (a *App) cmdMCP(ctx context.Context, base commonFlags, args []string) error
 			iso     *sandbox.UserIsolation
 			workDir string
 		)
+		uctx, err := session.ResolveUserContext(reg.RootDir, base.User)
+		if err != nil {
+			return err
+		}
+		userEnv, err := session.LoadUserEnv(uctx.UserDir)
+		if err != nil {
+			return err
+		}
 		if srv.Transport == config.MCPTransportStdio {
-			uctx, err := session.ResolveUserContext(reg.RootDir, base.User)
-			if err != nil {
-				return err
-			}
 			isoMode, err := base.effectiveIsolation()
 			if err != nil {
 				return err
@@ -541,11 +559,13 @@ func (a *App) cmdMCP(ctx context.Context, base commonFlags, args []string) error
 		defer stopSig()
 
 		client, err := mcp.ConnectOne(runCtx, srv, mcp.ConnectOptions{
-			HTTPClient: a.HTTPClient,
-			Isolation:  iso,
-			WorkDir:    workDir,
-			ClientName: "weft",
-			ClientVer:  a.version(),
+			HTTPClient:      a.HTTPClient,
+			Isolation:       iso,
+			WorkDir:         workDir,
+			ClientName:      "weft",
+			ClientVer:       a.version(),
+			UserEnv:         userEnv,
+			SystemEnvLookup: reg.EnvLookup(),
 		})
 		if err != nil {
 			return err
@@ -619,7 +639,7 @@ func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
 			slices.Sort(keys)
 			fmt.Fprintln(a.Stdout, "Env:")
 			for _, k := range keys {
-				fmt.Fprintf(a.Stdout, "  %s = %s\n", k, maskSensitiveKV(k, srv.RawEnv[k], srv.Env[k], srv.MissingEnvVars))
+				fmt.Fprintf(a.Stdout, "  %s = %s\n", k, maskMCPKV(srv, k, srv.RawEnv[k], srv.Env[k]))
 			}
 		}
 	default:
@@ -632,7 +652,21 @@ func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
 			slices.Sort(keys)
 			fmt.Fprintln(a.Stdout, "Headers:")
 			for _, k := range keys {
-				fmt.Fprintf(a.Stdout, "  %s: %s\n", k, maskSensitiveKV(k, srv.RawHeaders[k], srv.Headers[k], srv.MissingEnvVars))
+				fmt.Fprintf(a.Stdout, "  %s: %s\n", k, maskMCPKV(srv, k, srv.RawHeaders[k], srv.Headers[k]))
+			}
+		}
+	}
+	if len(srv.UserEnv) > 0 {
+		fmt.Fprintln(a.Stdout, "User Env:")
+		for _, spec := range srv.UserEnv {
+			req := "required"
+			if !spec.Required {
+				req = "optional"
+			}
+			if spec.Hint != "" {
+				fmt.Fprintf(a.Stdout, "  %s (%s): %s\n", spec.Name, req, spec.Hint)
+			} else {
+				fmt.Fprintf(a.Stdout, "  %s (%s)\n", spec.Name, req)
 			}
 		}
 	}
@@ -644,6 +678,94 @@ func (a *App) printMCPServerDetail(srv *config.MCPServerConfig) {
 	}
 	if srv.Instructions != "" {
 		fmt.Fprintf(a.Stdout, "\nInstructions:\n%s\n", srv.Instructions)
+	}
+}
+
+func maskMCPKV(srv *config.MCPServerConfig, key, raw, expanded string) string {
+	if srv != nil && srv.HasUserEnvPlaceholder(raw) {
+		return raw + " (per-user)"
+	}
+	var missing []string
+	if srv != nil {
+		missing = srv.MissingEnvVars
+	}
+	return maskSensitiveKV(key, raw, expanded, missing)
+}
+
+func (a *App) cmdEnv(base commonFlags, args []string) error {
+	fs := flag.NewFlagSet("env", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	base.bindBase(fs)
+	fs.Usage = func() {
+		fmt.Fprintln(a.Stderr, "Usage: weft env [flags] [list | set <KEY> <VALUE> | unset <KEY>]\n\nList, save, or remove per-user environment variables stored in ./data/users/<user>/env.json.")
+		fs.PrintDefaults()
+	}
+	if err := parseFlags(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	reg, err := a.loadRootConfig()
+	if err != nil {
+		return err
+	}
+	uctx, err := session.ResolveUserContext(reg.RootDir, base.User)
+	if err != nil {
+		return err
+	}
+
+	action := "list"
+	if fs.NArg() > 0 {
+		action = strings.ToLower(fs.Arg(0))
+	}
+	switch action {
+	case "list":
+		userEnv, err := session.LoadUserEnv(uctx.UserDir)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(a.Stdout, agent.FormatUserEnvReport(reg, nil, userEnv, uctx.User))
+		return nil
+
+	case "set":
+		if fs.NArg() < 2 {
+			return errors.New("usage: weft env set <KEY> <VALUE>")
+		}
+		var key, val string
+		if fs.NArg() == 2 {
+			key, val, err = session.ParseSetArgs(fs.Arg(1))
+			if err != nil {
+				return err
+			}
+		} else {
+			key = fs.Arg(1)
+			val = strings.Join(fs.Args()[2:], " ")
+		}
+		if err := session.SetUserEnv(uctx.UserDir, key, val); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "Saved user environment variable %s (%s) for user %s\n", key, session.MaskEnvValue(val), uctx.User)
+		return nil
+
+	case "unset", "delete", "rm":
+		if fs.NArg() < 2 {
+			return errors.New("usage: weft env unset <KEY>")
+		}
+		key := fs.Arg(1)
+		existed, err := session.UnsetUserEnv(uctx.UserDir, key)
+		if err != nil {
+			return err
+		}
+		if !existed {
+			fmt.Fprintf(a.Stdout, "User environment variable %s is not set for user %s.\n", key, uctx.User)
+			return nil
+		}
+		fmt.Fprintf(a.Stdout, "Removed user environment variable %s for user %s.\n", key, uctx.User)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown env action %q (expected list|set|unset)", action)
 	}
 }
 

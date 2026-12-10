@@ -384,3 +384,172 @@ func TestRunnerExtraToolsAndChannelContext(t *testing.T) {
 		t.Fatalf("unexpected exposed tools: %v", capturedTools)
 	}
 }
+
+func TestRunnerPerUserEnvInSkillLoadBashAndUnavailableMCP(t *testing.T) {
+	root := t.TempDir()
+	store := session.NewStore(root)
+	uctx, err := session.ResolveUserContext(root, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := store.Create(uctx, session.Meta{Agent: "default", Model: "m", WorkDir: uctx.WorkDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := &config.Registry{
+		RootDir: root,
+		Skills: map[string]*config.SkillConfig{
+			"uploader": {
+				Name:        "uploader",
+				Description: "Upload files via curl",
+				BaseDir:     filepath.Join(root, "skills", "uploader"),
+				FilePath:    filepath.Join(root, "skills", "uploader", "SKILL.md"),
+				Body:        `Run curl -H "X-API-Key: $UPLOAD_TOKEN" https://upload.example.com`,
+				UserEnv: []config.UserEnvSpec{
+					{Name: "UPLOAD_TOKEN", Hint: "Get key at https://upload-manager.example.com/access_keys", Required: true, Secret: true},
+				},
+			},
+		},
+		MCPServers: map[string]*config.MCPServerConfig{
+			"corp-mcp": {
+				Name:        "corp-mcp",
+				Description: "Internal corp API",
+				Transport:   config.MCPTransportStreamableHTTP,
+				Enabled:     true,
+				URL:         "https://mcp.example.com/mcp",
+				RawURL:      "https://mcp.example.com/mcp",
+				RawHeaders:  map[string]string{"Authorization": "Bearer $MY_MCP_TOKEN"},
+				UserEnv: []config.UserEnvSpec{
+					{Name: "MY_MCP_TOKEN", Hint: "Get personal MCP token at https://mcp.example.com/keys", Required: true, Secret: true},
+				},
+			},
+		},
+	}
+
+	ag := &config.AgentConfig{Name: "default", Tools: []string{"*"}, MaxTurns: 5}
+	model := &config.ModelConfig{Name: "m", Provider: config.ProviderOpenAI, Tools: true}
+
+	// Turn 1 (before /set): load_skill shows [NOT SET] + hint, and unavailable MCP does NOT crash turn.
+	var (
+		capturedPrompt  string
+		loadSkillBefore string
+		turnStep        int
+	)
+	r := &Runner{
+		Registry:     reg,
+		Store:        store,
+		Tools:        tools.DefaultRegistry(),
+		ApprovalMode: tools.ApprovalAuto,
+		ProviderFactory: func(*config.ModelConfig) (llm.Provider, error) {
+			return &scriptedProvider{
+				script: func(_ int, req *llm.GenerateRequest) (*llm.Response, error) {
+					turnStep++
+					capturedPrompt = req.SystemPrompt
+					if turnStep == 1 {
+						return &llm.Response{
+							Message: llm.Message{
+								Role:  llm.RoleAssistant,
+								Parts: []llm.ContentPart{llm.ToolCallPart("s1", "load_skill", json.RawMessage(`{"name":"uploader"}`))},
+							},
+							StopReason: "tool_calls",
+						}, nil
+					}
+					last := req.Messages[len(req.Messages)-1]
+					for _, p := range last.Parts {
+						if p.Type == llm.PartToolResult && p.ToolCallID == "s1" && len(p.ToolResult) > 0 {
+							loadSkillBefore = p.ToolResult[0].Text
+						}
+					}
+					return &llm.Response{
+						Message:    llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{llm.TextPart("please run /set UPLOAD_TOKEN")}},
+						StopReason: "stop",
+					}, nil
+				},
+			}, nil
+		},
+	}
+
+	if _, err := r.RunTurn(context.Background(), TurnRequest{
+		Session:     sess,
+		UserContext: uctx,
+		Agent:       ag,
+		Model:       model,
+		UserParts:   []llm.ContentPart{llm.TextPart("upload report.pdf")},
+	}); err != nil {
+		t.Fatalf("Turn 1 RunTurn failed: %v", err)
+	}
+	if !strings.Contains(loadSkillBefore, "UPLOAD_TOKEN: [NOT SET]") || !strings.Contains(loadSkillBefore, "upload-manager.example.com/access_keys") || !strings.Contains(loadSkillBefore, "/set UPLOAD_TOKEN") {
+		t.Fatalf("expected load_skill to report [NOT SET] + hint + /set command, got:\n%s", loadSkillBefore)
+	}
+	if !strings.Contains(capturedPrompt, "MCP Server: corp-mcp (unavailable") || !strings.Contains(capturedPrompt, "/set MY_MCP_TOKEN") {
+		t.Fatalf("expected unavailable MCP hint in system prompt, got:\n%s", capturedPrompt)
+	}
+
+	// User sets UPLOAD_TOKEN via per-user env store.
+	if err := session.SetUserEnv(uctx.UserDir, "UPLOAD_TOKEN", "secret_upload_tok_999"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 2 (after /set): load_skill reports [SET] (NEVER revealing raw secret) AND bash sees $UPLOAD_TOKEN!
+	var (
+		loadSkillAfter string
+		bashOut        string
+	)
+	turnStep = 0
+	r.ProviderFactory = func(*config.ModelConfig) (llm.Provider, error) {
+		return &scriptedProvider{
+			script: func(_ int, req *llm.GenerateRequest) (*llm.Response, error) {
+				turnStep++
+				switch turnStep {
+				case 1:
+					return &llm.Response{
+						Message: llm.Message{
+							Role: llm.RoleAssistant,
+							Parts: []llm.ContentPart{
+								llm.ToolCallPart("s2", "load_skill", json.RawMessage(`{"name":"uploader"}`)),
+								llm.ToolCallPart("b1", "bash", json.RawMessage(`{"command":"printf 'key=%s' \"$UPLOAD_TOKEN\""}`)),
+							},
+						},
+						StopReason: "tool_calls",
+					}, nil
+				default:
+					last := req.Messages[len(req.Messages)-1]
+					for _, p := range last.Parts {
+						if p.Type == llm.PartToolResult && len(p.ToolResult) > 0 {
+							switch p.ToolCallID {
+							case "s2":
+								loadSkillAfter = p.ToolResult[0].Text
+							case "b1":
+								bashOut = p.ToolResult[0].Text
+							}
+						}
+					}
+					return &llm.Response{
+						Message:    llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{llm.TextPart("uploaded")}},
+						StopReason: "stop",
+					}, nil
+				}
+			},
+		}, nil
+	}
+
+	if _, err := r.RunTurn(context.Background(), TurnRequest{
+		Session:     sess,
+		UserContext: uctx,
+		Agent:       ag,
+		Model:       model,
+		UserParts:   []llm.ContentPart{llm.TextPart("try upload again")},
+	}); err != nil {
+		t.Fatalf("Turn 2 RunTurn failed: %v", err)
+	}
+	if !strings.Contains(loadSkillAfter, "UPLOAD_TOKEN: [SET]") {
+		t.Fatalf("expected load_skill [SET] after /set, got:\n%s", loadSkillAfter)
+	}
+	if strings.Contains(loadSkillAfter, "secret_upload_tok_999") {
+		t.Fatalf("load_skill must NEVER leak raw secret value into LLM context:\n%s", loadSkillAfter)
+	}
+	if bashOut != "key=secret_upload_tok_999" {
+		t.Fatalf("expected bash to receive $UPLOAD_TOKEN, got %q", bashOut)
+	}
+}

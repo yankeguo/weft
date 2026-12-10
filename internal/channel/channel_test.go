@@ -631,3 +631,151 @@ func TestChannelStatePersistsAcrossRestart(t *testing.T) {
 		t.Fatalf("expected /new to bind a fresh session ID")
 	}
 }
+
+func TestRuntimeSlashSetUnsetEnvPerUserIsolation(t *testing.T) {
+	root := t.TempDir()
+	reg := &config.Registry{
+		RootDir: root,
+		Models: map[string]*config.ModelConfig{
+			"m1": {Name: "m1", Provider: config.ProviderOpenAI, Tools: true, Default: true},
+		},
+		Agents: map[string]*config.AgentConfig{
+			"agent1": {Name: "agent1", Model: "m1", MaxTurns: 5},
+		},
+		Skills: map[string]*config.SkillConfig{
+			"uploader": {
+				Name:        "uploader",
+				Description: "Upload files",
+				BaseDir:     filepath.Join(root, "skills", "uploader"),
+				FilePath:    filepath.Join(root, "skills", "uploader", "SKILL.md"),
+				Body:        `Use curl -H "X-API-Key: $UPLOAD_TOKEN"`,
+				UserEnv: []config.UserEnvSpec{
+					{Name: "UPLOAD_TOKEN", Hint: "Get token at https://upload-manager.example.com/access_keys", Required: true, Secret: true},
+				},
+			},
+		},
+		MCPServers: map[string]*config.MCPServerConfig{},
+		Channels:   map[string]*config.ChannelConfig{},
+	}
+
+	drv := &mockDriver{
+		cfg: &config.ChannelConfig{
+			Name:     "feishu-1",
+			Type:     config.ChannelTypeFeishu,
+			Enabled:  true,
+			Agent:    "agent1",
+			Approval: config.ChannelApprovalAuto,
+		},
+	}
+
+	var (
+		mu          sync.Mutex
+		bashOutputs []string
+		turnCalls   = map[string]int{}
+	)
+	rt, err := NewRuntime(RuntimeOptions{
+		Registry:      reg,
+		Drivers:       []Driver{drv},
+		IsolationMode: sandbox.ModeOff,
+		ProviderFactory: func(*config.ModelConfig) (llm.Provider, error) {
+			return &fakeLLM{fn: func(_ context.Context, req *llm.GenerateRequest) (*llm.Response, error) {
+				mu.Lock()
+				userTag := "unknown"
+				if strings.Contains(req.SystemPrompt, "User: feishu-1_ou_alice") {
+					userTag = "alice"
+				} else if strings.Contains(req.SystemPrompt, "User: feishu-1_ou_bob") {
+					userTag = "bob"
+				}
+				turnCalls[userTag]++
+				n := turnCalls[userTag]
+				mu.Unlock()
+
+				if n%2 == 1 {
+					return &llm.Response{
+						Message: llm.Message{
+							Role: llm.RoleAssistant,
+							Parts: []llm.ContentPart{
+								llm.ToolCallPart("b1", "bash", json.RawMessage(`{"command":"printf '%s' \"$UPLOAD_TOKEN\""}`)),
+							},
+						},
+						StopReason: "tool_calls",
+					}, nil
+				}
+				last := req.Messages[len(req.Messages)-1]
+				out := ""
+				for _, p := range last.Parts {
+					if p.Type == llm.PartToolResult && len(p.ToolResult) > 0 {
+						out = p.ToolResult[0].Text
+					}
+				}
+				mu.Lock()
+				bashOutputs = append(bashOutputs, userTag+":"+out)
+				mu.Unlock()
+				return &llm.Response{
+					Message:    llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{llm.TextPart("ok:" + out)}},
+					StopReason: "stop",
+				}, nil
+			}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Alice runs /env -> sees UPLOAD_TOKEN NOT SET with hint.
+	rt.HandleMessage(context.Background(), InboundMessage{
+		ChannelName: "feishu-1", ChatID: "dm_alice", SenderID: "ou_alice", MessageID: "e1", Text: "/env",
+	})
+	r0 := drv.lastResponder().finalText
+	if !strings.Contains(r0, "UPLOAD_TOKEN") || !strings.Contains(r0, "NOT SET") || !strings.Contains(r0, "upload-manager.example.com/access_keys") {
+		t.Fatalf("unexpected /env output before /set:\n%s", r0)
+	}
+
+	// 2. Alice runs /set UPLOAD_TOKEN sk-alice-secret-9999 -> reply masks secret.
+	rt.HandleMessage(context.Background(), InboundMessage{
+		ChannelName: "feishu-1", ChatID: "dm_alice", SenderID: "ou_alice", MessageID: "e2", Text: "/set UPLOAD_TOKEN sk-alice-secret-9999",
+	})
+	r1 := drv.lastResponder().finalText
+	if !strings.Contains(r1, "UPLOAD_TOKEN") || strings.Contains(r1, "sk-alice-secret-9999") || !strings.Contains(r1, "sk-a…9999") {
+		t.Fatalf("unexpected /set reply (must mask raw secret):\n%s", r1)
+	}
+
+	// 3. Alice runs a turn -> bash sees Alice's UPLOAD_TOKEN.
+	rt.HandleMessage(context.Background(), InboundMessage{
+		ChannelName: "feishu-1", ChatID: "dm_alice", SenderID: "ou_alice", MessageID: "e3", Text: "upload now",
+	})
+	// 4. Bob runs a turn -> bash must NOT see Alice's UPLOAD_TOKEN!
+	rt.HandleMessage(context.Background(), InboundMessage{
+		ChannelName: "feishu-1", ChatID: "dm_bob", SenderID: "ou_bob", MessageID: "e4", Text: "upload now",
+	})
+
+	mu.Lock()
+	gotOutputs := append([]string(nil), bashOutputs...)
+	mu.Unlock()
+	if len(gotOutputs) != 2 || gotOutputs[0] != "alice:sk-alice-secret-9999" || gotOutputs[1] != "bob:(no output)" {
+		t.Fatalf("expected per-user env isolation between alice & bob, got %v", gotOutputs)
+	}
+
+	// 5. Ensure /set secret was NEVER persisted into Alice's session.jsonl!
+	sessDir := filepath.Join(root, "data", "users", "feishu-1_ou_alice", "sessions")
+	entries, err := os.ReadDir(sessDir)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("expected alice session dir, err=%v", err)
+	}
+	rawLog, err := os.ReadFile(filepath.Join(sessDir, entries[0].Name(), "session.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawLog), "/set UPLOAD_TOKEN") {
+		t.Fatalf("/set command must never be recorded in session.jsonl:\n%s", string(rawLog))
+	}
+
+	// 6. Alice runs /unset UPLOAD_TOKEN -> removed cleanly.
+	rt.HandleMessage(context.Background(), InboundMessage{
+		ChannelName: "feishu-1", ChatID: "dm_alice", SenderID: "ou_alice", MessageID: "e5", Text: "/unset UPLOAD_TOKEN",
+	})
+	rUnset := drv.lastResponder().finalText
+	if !strings.Contains(rUnset, "Removed") {
+		t.Fatalf("unexpected /unset reply: %s", rUnset)
+	}
+}

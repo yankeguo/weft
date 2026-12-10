@@ -61,12 +61,43 @@ type UserIsolation struct {
 	Mode    Mode
 	User    string
 	RootDir string
-	WorkDir string // <root>/data/users/<user>/workspace
-	HomeDir string // <root>/data/users/<user>/home (only set when Active == true)
-	TmpDir  string // <root>/data/users/<user>/tmp (only set when Active == true)
+	WorkDir string            // <root>/data/users/<user>/workspace
+	HomeDir string            // <root>/data/users/<user>/home (only set when Active == true)
+	TmpDir  string            // <root>/data/users/<user>/tmp (only set when Active == true)
+	UserEnv map[string]string // Per-user env vars loaded from <root>/data/users/<user>/env.json
 	Cred    Credential
 	Active  bool   // true when Linux multi-UID OS isolation is enforced
 	Notice  string // diagnostic note explaining why UID isolation is inactive
+}
+
+// WithUserEnv returns a shallow clone of u carrying a copy of env so concurrent
+// turns never share or mutate a single UserIsolation pointer.
+func (u *UserIsolation) WithUserEnv(env map[string]string) *UserIsolation {
+	var cp UserIsolation
+	if u != nil {
+		cp = *u
+	}
+	if len(env) > 0 {
+		m := make(map[string]string, len(env))
+		for k, v := range env {
+			m[k] = v
+		}
+		cp.UserEnv = m
+	} else {
+		cp.UserEnv = nil
+	}
+	return &cp
+}
+
+// WithoutUserEnv returns a shallow clone of u with UserEnv cleared (used when
+// spawning stdio MCP servers so unrelated user tokens are not leaked to them).
+func (u *UserIsolation) WithoutUserEnv() *UserIsolation {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	cp.UserEnv = nil
+	return &cp
 }
 
 // Status summarizes the effective isolation state for diagnostics (`weft check`).

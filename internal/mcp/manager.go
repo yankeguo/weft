@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/yankeguo/weft/internal/config"
@@ -12,11 +13,20 @@ import (
 )
 
 type managedClient struct {
-	serverName string
-	client     *Client
-	scope      string // config.MCPScopeUser | config.MCPScopeSession
-	user       string
-	sessionID  string
+	serverName     string
+	client         *Client
+	scope          string // config.MCPScopeUser | config.MCPScopeSession
+	user           string
+	sessionID      string
+	envFingerprint string
+}
+
+// PrepareResult bundles resolved MCP tools, server instructions, and any servers
+// deferred because required per-user environment variables are not yet set.
+type PrepareResult struct {
+	Tools          []tools.Tool
+	Instructions   map[string]string
+	UnavailableMCP map[string][]config.UserEnvSpec
 }
 
 type connectFlight struct {
@@ -74,14 +84,56 @@ func (m *Manager) PrepareTools(
 	iso *sandbox.UserIsolation,
 	user, sessionID, workDir string,
 ) ([]tools.Tool, map[string]string, error) {
-	var enabled []*config.MCPServerConfig
-	for _, cfg := range servers {
-		if cfg != nil && cfg.Enabled {
-			enabled = append(enabled, cfg)
-		}
+	res, err := m.PrepareToolsWithEnv(ctx, servers, iso, user, sessionID, workDir, nil, nil)
+	if err != nil {
+		return nil, nil, err
 	}
-	if len(enabled) == 0 {
+	if res == nil {
 		return nil, nil, nil
+	}
+	return res.Tools, res.Instructions, nil
+}
+
+// PrepareToolsWithEnv resolves each enabled MCP server against userEnv (with fallback to sysLookup),
+// defers servers whose required user_env variables are unset (recording them in UnavailableMCP rather
+// than failing the turn), and connects or reuses cached connections keyed by resolved env fingerprint.
+func (m *Manager) PrepareToolsWithEnv(
+	ctx context.Context,
+	servers []*config.MCPServerConfig,
+	iso *sandbox.UserIsolation,
+	user, sessionID, workDir string,
+	userEnv map[string]string,
+	sysLookup func(string) (string, bool),
+) (*PrepareResult, error) {
+	type resolvedServer struct {
+		cfg         *config.MCPServerConfig
+		fingerprint string
+	}
+	var (
+		ready       []resolvedServer
+		unavailable map[string][]config.UserEnvSpec
+	)
+	for _, cfg := range servers {
+		if cfg == nil || !cfg.Enabled {
+			continue
+		}
+		resolved, missingReq := cfg.ResolveForUser(userEnv, sysLookup)
+		if len(missingReq) > 0 {
+			// Evict any stale connection for this server/user (e.g. after /unset).
+			m.closeServerForUser(cfg.Name, user)
+			if unavailable == nil {
+				unavailable = make(map[string][]config.UserEnvSpec)
+			}
+			unavailable[cfg.Name] = missingReq
+			continue
+		}
+		ready = append(ready, resolvedServer{
+			cfg:         resolved,
+			fingerprint: resolved.EnvFingerprint(),
+		})
+	}
+	if len(ready) == 0 {
+		return &PrepareResult{UnavailableMCP: unavailable}, nil
 	}
 
 	type connResult struct {
@@ -90,30 +142,30 @@ func (m *Manager) PrepareTools(
 		key    string
 		err    error
 	}
-	results := make([]connResult, len(enabled))
-	if len(enabled) == 1 {
-		cfg := enabled[0]
-		c, err := m.getOrConnect(ctx, cfg, iso, user, sessionID, workDir)
-		results[0] = connResult{cfg: cfg, client: c, key: cacheKey(cfg, user, sessionID, workDir), err: err}
+	results := make([]connResult, len(ready))
+	if len(ready) == 1 {
+		rs := ready[0]
+		c, err := m.getOrConnect(ctx, rs.cfg, rs.fingerprint, iso, user, sessionID, workDir)
+		results[0] = connResult{cfg: rs.cfg, client: c, key: cacheKey(rs.cfg, user, sessionID, workDir), err: err}
 	} else {
 		var wg sync.WaitGroup
 		sem := make(chan struct{}, 6)
-		for i, cfg := range enabled {
+		for i, rs := range ready {
 			wg.Add(1)
-			go func(idx int, scfg *config.MCPServerConfig) {
+			go func(idx int, item resolvedServer) {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				c, err := m.getOrConnect(ctx, scfg, iso, user, sessionID, workDir)
-				results[idx] = connResult{cfg: scfg, client: c, key: cacheKey(scfg, user, sessionID, workDir), err: err}
-			}(i, cfg)
+				c, err := m.getOrConnect(ctx, item.cfg, item.fingerprint, iso, user, sessionID, workDir)
+				results[idx] = connResult{cfg: item.cfg, client: c, key: cacheKey(item.cfg, user, sessionID, workDir), err: err}
+			}(i, rs)
 		}
 		wg.Wait()
 	}
 
 	for _, r := range results {
 		if r.err != nil {
-			return nil, nil, r.err
+			return nil, r.err
 		}
 	}
 
@@ -149,7 +201,11 @@ func (m *Manager) PrepareTools(
 			instructions[r.cfg.Name] = ins
 		}
 	}
-	return out, instructions, nil
+	return &PrepareResult{
+		Tools:          out,
+		Instructions:   instructions,
+		UnavailableMCP: unavailable,
+	}, nil
 }
 
 // Invalidate removes and closes a cached client entry if it still matches target.
@@ -200,6 +256,7 @@ func (m *Manager) Snapshot(user, sessionID string) map[string]ServerStatus {
 func (m *Manager) getOrConnect(
 	ctx context.Context,
 	cfg *config.MCPServerConfig,
+	envFP string,
 	iso *sandbox.UserIsolation,
 	user, sessionID, workDir string,
 ) (*Client, error) {
@@ -215,11 +272,11 @@ func (m *Manager) getOrConnect(
 			m.inFlight = make(map[string]*connectFlight)
 		}
 		if existing, ok := m.clients[key]; ok {
-			if existing.client.Alive() {
+			if existing.client.Alive() && existing.envFingerprint == envFP {
 				m.mu.Unlock()
 				return existing.client, nil
 			}
-			// Evict dead/disconnected transport so the next turn reconnects cleanly.
+			// Evict dead/disconnected transport or stale credentials so the next turn reconnects cleanly.
 			dead := existing.client
 			delete(m.clients, key)
 			m.mu.Unlock()
@@ -264,16 +321,20 @@ func (m *Manager) getOrConnect(
 				staleToClose = client
 				client = nil
 				err = fmt.Errorf("mcp server %q: connection invalidated during shutdown", cfg.Name)
-			} else if existing, ok := m.clients[key]; ok && existing.client.Alive() {
+			} else if existing, ok := m.clients[key]; ok && existing.client.Alive() && existing.envFingerprint == envFP {
 				staleToClose = client
 				client = existing.client
 			} else {
+				if existing, ok := m.clients[key]; ok {
+					staleToClose = existing.client
+				}
 				m.clients[key] = &managedClient{
-					serverName: cfg.Name,
-					client:     client,
-					scope:      scope,
-					user:       user,
-					sessionID:  sessionID,
+					serverName:     cfg.Name,
+					client:         client,
+					scope:          scope,
+					user:           user,
+					sessionID:      sessionID,
+					envFingerprint: envFP,
 				}
 			}
 		}
@@ -287,6 +348,40 @@ func (m *Manager) getOrConnect(
 		}
 		return client, err
 	}
+}
+
+func (m *Manager) closeServerForUser(serverName, user string) {
+	if m == nil || serverName == "" || user == "" {
+		return
+	}
+	m.mu.Lock()
+	var toClose []*Client
+	for key, entry := range m.clients {
+		if entry.serverName == serverName && entry.user == user {
+			toClose = append(toClose, entry.client)
+			delete(m.clients, key)
+		}
+	}
+	m.mu.Unlock()
+	_ = closeClientsConcurrently(toClose)
+}
+
+// CloseUser terminates all cached MCP connections (both user- and session-scoped)
+// belonging to user so updated per-user credentials take effect on the next turn.
+func (m *Manager) CloseUser(user string) error {
+	if m == nil || user == "" {
+		return nil
+	}
+	m.mu.Lock()
+	var toClose []*Client
+	for key, entry := range m.clients {
+		if entry.user == user {
+			toClose = append(toClose, entry.client)
+			delete(m.clients, key)
+		}
+	}
+	m.mu.Unlock()
+	return closeClientsConcurrently(toClose)
 }
 
 // CloseSession terminates all cached session-scoped MCP connections belonging to
@@ -359,6 +454,24 @@ func closeClientsConcurrently(clients []*Client) error {
 func ConnectOne(ctx context.Context, cfg *config.MCPServerConfig, opts ConnectOptions) (*Client, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("mcp server config is required")
+	}
+	if len(cfg.UserEnv) > 0 || len(opts.UserEnv) > 0 {
+		resolved, missingReq := cfg.ResolveForUser(opts.UserEnv, opts.SystemEnvLookup)
+		if len(missingReq) > 0 {
+			var parts []string
+			for _, spec := range missingReq {
+				if spec.Hint != "" {
+					parts = append(parts, fmt.Sprintf("%s (%s)", spec.Name, spec.Hint))
+				} else {
+					parts = append(parts, spec.Name)
+				}
+			}
+			return nil, fmt.Errorf(
+				"mcp server %q requires per-user environment variable(s): %s; configure via `weft env set <KEY> <VALUE>` or `/set <KEY> <VALUE>`",
+				cfg.Name, strings.Join(parts, "; "),
+			)
+		}
+		cfg = resolved
 	}
 	return Connect(ctx, cfg, opts)
 }

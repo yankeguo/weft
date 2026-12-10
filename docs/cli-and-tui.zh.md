@@ -20,6 +20,7 @@
 | `weft skills [show <name>]` | 列出所有 Skill 或查看指定 Skill 的正文与伴随文件。 |
 | `weft mcp [list\|show <name>\|tools <name>]` | 列出 `./mcp_servers/` 中的 MCP 服务器、查看详情（自动脱敏密钥），或实时握手并列出发现的远端工具（`test` 为 `tools` 别名）。 |
 | `weft channels [list\|show <name>]` | 列出 `./channels/` 中的渠道配置或查看详情（自动脱敏密钥）。 |
+| `weft env [list\|set\|unset]` | 查看、设置或删除 `./data/users/<user>/env.json` 中的每用户独立环境变量（供 Skill 与 MCP 复用）。 |
 | `weft sessions [list\|show <id>\|delete <id>]` | 管理 `./data/users/<user>/sessions/` 下的持久化会话（`--all-users` 查看全部用户；`rm` 为 `delete` 别名）。 |
 | `weft version` / `-v` / `--version` | 打印 `weft` 版本号。 |
 | `weft help` / `-h` / `--help` | 打印帮助信息（任意子命令后加 `--help` 可查看对应说明）。 |
@@ -106,6 +107,9 @@ weft sessions --all-users
 | `/skill <name> [prompt]` | 加载指定 Skill，并可选立即附带提示词发起回合。 |
 | `/tools` | 列出当前 Agent 可用的内置工具与已连接的 MCP 工具。 |
 | `/mcp` | 列出已配置的 MCP 服务器及其在当前 Agent 下的实时连接状态（`connected`、`idle`、`disabled`、`not allowed`）与工具数。 |
+| `/env` | 列出当前 Agent 关联 Skill/MCP 声明的 `user_env`（含获取提示与状态）及已设置的每用户环境变量（脱敏显示）。 |
+| `/set <KEY> <VALUE>` | 保存当前用户的个人环境变量（亦支持 `/set KEY=VALUE`）；不写入 `session.jsonl` 与 TUI 输入历史。 |
+| `/unset <KEY>` | 删除已保存的个人环境变量，并刷新当前用户的 MCP 连接缓存。 |
 | `/image <path> [prompt] \| clear` | 附加本地图片（附带提示词则立即发送，否则暂存供下一条消息携带），或 `clear` 清空暂存图片。 |
 | `/reload` | 从启动根目录热重载 `./models`、`./agents`、`./skills`、`./mcp_servers` 与 `./.env`。 |
 | `/user` | 查看根目录、当前用户、工作区路径、会话目录与图片资产数。 |

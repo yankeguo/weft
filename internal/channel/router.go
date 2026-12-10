@@ -618,8 +618,9 @@ func (rt *Runtime) handleSlashCommand(
 	ag *config.AgentConfig,
 	model *config.ModelConfig,
 ) (handled bool, reply string, err error) {
-	cmd, _, _ := strings.Cut(line, " ")
+	cmd, rest, _ := strings.Cut(line, " ")
 	cmd = strings.ToLower(strings.TrimSpace(cmd))
+	rest = strings.TrimSpace(rest)
 
 	switch cmd {
 	case "/new", "/reset", "/clear":
@@ -655,6 +656,43 @@ func (rt *Runtime) handleSlashCommand(
 		}
 		return true, fmt.Sprintf("Started a new session (`%s`, agent=`%s`, model=`%s`).", sess.Meta.ID, ag.Name, model.Name), nil
 
+	case "/set":
+		key, val, err := session.ParseSetArgs(rest)
+		if err != nil {
+			return true, err.Error(), nil
+		}
+		if err := session.SetUserEnv(uctx.UserDir, key, val); err != nil {
+			return true, fmt.Sprintf("Failed to save `%s`: %v", key, err), nil
+		}
+		_ = rt.mcpMgr.CloseUser(uctx.User)
+		msg := fmt.Sprintf("Saved user environment variable `%s` (`%s`). Subsequent bash commands and MCP servers will use it automatically.", key, session.MaskEnvValue(val))
+		if isGroup {
+			msg += "\n\n⚠️ Note: this was set in a group chat and applies to the shared group workspace. For personal credentials, recall your message and run `/set` in a direct message."
+		}
+		return true, msg, nil
+
+	case "/unset":
+		key := strings.TrimSpace(rest)
+		if key == "" {
+			return true, "Usage: `/unset <KEY>`", nil
+		}
+		existed, err := session.UnsetUserEnv(uctx.UserDir, key)
+		if err != nil {
+			return true, fmt.Sprintf("Failed to remove `%s`: %v", key, err), nil
+		}
+		_ = rt.mcpMgr.CloseUser(uctx.User)
+		if !existed {
+			return true, fmt.Sprintf("User environment variable `%s` is not set.", key), nil
+		}
+		return true, fmt.Sprintf("Removed user environment variable `%s`.", key), nil
+
+	case "/env":
+		userEnv, err := session.LoadUserEnv(uctx.UserDir)
+		if err != nil {
+			return true, "", err
+		}
+		return true, agent.FormatUserEnvReport(rt.reg, ag, userEnv, uctx.User), nil
+
 	case "/agent":
 		return true, fmt.Sprintf("Channel `%s` is bound to agent `%s` (model=`%s`).", cfg.Name, ag.Name, model.Name), nil
 
@@ -674,6 +712,9 @@ func (rt *Runtime) handleSlashCommand(
 			"Available commands:",
 			"- `/new` (or `/reset`) — Start a fresh conversation session",
 			"- `/stop` — Cancel the currently running response",
+			"- `/env` — List declared and configured per-user environment variables",
+			"- `/set <KEY> <VALUE>` — Save a personal environment variable (for skills & MCP)",
+			"- `/unset <KEY>` — Remove a saved environment variable",
 			"- `/status` — Show current session, bound agent, and token usage",
 			"- `/help` — Show this help message",
 		}, "\n"), nil

@@ -18,6 +18,7 @@ import (
 
 	"github.com/yankeguo/weft/internal/config"
 	"github.com/yankeguo/weft/internal/llm"
+	"github.com/yankeguo/weft/internal/sandbox"
 	"github.com/yankeguo/weft/internal/tools"
 )
 
@@ -129,12 +130,16 @@ func TestHelperStdioMCPServer(t *testing.T) {
 				switch p.Name {
 				case "echo_env":
 					msg, _ := p.Arguments["msg"].(string)
+					out := fmt.Sprintf("msg=%s token=%s", msg, os.Getenv("CUSTOM_MCP_TOKEN"))
+					if varName, _ := p.Arguments["var"].(string); varName != "" {
+						out += " " + varName + "=" + os.Getenv(varName)
+					}
 					writeMsg(map[string]any{
 						"jsonrpc": "2.0",
 						"id":      req.ID,
 						"result": map[string]any{
 							"content": []map[string]any{
-								{"type": "text", "text": fmt.Sprintf("msg=%s token=%s", msg, os.Getenv("CUSTOM_MCP_TOKEN"))},
+								{"type": "text", "text": out},
 							},
 						},
 					})
@@ -855,5 +860,165 @@ func TestMCPSessionExpiryReconnectAndToolSafety(t *testing.T) {
 	}
 	if inits.Load() != 2 {
 		t.Fatalf("expected reconnect after 404 expiry (inits=2), got %d", inits.Load())
+	}
+}
+
+func TestManagerPerUserEnvHTTPHeaderAndStdioIsolation(t *testing.T) {
+	// 1. Remote streamable-http MCP using bare $MY_MCP_TOKEN in Authorization header.
+	var (
+		authMu      sync.Mutex
+		seenAuths   []string
+		initCounter atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		authMu.Lock()
+		seenAuths = append(seenAuths, auth)
+		authMu.Unlock()
+
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "notifications/initialized" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			initCounter.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": DefaultProtocolVersion,
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]any{"name": "per-user-http", "version": "1.0"},
+				},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{"name": "whoami", "description": "return bearer", "inputSchema": map[string]any{"type": "object"}},
+					},
+				},
+			})
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": auth}},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	httpCfg := &config.MCPServerConfig{
+		Name:       "remote",
+		Transport:  config.MCPTransportStreamableHTTP,
+		Enabled:    true,
+		Timeout:    5 * time.Second,
+		URL:        srv.URL,
+		RawURL:     srv.URL,
+		RawHeaders: map[string]string{"Authorization": "Bearer $MY_MCP_TOKEN"},
+		UserEnv: []config.UserEnvSpec{
+			{Name: "MY_MCP_TOKEN", Hint: "Get token at https://mcp.example.com", Required: true, Secret: true},
+		},
+	}
+
+	// 2. Stdio MCP declaring CUSTOM_MCP_TOKEN (must receive it, and must NOT receive UNRELATED_SKILL_TOKEN).
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdioCfg := &config.MCPServerConfig{
+		Name:       "local",
+		Transport:  config.MCPTransportStdio,
+		Enabled:    true,
+		Timeout:    10 * time.Second,
+		Command:    exe,
+		RawCommand: exe,
+		Args:       []string{"-test.run=TestHelperStdioMCPServer"},
+		RawArgs:    []string{"-test.run=TestHelperStdioMCPServer"},
+		RawEnv:     map[string]string{"GO_WANT_MCP_STDIO_HELPER": "1"},
+		UserEnv: []config.UserEnvSpec{
+			{Name: "CUSTOM_MCP_TOKEN", Hint: "Stdio user token", Required: true, Secret: true},
+		},
+	}
+
+	mgr := NewManager(srv.Client(), "test")
+	defer mgr.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	wd := t.TempDir()
+
+	// Missing required user_env -> deferred cleanly in UnavailableMCP without HTTP/stdio connect!
+	prep0, err := mgr.PrepareToolsWithEnv(ctx, []*config.MCPServerConfig{httpCfg, stdioCfg}, nil, "alice", "s1", wd, nil, nil)
+	if err != nil {
+		t.Fatalf("PrepareToolsWithEnv with missing user_env should not fail: %v", err)
+	}
+	if len(prep0.Tools) != 0 || len(prep0.UnavailableMCP) != 2 {
+		t.Fatalf("expected 0 tools and 2 unavailable MCPs, got tools=%d unavailable=%+v", len(prep0.Tools), prep0.UnavailableMCP)
+	}
+	if initCounter.Load() != 0 {
+		t.Fatalf("expected 0 HTTP init calls while token unset, got %d", initCounter.Load())
+	}
+
+	// Alice sets her own tokens + an unrelated skill token.
+	aliceEnv := map[string]string{
+		"MY_MCP_TOKEN":          "tok_alice_v1",
+		"CUSTOM_MCP_TOKEN":      "stdio_alice",
+		"UNRELATED_SKILL_TOKEN": "skill_secret_must_not_leak",
+	}
+	aliceIso := (&sandbox.UserIsolation{Mode: sandbox.ModeOff, User: "alice", WorkDir: wd}).WithUserEnv(aliceEnv)
+	prep1, err := mgr.PrepareToolsWithEnv(ctx, []*config.MCPServerConfig{httpCfg, stdioCfg}, aliceIso, "alice", "s1", wd, aliceEnv, nil)
+	if err != nil {
+		t.Fatalf("PrepareToolsWithEnv alice v1: %v", err)
+	}
+	if len(prep1.UnavailableMCP) != 0 {
+		t.Fatalf("expected 0 unavailable MCPs for alice, got %+v", prep1.UnavailableMCP)
+	}
+
+	byName := map[string]tools.Tool{}
+	for _, tl := range prep1.Tools {
+		byName[tl.Name()] = tl
+	}
+	resHTTP, err := byName["mcp__remote__whoami"].Execute(ctx, &tools.ExecContext{}, json.RawMessage(`{}`))
+	if err != nil || resHTTP.IsError || resHTTP.Parts[0].Text != "Bearer tok_alice_v1" {
+		t.Fatalf("unexpected HTTP MCP whoami: err=%v res=%+v", err, resHTTP)
+	}
+	resStdio, err := byName["mcp__local__echo_env"].Execute(ctx, &tools.ExecContext{}, json.RawMessage(`{"msg":"hi","var":"UNRELATED_SKILL_TOKEN"}`))
+	if err != nil || resStdio.IsError {
+		t.Fatalf("stdio echo_env failed: err=%v res=%+v", err, resStdio)
+	}
+	if !strings.Contains(resStdio.Parts[0].Text, "token=stdio_alice") {
+		t.Fatalf("expected stdio MCP to receive declared CUSTOM_MCP_TOKEN, got %q", resStdio.Parts[0].Text)
+	}
+	if strings.Contains(resStdio.Parts[0].Text, "skill_secret_must_not_leak") {
+		t.Fatalf("stdio MCP must NOT receive unrelated skill token from UserIsolation.UserEnv, got %q", resStdio.Parts[0].Text)
+	}
+
+	// Alice rotates MY_MCP_TOKEN -> fingerprint changes -> cached connection replaced cleanly.
+	aliceEnv2 := map[string]string{
+		"MY_MCP_TOKEN":     "tok_alice_v2",
+		"CUSTOM_MCP_TOKEN": "stdio_alice",
+	}
+	prep2, err := mgr.PrepareToolsWithEnv(ctx, []*config.MCPServerConfig{httpCfg}, aliceIso, "alice", "s1", wd, aliceEnv2, nil)
+	if err != nil {
+		t.Fatalf("PrepareToolsWithEnv alice v2: %v", err)
+	}
+	resHTTP2, err := prep2.Tools[0].Execute(ctx, &tools.ExecContext{}, json.RawMessage(`{}`))
+	if err != nil || resHTTP2.Parts[0].Text != "Bearer tok_alice_v2" {
+		t.Fatalf("expected rotated token Bearer tok_alice_v2, got err=%v res=%+v", err, resHTTP2)
+	}
+	if initCounter.Load() != 2 {
+		t.Fatalf("expected 2 HTTP inits after token rotation, got %d", initCounter.Load())
 	}
 }

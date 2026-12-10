@@ -15,11 +15,13 @@ import (
 
 // ConnectOptions carries runtime dependencies needed to start or connect an MCP server.
 type ConnectOptions struct {
-	HTTPClient *http.Client
-	Isolation  *sandbox.UserIsolation
-	WorkDir    string
-	ClientName string
-	ClientVer  string
+	HTTPClient      *http.Client
+	Isolation       *sandbox.UserIsolation
+	WorkDir         string
+	ClientName      string
+	ClientVer       string
+	UserEnv         map[string]string
+	SystemEnvLookup func(string) (string, bool)
 }
 
 // Client manages an active MCP session against a single configured server.
@@ -46,7 +48,9 @@ func Connect(ctx context.Context, cfg *config.MCPServerConfig, opts ConnectOptio
 	)
 	switch cfg.Transport {
 	case config.MCPTransportStdio:
-		tr, err = newStdioTransport(cfg, opts.Isolation, opts.WorkDir)
+		// Never leak unrelated user env vars (e.g. skill tokens) to stdio MCP subprocesses;
+		// cfg.Env already contains this server's resolved env + declared user_env.
+		tr, err = newStdioTransport(cfg, opts.Isolation.WithoutUserEnv(), opts.WorkDir)
 	case config.MCPTransportSSE:
 		tr, err = newSSETransport(connectCtx, cfg, opts.HTTPClient)
 	case config.MCPTransportStreamableHTTP:
