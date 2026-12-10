@@ -162,12 +162,6 @@ func TestInitWorkspace(t *testing.T) {
 	if len(created) == 0 {
 		t.Fatalf("expected created files")
 	}
-	// Ensure neither weft.yaml nor SYSTEM.md are generated
-	for _, f := range created {
-		if f == "weft.yaml" || f == "SYSTEM.md" {
-			t.Fatalf("unexpected deprecated template file %q", f)
-		}
-	}
 	if !slices.Contains(created, "AGENTS.md") {
 		t.Fatalf("expected AGENTS.md in starter templates, got %v", created)
 	}

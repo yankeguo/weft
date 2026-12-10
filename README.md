@@ -6,9 +6,9 @@
 
 ## 核心特性
 
-- **极简单一根目录契约（容器友好）**
-  - 无全局 `~/.weft`、无 `weft.yaml`、无 `SYSTEM.md`、无 `--dir` 参数，必须在 `weft` 根目录启动。
-  - `./AGENTS.md`：唯一的全局系统/智能体指令。
+- **单一根目录契约（容器友好）**
+  - 在 `weft` 根目录启动，全部配置直接从当前目录加载。
+  - `./AGENTS.md`：全局系统与智能体指令。
   - `./models/<name>.md`：文件名（支持子目录如 `openai/gpt-5.md`）即模型名；YAML Front Matter 配置 `provider`、`url`、`model`、`api_key`、`default: true`、`vision`、`thinking`、`extra_body` 等，Markdown 正文作为该模型专属附加指令。
   - `./agents/<name>.md`：多智能体/角色定义；通过 Front Matter 的 `default: true` 标记默认 Agent，并可绑定模型、思考强度、工具白/黑名单、可见 Skill 及可委派子智能体（`subagents`）。
   - `./skills/<name>/SKILL.md`：遵循开放 Agent Skills 规范，启动时仅将摘要注入 System Prompt，运行时通过 `load_skill` 按需加载。
@@ -49,7 +49,7 @@
     │       └── <session-id>/
     │           ├── session.jsonl
     │           └── assets/
-    └── <channel_user>/           # 未来第三方聊天渠道用户（完全一致的布局）
+    └── <user>/                   # 其他用户（如按渠道标识符区分，完全一致的布局）
         ├── workspace/
         └── sessions/...
 ```
