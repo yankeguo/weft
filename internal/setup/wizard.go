@@ -24,8 +24,8 @@ import (
 var ErrSetupCancelled = errors.New("setup cancelled")
 
 var (
-	wizAccent  = lipgloss.AdaptiveColor{Light: "#0D7C66", Dark: "#5EEAD4"}
-	wizAccent2 = lipgloss.AdaptiveColor{Light: "#4F46E5", Dark: "#818CF8"}
+	wizAccent  = lipgloss.AdaptiveColor{Light: "#EA580C", Dark: "#F97316"}
+	wizAccent2 = lipgloss.AdaptiveColor{Light: "#D97706", Dark: "#FB923C"}
 	wizAmber   = lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"}
 	wizGreen   = lipgloss.AdaptiveColor{Light: "#15803D", Dark: "#4ADE80"}
 	wizRed     = lipgloss.AdaptiveColor{Light: "#DC2626", Dark: "#F87171"}
@@ -83,7 +83,7 @@ var (
 
 	styleFrame = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(wizBorder).
+			BorderForeground(wizAccent).
 			Padding(1, 2)
 
 	styleBox = lipgloss.NewStyle().
@@ -804,14 +804,16 @@ func (m *modelWizard) View() string {
 	var body strings.Builder
 
 	if m.step == stepSelectModel {
-		body.WriteString(styleTitle.Render("weft setup"))
+		body.WriteString(styleStepActive.Render("⚠ SETUP MODE"))
+		body.WriteString("  " + styleTitle.Render("weft setup"))
 		body.WriteString("  " + styleSubtitle.Render("Choose a model or configure a new one"))
 		body.WriteString("\n\n")
 		body.WriteString(m.viewSelectModel())
 		return m.placeFrame(body.String())
 	}
 
-	body.WriteString(styleTitle.Render("weft setup — Configure Model"))
+	body.WriteString(styleStepActive.Render("⚠ SETUP MODE"))
+	body.WriteString("  " + styleTitle.Render("weft setup — Configure Model"))
 	body.WriteString("  ")
 	body.WriteString(styleSubtitle.Render("(source: models.dev)"))
 	body.WriteString("\n")

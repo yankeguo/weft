@@ -822,12 +822,31 @@ func (m *chatModel) syncInputHeightAndPopup() {
 	}
 }
 
+func (m *chatModel) isSetupMode() bool {
+	return m.ctrl.Status().Mode == "setup"
+}
+
+func (m *chatModel) innerWidth() int {
+	if m.isSetupMode() {
+		return max(24, m.width-2)
+	}
+	return max(24, m.width)
+}
+
+func (m *chatModel) innerHeight() int {
+	if m.isSetupMode() {
+		return max(6, m.height-2)
+	}
+	return max(6, m.height)
+}
+
 func (m *chatModel) relayout(forceBottom bool) {
 	if !m.ready || m.width <= 0 || m.height <= 0 {
 		return
 	}
-	innerWidth := max(20, m.width-6)
-	m.input.SetWidth(innerWidth)
+	iw := m.innerWidth()
+	ih := m.innerHeight()
+	m.input.SetWidth(max(20, iw-6))
 
 	headerH := lipgloss.Height(m.renderHeader())
 	approvalH := 0
@@ -841,11 +860,11 @@ func (m *chatModel) relayout(forceBottom bool) {
 	inputH := lipgloss.Height(m.renderInputArea())
 	footerH := lipgloss.Height(m.renderFooter())
 
-	vpHeight := m.height - headerH - approvalH - popupH - inputH - footerH
+	vpHeight := ih - headerH - approvalH - popupH - inputH - footerH
 	if vpHeight < 3 {
 		vpHeight = 3
 	}
-	m.viewport.Width = m.width
+	m.viewport.Width = iw
 	m.viewport.Height = vpHeight
 	m.refreshViewport(forceBottom)
 }
@@ -879,7 +898,14 @@ func (m *chatModel) View() string {
 	}
 	sections = append(sections, m.renderInputArea())
 	sections = append(sections, m.renderFooter())
-	return lipgloss.JoinVertical(lipgloss.Left, sections...)
+	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
+	if m.isSetupMode() {
+		return m.theme.SetupOuterFrame.
+			Width(m.innerWidth()).
+			Height(m.innerHeight()).
+			Render(content)
+	}
+	return content
 }
 
 func (m *chatModel) renderHeader() string {
@@ -888,17 +914,25 @@ func (m *chatModel) renderHeader() string {
 	if ver == "" {
 		ver = "0.1.0"
 	}
+	iw := m.innerWidth()
+	isSetup := st.Mode == "setup"
 
 	badge := m.theme.ModeBadge.Render("CHAT")
-	if st.Mode == "setup" {
-		badge = m.theme.SetupBadge.Render("SETUP")
+	brandStyle := m.theme.Brand
+	if isSetup {
+		badge = m.theme.SetupBadge.Render("⚠ SETUP MODE")
+		brandStyle = m.theme.SetupNotice
 	}
 
 	leftParts := []string{
-		m.theme.Brand.Render("weft") + " " + m.theme.Muted.Render(ver),
+		brandStyle.Render("weft") + " " + m.theme.Muted.Render(ver),
 		badge,
 	}
-	if st.Agent != "" {
+	if isSetup {
+		if st.Model != "" {
+			leftParts = append(leftParts, m.theme.HeaderVal.Render(st.Model))
+		}
+	} else if st.Agent != "" {
 		leftParts = append(leftParts, m.theme.HeaderVal.Render(st.Agent)+m.theme.Muted.Render(" · ")+m.theme.HeaderVal.Render(st.Model))
 	} else if st.Model != "" {
 		leftParts = append(leftParts, m.theme.HeaderVal.Render(st.Model))
@@ -911,7 +945,9 @@ func (m *chatModel) renderHeader() string {
 	}
 
 	var rightParts []string
-	if st.User != "" && st.Mode != "setup" {
+	if isSetup {
+		rightParts = append(rightParts, m.theme.SetupNotice.Render("Editing weft root"))
+	} else if st.User != "" {
 		rightParts = append(rightParts, m.theme.HeaderKey.Render("@"+st.User))
 	}
 	if st.Usage.InputTokens > 0 || st.Usage.OutputTokens > 0 {
@@ -923,22 +959,33 @@ func (m *chatModel) renderHeader() string {
 	left := strings.Join(leftParts, "  ")
 	right := strings.Join(rightParts, "  ")
 
-	innerW := max(20, m.width-2)
-	gap := innerW - lipgloss.Width(left) - lipgloss.Width(right)
+	avail := max(20, iw-2)
+	// If combined right parts overflow narrow terminals, keep the first right item (e.g. "Editing weft root").
+	if lipgloss.Width(left)+2+lipgloss.Width(right) > avail && len(rightParts) > 1 {
+		right = rightParts[0]
+	}
+	gap := avail - lipgloss.Width(left) - lipgloss.Width(right)
 	line1 := left
 	if gap >= 2 && right != "" {
 		line1 = left + strings.Repeat(" ", gap) + right
-	} else if right != "" && lipgloss.Width(left)+2+lipgloss.Width(right) <= innerW {
+	} else if right != "" && lipgloss.Width(left)+2+lipgloss.Width(right) <= avail {
 		line1 = left + "  " + right
 	}
 
-	bar := m.theme.HeaderBar.Width(m.width).Render(line1)
-	rule := m.theme.SubtleRule.Render(strings.Repeat("─", max(1, m.width)))
+	headerStyle := m.theme.HeaderBar
+	ruleStyle := m.theme.SubtleRule
+	if isSetup {
+		headerStyle = m.theme.SetupHeaderBar
+		ruleStyle = m.theme.SetupRule
+	}
+	bar := headerStyle.Width(iw).Render(line1)
+	rule := ruleStyle.Render(strings.Repeat("─", max(1, iw)))
 	return bar + "\n" + rule
 }
 
 func (m *chatModel) renderConversation() string {
-	contentWidth := max(30, m.width-4)
+	iw := m.innerWidth()
+	contentWidth := max(30, iw-4)
 	if contentWidth > 110 {
 		contentWidth = 110
 	}
@@ -999,7 +1046,7 @@ func (m *chatModel) renderBlock(b *Block, width int) string {
 		if b.Body != "" {
 			sb.WriteString("\n" + m.theme.Muted.Render(b.Body))
 		}
-		box := m.theme.DiagBox.Width(min(width, max(30, m.width-4))).Render(strings.TrimRight(sb.String(), "\n"))
+		box := m.theme.DiagBox.Width(min(width, max(30, m.innerWidth()-6))).Render(strings.TrimRight(sb.String(), "\n"))
 		return indentLines(box, indent)
 
 	case BlockUser:
@@ -1092,7 +1139,7 @@ func (m *chatModel) renderBlock(b *Block, width int) string {
 
 func (m *chatModel) renderApprovalCard() string {
 	req := m.pendingApproval.req
-	boxW := max(30, m.width-2)
+	boxW := max(30, m.innerWidth()-2)
 	var sb strings.Builder
 	sb.WriteString(m.theme.ApprovalTitle.Render(fmt.Sprintf("Approval Required · %s", req.ToolName)))
 	sb.WriteString("\n")
@@ -1108,7 +1155,7 @@ func (m *chatModel) renderApprovalCard() string {
 }
 
 func (m *chatModel) renderSlashPopup() string {
-	boxW := max(30, m.width-2)
+	boxW := max(30, m.innerWidth()-2)
 	maxItems := min(len(m.popupMatches), 8)
 	var lines []string
 	for i := 0; i < maxItems; i++ {
@@ -1131,7 +1178,7 @@ func (m *chatModel) renderSlashPopup() string {
 
 func (m *chatModel) renderInputArea() string {
 	st := m.ctrl.Status()
-	boxW := max(24, m.width-2)
+	boxW := max(24, m.innerWidth()-2)
 	content := m.input.View()
 	if len(st.PendingImages) > 0 {
 		var badges []string
@@ -1142,6 +1189,9 @@ func (m *chatModel) renderInputArea() string {
 	}
 	if m.busy {
 		return m.theme.InputBoxBusy.Width(boxW).Render(content)
+	}
+	if m.isSetupMode() {
+		return m.theme.SetupInputBox.Width(boxW).Render(content)
 	}
 	return m.theme.InputBoxFocused.Width(boxW).Render(content)
 }
@@ -1155,6 +1205,8 @@ func (m *chatModel) renderFooter() string {
 		hints = "Esc/Ctrl+C interrupt · ↑/↓ or wheel scroll · Ctrl+T toggle thinking"
 	case len(m.popupMatches) > 0:
 		hints = "↑/↓ select command · Tab complete · Enter run · Esc close"
+	case m.isSetupMode():
+		hints = "SETUP MODE · Enter send · Ctrl+J newline · /fix · /check · Ctrl+T thinking · Ctrl+D exit"
 	default:
 		hints = "Enter send · Ctrl+J newline · ↑/↓ history · Ctrl+T thinking · PgUp/Dn scroll · /help · Ctrl+D quit"
 	}
@@ -1168,7 +1220,7 @@ func (m *chatModel) renderFooter() string {
 		right = m.theme.Muted.Render(fmt.Sprintf("%d%% ", pct))
 	}
 
-	gap := m.width - lipgloss.Width(left) - lipgloss.Width(right)
+	gap := m.innerWidth() - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap >= 2 && right != "" {
 		return left + strings.Repeat(" ", gap) + right
 	}

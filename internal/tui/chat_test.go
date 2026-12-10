@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/llm"
@@ -94,7 +95,10 @@ func TestChatModelLayoutPopupThinkingAndApproval(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 
 	view := m.View()
-	for _, want := range []string{"weft", "SETUP", "claude-sonnet", "vision", "think:medium", "missing default model"} {
+	if gotW, gotH := lipgloss.Width(view), lipgloss.Height(view); gotW != 100 || gotH != 30 {
+		t.Fatalf("setup outer-framed view dimensions = %dx%d, want exact 100x30", gotW, gotH)
+	}
+	for _, want := range []string{"weft", "SETUP MODE", "Editing weft root", "claude-sonnet", "vision", "think:medium", "missing default model"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("initial view missing %q:\n%s", want, view)
 		}

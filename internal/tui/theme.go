@@ -5,9 +5,14 @@ import "github.com/charmbracelet/lipgloss"
 // Theme holds adaptive dark/light styles shared across the weft TUI.
 type Theme struct {
 	Brand       lipgloss.Style
-	ModeBadge   lipgloss.Style
-	SetupBadge  lipgloss.Style
-	HeaderBar   lipgloss.Style
+	ModeBadge       lipgloss.Style
+	SetupBadge      lipgloss.Style
+	SetupOuterFrame lipgloss.Style
+	SetupHeaderBar  lipgloss.Style
+	SetupNotice     lipgloss.Style
+	SetupRule       lipgloss.Style
+	SetupInputBox   lipgloss.Style
+	HeaderBar       lipgloss.Style
 	HeaderKey   lipgloss.Style
 	HeaderVal   lipgloss.Style
 	Muted       lipgloss.Style
@@ -58,6 +63,8 @@ type Theme struct {
 func DefaultTheme() Theme {
 	accent := lipgloss.AdaptiveColor{Light: "#0D7C66", Dark: "#5EEAD4"}
 	accent2 := lipgloss.AdaptiveColor{Light: "#4F46E5", Dark: "#818CF8"}
+	orange := lipgloss.AdaptiveColor{Light: "#EA580C", Dark: "#F97316"}
+	orangeBg := lipgloss.AdaptiveColor{Light: "#FFF7ED", Dark: "#2A1608"}
 	amber := lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"}
 	green := lipgloss.AdaptiveColor{Light: "#15803D", Dark: "#4ADE80"}
 	red := lipgloss.AdaptiveColor{Light: "#DC2626", Dark: "#F87171"}
@@ -80,8 +87,24 @@ func DefaultTheme() Theme {
 			Padding(0, 1),
 		SetupBadge: lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#1A1200"}).
-			Background(amber).
+			Foreground(lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#1A0A00"}).
+			Background(orange).
+			Padding(0, 1),
+		SetupOuterFrame: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(orange),
+		SetupHeaderBar: lipgloss.NewStyle().
+			Background(orangeBg).
+			Foreground(fg).
+			Padding(0, 1),
+		SetupNotice: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(orange),
+		SetupRule: lipgloss.NewStyle().
+			Foreground(orange),
+		SetupInputBox: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(orange).
 			Padding(0, 1),
 		HeaderBar: lipgloss.NewStyle().
 			Background(headerBg).
