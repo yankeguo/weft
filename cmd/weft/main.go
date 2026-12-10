@@ -8,9 +8,14 @@ import (
 	"syscall"
 
 	"github.com/yankeguo/weft/internal/cli"
+	"github.com/yankeguo/weft/internal/reaper"
 )
 
 func main() {
+	if code, handled := reaper.RunIfPID1(); handled {
+		os.Exit(code)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
 

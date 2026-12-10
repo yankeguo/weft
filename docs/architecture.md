@@ -87,6 +87,14 @@ ENTRYPOINT ["/usr/local/bin/weft"]
 
 Inject API keys via container environment variables at runtime (process environment variables always override `./.env`).
 
+### Built-in PID 1 Zombie Reaper & Signal Forwarder
+
+When `weft` runs as the container's main process (`PID 1` on Linux, e.g. `ENTRYPOINT ["/usr/local/bin/weft"]`), it automatically acts as a lightweight built-in init supervisor (no external `tini` or `dumb-init` required):
+
+- Re-executes itself as a supervised child PID so Go's `os/exec.Cmd.Wait` never races with PID 1 zombie reaping.
+- Continuously reaps all orphaned zombie processes reparented to PID 1 via `SIGCHLD` + non-blocking `wait4(-1, WNOHANG)`.
+- Forwards container signals (`SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGWINCH`) cleanly to the child process, hands over the controlling TTY foreground process group for interactive `docker run -it` sessions (avoiding duplicate `Ctrl+C`), and exits with the child's exact POSIX exit status.
+
 ---
 
 ## 2. Secret Isolation

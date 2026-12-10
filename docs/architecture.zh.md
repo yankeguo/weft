@@ -87,6 +87,14 @@ ENTRYPOINT ["/usr/local/bin/weft"]
 
 运行时通过容器环境变量注入 API Key（进程环境变量始终优先于 `./.env`）。
 
+### 内置 PID 1 僵尸进程清理与信号转发
+
+当 `weft` 作为容器主进程（Linux `PID 1`，如 `ENTRYPOINT ["/usr/local/bin/weft"]`）运行时，会自动充当内置轻量化 init 守护进程（无需额外引入 `tini` 或 `dumb-init`）：
+
+- 以子进程方式自举真正的 `weft` 业务进程，彻底避免全局 `wait4(-1)` 回收僵尸进程与 Go 标准库 `os/exec.Cmd.Wait` 之间的竞态条件。
+- 持续通过 `SIGCHLD` 与非阻塞 `wait4(-1, WNOHANG)` 回收所有托管至 PID 1 的孤儿僵尸进程。
+- 将容器信号（`SIGTERM`、`SIGINT`、`SIGHUP`、`SIGQUIT`、`SIGUSR1`、`SIGUSR2`、`SIGWINCH`）透明转发给子进程；交互式 `docker run -it` 场景下自动将子进程置为前台进程组（避免 `Ctrl+C` 双重信号），并在子进程退出后原样透传其 POSIX 退出码。
+
 ---
 
 ## 2. 凭据隔离机制
