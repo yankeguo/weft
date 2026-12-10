@@ -1,0 +1,138 @@
+# CLI、TUI 与 Setup 指南
+
+[English](./cli-and-tui.md) | 简体中文 · [返回 README](../README.zh.md)
+
+---
+
+## 1. CLI 子命令
+
+所有命令均在 weft 根目录（包含 `./models`、`./agents` 或 `./skills`）下执行。
+
+| 命令 | 说明 |
+| --- | --- |
+| `weft [chat] [flags]` | 启动交互式会话（TTY 下为全屏 TUI，管道下自动降级为行交互 REPL）。 |
+| `weft run [flags] [prompt]` | 单次非交互执行（支持 stdin 管道、`--image` 图片输入与 `--output json`）。 |
+| `weft setup` | 在当前目录初始化并进入引导式交互配置模式（不接受命令行参数）。 |
+| `weft check`（别名 `doctor`） | 校验 `./models`、`./agents`、`./skills` 及环境变量引用。 |
+| `weft models [show <name>]` | 列出所有模型（`*` 标记默认模型）或查看单个模型详情。 |
+| `weft agents [show <name>]` | 列出所有 Agent（`*` 标记默认 Agent）或查看单个 Agent 详情。 |
+| `weft skills [show <name>]` | 列出所有 Skill 或查看指定 Skill 的正文与伴随文件。 |
+| `weft sessions [list\|show <id>\|delete <id>]` | 管理 `./data/users/<user>/sessions/` 下的持久化会话（`--all-users` 查看全部用户；`rm` 为 `delete` 别名）。 |
+| `weft version` / `-v` / `--version` | 打印 `weft` 版本号。 |
+| `weft help` / `-h` / `--help` | 打印帮助信息（任意子命令后加 `--help` 可查看对应说明）。 |
+
+### 常用参数与环境变量
+
+| 参数 | 环境变量 | 说明 |
+| --- | --- | --- |
+| `-u, --user <name>` | `WEFT_USER` | 用户标识，用于隔离工作区与会话（默认 `cli`）；也支持写在子命令前（如 `weft -u alice sessions`）。 |
+| `-a, --agent <name>` | — | 指定 `./agents/` 中的 Agent（默认选择标记 `default: true` 的 Agent）。 |
+| `-s, --session <id\|last>` | — | 按会话 ID 或 `last` / `latest` 恢复已有会话。 |
+| `--thinking <effort>` | — | 临时覆盖思考强度（`none\|minimal\|low\|medium\|high\|xhigh\|max`）。 |
+| `--approval <mode>` | `WEFT_APPROVAL` | 有副作用工具审批策略：`ask \| auto \| readonly`。 |
+| `-y, --yes` | — | 自动放行所有有副作用工具（等价于 `--approval auto`）。 |
+| `-i, --image <path>` | — | （仅 `weft run`）附加本地图片文件，可重复传入多次。 |
+| `--output <text\|json>` | — | （仅 `weft run`）输出可读文本或 NDJSON 事件流（`thinking_delta`、`text_delta`、`tool_start`、`tool_result`、`subagent_start`、`subagent_end`、`usage`、`turn_end`）。 |
+| — | `NO_COLOR` | 非空时禁用非 TUI CLI 输出中的 ANSI 颜色。 |
+
+### 常用示例
+
+```bash
+# 使用指定 Agent 启动交互式 TUI
+weft --agent reviewer
+
+# 恢复最近一次会话并开启高强度思考
+weft -s last --thinking high
+
+# 管道输入 / 多模态图片 / NDJSON 输出
+git diff | weft run -a reviewer --output json "审查这些改动"
+weft run -i ./mockup.png "检查页面间距与对齐问题"
+
+# 模拟第三方渠道用户隔离运行
+weft run --user feishu_ou_123 -y "在我的 workspace 里创建 summary.md"
+weft sessions --all-users
+```
+
+---
+
+## 2. 全屏终端 TUI
+
+当标准输入为 TTY 时，`weft`（`chat`）与 `weft setup` 均会启动共享的 Bubble Tea 全屏终端界面：
+
+- **自适应深/浅色主题**：启动前一次性探测终端背景色，配合 Glamour 渲染完整 Markdown（标题、表格、列表、引用与 Chroma 语法高亮代码块），流式输出实时缓存无闪烁。
+- **单行顶部状态栏**：展示模式徽章（`CHAT` 或橙色 `⚠ SETUP MODE`）、当前 Agent 与绑定模型、能力标签（`vision`、`think:<effort>`）、当前用户/配置标识以及**实时累加的 Token 用量**（`↑in ↓out`），窄屏下自动渐进裁剪不折行。
+- **可滚动对话视口**：支持鼠标滚轮与键盘滚动、智能贴底、滚动百分比以及向上回看时的 `↓ New output (End)` 新输出提醒。
+- **可折叠思考块与工具计时卡片**：思考块默认折叠并显示字数与耗时（`Ctrl+T` 随时展开/收起）；工具与子智能体执行期间显示动画 Spinner 与实时耗时。
+- **内联审批卡片**：有副作用工具触发内联确认卡片，对 `edit_file` 差异预览进行红/绿着色，同时支持审批期间按 `PgUp`/`PgDn` 滚动回看上下文。
+- **命令与参数双补全浮层**：输入 `/` 弹出可滚动 8 行命令菜单；输入 `/agent `、`/thinking `、`/skill `、`/resume ` 时自动弹出对应参数候选。
+
+### 快捷键
+
+| 快捷键 | 功能 |
+| --- | --- |
+| `Enter` | 发送消息（或在补全浮层打开时补全/执行选中项） |
+| `Ctrl+J` / `Alt+Enter` | 多行输入换行（输入框随行数与软换行自动增高，最高 6 行） |
+| `Tab` | 补全当前高亮的斜杠命令或参数 |
+| `↑` / `↓` | 在补全浮层上下选择、浏览输入历史，或在生成期间滚动对话 |
+| `Ctrl+T` | 展开 / 收起思考块 |
+| `PgUp` / `PgDn` / `Ctrl+U` / 鼠标滚轮 | 滚动对话视口（审批卡片打开时同样可用） |
+| `Home` / `End` | 跳至对话顶部 / 底部（输入框为空时生效） |
+| `Ctrl+L` | 跳至底部并重绘布局 |
+| `Esc` / `Ctrl+C` | 中断当前生成回合、关闭浮层、清空草稿，或空输入连按两次 `Ctrl+C` 退出 |
+| `Ctrl+D` | 空闲且输入为空时退出（否则向下半页滚动） |
+
+**内联审批卡片快捷键**：`y` / `Enter` 放行一次 · `a` 本会话始终放行该工具 · `n` / `Esc` 拒绝 · `PgUp`/`PgDn` 滚动查看上下文。
+
+---
+
+## 3. 交互式斜杠命令
+
+### 对话模式（`weft` / `weft chat`）
+
+| 命令 | 说明 |
+| --- | --- |
+| `/agent [name]` | 查看当前 Agent 与绑定模型详情，或切换至指定 Agent。 |
+| `/thinking [effort]` | 查看或动态调整思考强度（`none\|minimal\|low\|medium\|high\|xhigh\|max`）。 |
+| `/skills` | 列出当前 Agent 可用的全部 Skill。 |
+| `/skill <name> [prompt]` | 加载指定 Skill，并可选立即附带提示词发起回合。 |
+| `/image <path> [prompt]` | 附加本地图片（附带提示词则立即发送，否则暂存供下一条消息携带）。 |
+| `/reload` | 从启动根目录热重载 `./models`、`./agents`、`./skills` 与 `./.env`。 |
+| `/user` | 查看根目录、当前用户、工作区路径、会话目录与图片资产数。 |
+| `/sessions` | 列出当前用户已保存的会话。 |
+| `/resume <id\|last>` | 恢复并切换至已有会话（同步还原历史记录与绑定 Agent）。 |
+| `/new` / `/clear` | 清空暂存图片并开启全新会话。 |
+| `/usage` | 查看当前会话累计 Token 用量（`in`、`out`、`thinking`、`cache_read`、`cache_write`）。 |
+| `/prompt` | 查看当前完整装配后的 System Prompt。 |
+| `/help` | 查看命令清单与快捷键说明。 |
+| `/exit`（`/quit`、`/q`） | 退出 `weft`。 |
+
+### 配置模式（`weft setup`）
+
+| 命令 | 说明 |
+| --- | --- |
+| `/fix [note]` | 将当前 `weft check` 发现的全部问题（可附带补充要求）注入对话上下文，交由助手协助修复。 |
+| `/check` | 重新校验 `./models`、`./agents`、`./skills` 与环境变量（在 TUI 中渲染结构化诊断卡片）。 |
+| `/models` | 列出 `./models/` 中已配置的模型（默认模型置顶）。 |
+| `/agents` | 列出 `./agents/` 中已配置的 Agent。 |
+| `/skills` | 列出 `./skills/` 中已配置的 Skill。 |
+| `/clear` | 清空当前 Setup 内存对话历史。 |
+| `/usage` | 查看本次 Setup 会话的累计 Token 用量。 |
+| `/help` | 查看 Setup 命令与快捷键。 |
+| `/exit`（`/quit`、`/q`） | 退出配置模式。 |
+
+---
+
+## 4. 引导式 `weft setup` 流程
+
+在空目录或已有 weft 根目录直接执行 `weft setup`，会依次完成以下 4 个阶段：
+
+1. **目录引导初始化**：确保 `./models/`、`./agents/`、`./skills/` 存在；当三者均为空时，仅创建 `.gitignore` 与默认 `./agents/default.md`（保留 `./models/` 为空交由向导配置）。
+2. **统一模型选择器与 `models.dev` 向导**：
+   - 列出已有模型并将 `default: true` 模型置顶（缺失密钥的模型会标注 `⚠ unset key`），底部常驻 `+ Configure a new model (models.dev wizard)` 入口。
+   - 进入向导后实时拉取 `models.dev` 模型目录（离线时自动降级为 Custom / Manual 手动配置），支持模糊检索服务商与模型、调整协议/URL/默认标记/视觉/思考强度、录入可选 API Key（以 `0600` 权限原子写入 `./.env`，绝不写入 `.md`），并在保存前实时预览生成的 Markdown 文件。
+3. **启动前自动诊断**：进入 Setup 对话前自动扫描配置问题，若有错误或警告立即展示诊断卡片。
+4. **隔离式 Setup TUI**：以醒目的橙色外框与 `⚠ SETUP MODE` 标识直接在 weft 根目录运行，仅加载内置 `weft-setup-guide` 规范 Skill 与 `search_models_dev` 检索工具（不加载用户工作区 Skill、不启用 `delegate_agent`，也不在 `./data/users/` 下创建持久化会话）。
+
+---
+
+延伸阅读：[架构与核心设计](./architecture.zh.md) · [配置参考手册](./configuration.zh.md)

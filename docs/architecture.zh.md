@@ -1,0 +1,142 @@
+# 架构与核心设计
+
+[English](./architecture.md) | 简体中文 · [返回 README](../README.zh.md)
+
+`weft` 围绕少量清晰、严格的运行时契约设计，确保所有智能体配置均可版本控制、易于审查，并天然适合容器化部署。
+
+---
+
+## 1. 单一根目录契约与容器化
+
+`weft` 始终在包含 `./models/`、`./agents/` 或 `./skills/` 的 **weft 根目录**启动。
+
+```text
+<weft-root>/                      # 启动目录（容器内如 WORKDIR /weft）
+├── .env                          # 可选本地密钥（绝不提交至 Git）
+├── models/                       # 模型定义（通过 default: true 指定默认模型）
+│   ├── claude-sonnet.md
+│   └── openai/gpt-5.md
+├── agents/                       # 智能体定义（通过 default: true 指定默认 Agent）
+│   ├── default.md
+│   └── reviewer.md
+├── skills/                       # 标准 Agent Skills（按需渐进式披露）
+│   └── code-review/
+│       └── SKILL.md
+└── data/                         # 全部运行时持久化状态（容器部署挂载单一 Volume）
+    └── users/
+        ├── cli/
+        │   ├── workspace/        # 启动后进程 cwd 自动切换至此目录
+        │   └── sessions/
+        │       └── <session-id>/
+        │           ├── session.jsonl
+        │           └── assets/
+        └── <user>/               # 其他渠道/外部用户，目录布局完全一致
+            ├── workspace/
+            └── sessions/...
+```
+
+### 启动目录与工作区行为
+
+- 在常规运行模式（`weft`、`weft chat`、`weft run`）下，`weft` 从启动根目录加载配置，随后解析并创建 `./data/users/<user>/workspace/`，自动执行 `os.Chdir` 切入该目录，确保文件工具与 `bash` 命令默认仅操作当前用户的工作区。
+- 内存中始终保留原始启动根目录路径，因此即使切换了工作目录，`/reload` 仍会准确从 weft 根目录重新加载 `./models/`、`./agents/`、`./skills/` 与 `./.env`。
+- 在 `weft setup` 模式下，`weft` 直接在根目录工作，便于就地编排与校验配置文件，且不会在 `./data/users/` 下产生持久化会话。
+
+### 容器打包思路
+
+由于全部静态配置均位于根目录，而全部可变运行时数据均收敛在 `./data/`，配置目录本身即可直接作为镜像构建上下文：
+
+```dockerfile
+FROM your-registry/weft:latest
+WORKDIR /weft
+ADD . .
+VOLUME ["/weft/data"]
+```
+
+运行时通过容器环境变量注入 API Key（进程环境变量始终优先于 `./.env`）。
+
+---
+
+## 2. 凭据隔离机制
+
+- 配置文件支持 `${VAR}`、`${VAR:-default}` 与 `${VAR-default}` 变量插值（`$$` 转义为字面量 `$`）。
+- 查找优先级：**进程环境变量优先**，缺失时回退至根目录 `./.env`。
+- `./.env` 仅解析进独立的内存映射表用于配置渲染，**不会**写入 `os.Environ()`，也**不会**注入 `bash` 工具子进程环境。
+- `weft check` 与 `weft setup` 会自动检测疑似硬编码密钥（`sk-`、`AIza`、`xai-`、`gsk_`、`ghp_`、`Bearer `）以及未设置的环境变量并给出警告。
+
+---
+
+## 3. 多用户隔离与会话资产存储
+
+每个用户身份（默认 `cli`，可通过 `--user <id>` 或 `WEFT_USER` 切换）在 `./data/users/<user>/` 下拥有独立目录树：
+
+- `workspace/` — 首次运行时自动创建的用户工作目录。
+- `user.yaml` — 可选的用户元数据（显示名、渠道、外部 ID）。
+- `sessions/<session-id>/` — 自包含的独立会话目录：
+  - `session.jsonl` — 追加式事件日志（`meta`、`message`、`agent_switch`、`usage`）。
+  - `assets/` — 二进制图片附件，按 `sha256[:16]` + 扩展名在会话内自动去重存储（单资产上限 20 MiB）。
+
+### 核心存储保障
+
+- **JSONL 不内联 Base64**：图片先原子落盘至 `assets/`，日志中仅记录可移植的相对路径 `asset_path` 与元信息。
+- **按需懒加载（Lazy Hydration）**：列出或恢复会话时不读取二进制图片内容，仅在向 `vision: true` 模型发起请求前才将图片字节加载进内存。
+- **轻量列表扫描**：`weft sessions` 与 `/sessions` 通过轻量扫描提取元数据、消息计数与用量，不反序列化完整消息正文。
+- **原子清理**：删除会话（`weft sessions delete <id>`）直接移除整个会话目录及关联 `assets/`。
+- **中断一致性保护**：若回合在工具调用中途被取消或中断，`weft` 会为未完成的 `tool_call` 自动补写合成错误 `tool_result` 并落盘，确保会话历史在所有模型协议下保持合法，后续对话不会出现 HTTP 400 损坏。
+
+---
+
+## 4. 系统提示词装配与 Agent 强绑定
+
+`./agents/<name>.md` 中的每个 Agent 均**强绑定**其配置的 `model:`（省略时自动绑定标记 `default: true` 的默认模型），不支持脱离 Agent 单独切换模型，从而保持每个角色的行为与能力边界稳定可预期。
+
+System Prompt 按固定确定顺序组装：
+
+1. `<runtime_context>` — 当前用户、工作目录、操作系统/架构、当前日期、当前 Agent 与绑定模型能力。
+2. 当前 Agent 的 Markdown 正文（`./agents/<name>.md`）。
+3. 可选的模型专属附加提示词（`./models/<name>.md` 正文，非空时追加）。
+4. `<available_skills>` — 当前 Agent 允许访问的 Skill 摘要清单（名称、描述与路径），运行时通过 `load_skill` 按需加载全文。
+5. `<available_agents>` — 当前 Agent 的 `subagents:` 允许委派的子智能体摘要清单，通过 `delegate_agent` 调用。
+
+---
+
+## 5. 多协议自研 LLM 层
+
+`weft` 直接基于 Go 标准库 HTTP 与无行长限制 SSE 解析器（`bufio.Reader`）实现多协议接入（零第三方 LLM SDK 依赖），并在流开始前针对瞬态错误（`429`、`500`、`502`、`503`、`504`、`529`，遵循 `Retry-After`）执行指数退避重试。
+
+| 协议 (`provider`) | 接口端点 | 说明 |
+| --- | --- | --- |
+| `openai` | `<url>/chat/completions` | OpenAI Chat Completions；兼容 DeepSeek、OpenRouter、Groq、xAI、Mistral、Ollama、vLLM 及各类兼容网关。官方 `api.openai.com` 使用 `max_completion_tokens`，其余使用 `max_tokens`。 |
+| `openai-responses` | `<url>/responses` | OpenAI Responses API，支持 `instructions`、`reasoning`（`effort` + `summary: auto`）与函数调用。 |
+| `anthropic` | `<url>/v1/messages` | Anthropic Messages API；跨轮保留 `thinking.signature` 与 `redacted_thinking`；支持 `budget_tokens` 与自适应 `output_config.effort`；开启思考时自动省略不兼容的 `temperature`/`top_p`。 |
+| `gemini` | `<url>/models/<model>:streamGenerateContent?alt=sse` | Google Gemini API；跨轮保留 `thinkingConfig`（`thinkingBudget` / `thinkingLevel`）与 `thoughtSignature`；自动清理工具 Schema 中不支持的 `$schema` 与 `additionalProperties`。 |
+
+### 多模态视觉能力保护
+
+- 当当前 Agent 绑定模型的 `vision: false` 时，用户显式附加图片会立即快速失败并给出明确提示。
+- 非视觉模型通过 `read_file` 读取图片时，返回友好工具错误而非原始字节。
+- 恢复含历史图片的会话并切到非视觉模型时，历史图片会自动降级为可读的文本占位说明。
+
+---
+
+## 6. 内置工具与审批策略
+
+| 工具 | 有副作用 | 说明 |
+| --- | --- | --- |
+| `read_file` | 否 | 读取文本文件（1-based `offset`/`limit` 行切片，UTF-8 安全截断）、列出目录，或在模型支持 `vision: true` 时读取图片（PNG/JPEG/WebP/GIF）。 |
+| `glob` | 否 | 递归文件匹配，支持 `*` 与 `**` 通配符（默认跳过 `.git` 与 `node_modules`）。 |
+| `grep` | 否 | 基于 Go 正则搜索文本文件（自动跳过二进制文件，支持 `glob` 过滤与 `ignore_case`）。 |
+| `write_file` | **是** | 通过临时文件 + 原子重命名创建或覆写文本文件，自动创建父目录。 |
+| `edit_file` | **是** | 精确文本替换（默认要求唯一匹配，可选 `replace_all: true`），原子写入并保留原文件权限。 |
+| `bash` | **是** | 在独立进程组（`Setpgid: true`）中运行 `/bin/sh -c`，超时或中断时终止整个进程组；采用定常内存首尾缓冲（上限 32 KiB）捕获输出并对齐 UTF-8 边界。 |
+| `load_skill` | 否 | 按需加载允许访问的 Skill 完整 `SKILL.md` 正文与伴随文件清单。 |
+| `delegate_agent` | 否 | 在隔离上下文中将子任务委派给允许的子智能体（内置最大递归深度 `3` 保护）。 |
+
+有副作用工具（`write_file`、`edit_file`、`bash`）受 `--approval` / `WEFT_APPROVAL` 策略控制：
+
+- `ask`（TTY 默认）— 交互确认（`y` 放行一次 / `a` 本会话始终放行该工具 / `n` 拒绝）。
+- `auto`（或 `-y` / `--yes`）— 自动放行全部有副作用工具。
+- `readonly`（非 TTY `weft run` / `weft setup` 默认）— 拒绝所有有副作用工具，仅允许只读操作。
+
+---
+
+延伸阅读：[配置参考手册](./configuration.zh.md) · [CLI、TUI 与 Setup 指南](./cli-and-tui.zh.md)

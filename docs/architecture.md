@@ -1,0 +1,142 @@
+# Architecture & Design
+
+English | [简体中文](./architecture.zh.md) · [Back to README](../README.md)
+
+`weft` is designed around a small set of strict operational contracts so that agent configurations remain version-controllable, inspectable, and straightforward to deploy inside containers.
+
+---
+
+## 1. Single-Root Contract & Containerization
+
+`weft` always starts from a **weft root directory** containing `./models/`, `./agents/`, or `./skills/`.
+
+```text
+<weft-root>/                      # Startup directory (e.g. WORKDIR /weft)
+├── .env                          # Optional local secrets (never committed to git)
+├── models/                       # Model definitions (default: true marks default model)
+│   ├── claude-sonnet.md
+│   └── openai/gpt-5.md
+├── agents/                       # Agent definitions (default: true marks default agent)
+│   ├── default.md
+│   └── reviewer.md
+├── skills/                       # Standard Agent Skills (progressive disclosure)
+│   └── code-review/
+│       └── SKILL.md
+└── data/                         # All runtime persistent state (single Docker VOLUME)
+    └── users/
+        ├── cli/
+        │   ├── workspace/        # Process cwd automatically switches here at startup
+        │   └── sessions/
+        │       └── <session-id>/
+        │           ├── session.jsonl
+        │           └── assets/
+        └── <user>/               # Identical layout for external / channel users
+            ├── workspace/
+            └── sessions/...
+```
+
+### Startup Working Directory Behavior
+
+- During normal CLI/TUI execution (`weft`, `weft chat`, `weft run`), `weft` loads configuration from the startup root, resolves `./data/users/<user>/workspace/`, and calls `os.Chdir` into that workspace directory so file tools and shell commands operate inside the user's sandboxed workspace by default.
+- The original startup root directory is retained in memory, so `/reload` always re-reads `./models/`, `./agents/`, `./skills/`, and `./.env` from the weft root even after changing into the workspace.
+- In `weft setup` mode, `weft` operates directly on the weft root directory so the setup assistant can inspect and edit configuration files in place without creating `./data/users/` sessions.
+
+### Container Packaging
+
+Because all configuration lives directly in the root and all mutable runtime data is confined to `./data/`, the root directory can serve directly as a Docker build context:
+
+```dockerfile
+FROM your-registry/weft:latest
+WORKDIR /weft
+ADD . .
+VOLUME ["/weft/data"]
+```
+
+Inject API keys via container environment variables at runtime (process environment variables always override `./.env`).
+
+---
+
+## 2. Secret Isolation
+
+- Configuration files support `${VAR}`, `${VAR:-default}`, and `${VAR-default}` interpolation (with `$$` escaping a literal `$`).
+- Lookup order is **OS environment variables first**, falling back to `./.env` in the weft root.
+- `./.env` is parsed strictly into an in-memory map for config expansion—it is **never** merged into `os.Environ()` and **never** leaked into `bash` tool subprocesses.
+- `weft check` and `weft setup` warn when model files appear to contain hardcoded secrets (`sk-`, `AIza`, `xai-`, `gsk_`, `ghp_`, `Bearer `) or reference unset environment variables.
+
+---
+
+## 3. Multi-User Isolation & Session Storage
+
+Every user principal (defaulting to `cli`, switchable via `--user <id>` or `WEFT_USER`) gets an isolated directory tree under `./data/users/<user>/`:
+
+- `workspace/` — User working directory created automatically on first run.
+- `user.yaml` — Optional per-user metadata (display name, channel, external ID).
+- `sessions/<session-id>/` — Self-contained session directory:
+  - `session.jsonl` — Append-only event log (`meta`, `message`, `agent_switch`, `usage`).
+  - `assets/` — Binary image attachments stored by `sha256[:16]` + extension with per-session deduplication (up to 20 MiB per asset).
+
+### Key Storage Guarantees
+
+- **No inline Base64 in JSONL**: Image parts are written to `assets/` before appending to `session.jsonl`; the log records only portable relative `asset_path` metadata.
+- **Lazy hydration**: Resuming or listing sessions never loads binary image bytes from disk. Images are hydrated into memory only right before sending messages to a `vision: true` model.
+- **Lightweight listing**: `weft sessions` and `/sessions` scan session metadata and counts without deserializing full message bodies.
+- **Atomic cleanup**: Deleting a session (`weft sessions delete <id>`) removes the entire session directory along with its `assets/`.
+- **Interrupt-safe history**: If a turn is cancelled mid-tool-loop, `weft` persists synthetic error `tool_result` entries for unfinished tool calls so the conversation remains valid for subsequent API calls across all providers.
+
+---
+
+## 4. Prompt Assembly & Strong Model Binding
+
+Each agent in `./agents/<name>.md` is **strictly bound** to its configured `model:` (or the model marked `default: true` when omitted). Runtime model switching independent of an agent is intentionally disallowed to keep behavior deterministic per role.
+
+System prompts are assembled in deterministic order:
+
+1. `<runtime_context>` — Active user, working directory, OS/arch, current date, active agent, and bound model capabilities.
+2. Agent Markdown body (`./agents/<name>.md`).
+3. Optional model Markdown addendum (`./models/<name>.md` body, if non-empty).
+4. `<available_skills>` — Progressive-disclosure summary (`name`, `description`, path) of skills permitted by the agent. Full instructions are loaded on demand via `load_skill`.
+5. `<available_agents>` — Summary of subagents permitted by the agent's `subagents:` field, callable via `delegate_agent`.
+
+---
+
+## 5. Multi-Protocol LLM Layer
+
+`weft` implements native HTTP + SSE clients directly on Go's standard library (zero external LLM SDK dependencies), with an unlimited-line SSE reader (`bufio.Reader`) and pre-stream exponential backoff retries on transient HTTP statuses (`429`, `500`, `502`, `503`, `504`, `529`, honoring `Retry-After`).
+
+| Protocol | Endpoint | Notes |
+| --- | --- | --- |
+| `openai` | `<url>/chat/completions` | OpenAI Chat Completions; compatible with DeepSeek, OpenRouter, Groq, xAI, Mistral, Ollama, vLLM, and proxies. Uses `max_completion_tokens` for `api.openai.com` and `max_tokens` elsewhere. |
+| `openai-responses` | `<url>/responses` | OpenAI Responses API with `instructions`, `reasoning` (`effort` + `summary: auto`), and function calls. |
+| `anthropic` | `<url>/v1/messages` | Anthropic Messages API; preserves `thinking.signature` and `redacted_thinking` across turns; supports both `budget_tokens` and adaptive `output_config.effort`; omits `temperature`/`top_p` when thinking is enabled. |
+| `gemini` | `<url>/models/<model>:streamGenerateContent?alt=sse` | Google Gemini API; preserves `thinkingConfig` (`thinkingBudget` / `thinkingLevel`) and `thoughtSignature` across multi-turn tool calls; strips unsupported JSON Schema keys (`$schema`, `additionalProperties`). |
+
+### Multimodal Vision Protection
+
+- Explicit user image attachments fail fast when the active agent's bound model has `vision: false`.
+- `read_file` returns a friendly tool error instead of raw bytes if a non-vision model tries to read an image.
+- Historical images in a resumed session are automatically downgraded to descriptive text placeholders when sent to a `vision: false` model.
+
+---
+
+## 6. Built-In Tools & Approval Policy
+
+| Tool | Mutating | Description |
+| --- | --- | --- |
+| `read_file` | No | Reads text files (1-based `offset`/`limit`, UTF-8 safe line truncation), directory listings, or images (`png`/`jpeg`/`webp`/`gif` when `vision: true`). |
+| `glob` | No | Recursive file search supporting `*` and `**` wildcards (skips `.git` and `node_modules` by default). |
+| `grep` | No | Regular-expression search across text files (skips binary files, supports `glob` filter and `ignore_case`). |
+| `write_file` | **Yes** | Atomically creates or overwrites a text file via temp-file + rename, creating parent directories automatically. |
+| `edit_file` | **Yes** | Exact text replacement requiring a unique match by default (`replace_all: true` optional), written atomically preserving permissions. |
+| `bash` | **Yes** | Runs `/bin/sh -c` in an isolated process group (`Setpgid: true`), kills the entire process group on timeout/cancel, and captures output in a constant-memory head+tail buffer (32 KiB max). |
+| `load_skill` | No | Loads full `SKILL.md` instructions and companion file listing for a permitted skill. |
+| `delegate_agent` | No | Delegates a focused subtask to a permitted subagent in an isolated loop (guarded by max recursion depth `3`). |
+
+Mutating tools (`write_file`, `edit_file`, `bash`) are governed by `--approval` / `WEFT_APPROVAL`:
+
+- `ask` (default on TTY) — Prompts interactively (`y` allow once, `a` always allow tool for session, `n` deny).
+- `auto` (or `-y` / `--yes`) — Auto-approves mutating tools without prompting.
+- `readonly` (default for non-TTY `weft run` / `weft setup`) — Denies all mutating tools while keeping read-only tools enabled.
+
+---
+
+See also: [Configuration Reference](./configuration.md) · [CLI, TUI & Setup Guide](./cli-and-tui.md)
