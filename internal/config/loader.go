@@ -64,7 +64,7 @@ func Load(rootDir string) (*Registry, error) {
 	lookup := dotenv.Lookup(envMap)
 
 	loadModelsDir(reg, filepath.Join(absRoot, "models"), lookup)
-	loadAgentsDir(reg, filepath.Join(absRoot, "agents"))
+	loadAgentsDir(reg, filepath.Join(absRoot, "agents"), lookup)
 	loadSkillsDir(reg, filepath.Join(absRoot, "skills"))
 	loadMCPServersDir(reg, filepath.Join(absRoot, "mcp_servers"), lookup)
 	loadChannelsDir(reg, filepath.Join(absRoot, "channels"), lookup)
@@ -280,11 +280,12 @@ type rawAgentFrontMatter struct {
 	Skills          []string        `yaml:"skills"`
 	MCPServers      []string        `yaml:"mcp_servers"`
 	Subagents       []string        `yaml:"subagents"`
+	ApprovalUsers   []string        `yaml:"approval_users"`
 	MaxTurns        int             `yaml:"max_turns"`
 	Temperature     *float64        `yaml:"temperature"`
 }
 
-func loadAgentsDir(reg *Registry, dir string) {
+func loadAgentsDir(reg *Registry, dir string, lookup func(string) (string, bool)) {
 	if !dirExists(dir) {
 		return
 	}
@@ -328,21 +329,42 @@ func loadAgentsDir(reg *Registry, dir string) {
 			})
 		}
 
+		var (
+			approvalUsers    []string
+			rawApprovalUsers []string
+			missingEnvVars   []string
+		)
+		for _, it := range fm.ApprovalUsers {
+			rawVal := strings.TrimSpace(it)
+			if rawVal == "" {
+				continue
+			}
+			rawApprovalUsers = append(rawApprovalUsers, rawVal)
+			exp, m := dotenv.Expand(rawVal, lookup)
+			missingEnvVars = append(missingEnvVars, m...)
+			if ev := strings.TrimSpace(exp); ev != "" {
+				approvalUsers = append(approvalUsers, ev)
+			}
+		}
+
 		reg.Agents[name] = &AgentConfig{
-			Name:            name,
-			SourcePath:      path,
-			Description:     strings.TrimSpace(fm.Description),
-			Default:         fm.Default,
-			Model:           strings.TrimSpace(fm.Model),
-			Thinking:        fm.Thinking,
-			Tools:           fm.Tools,
-			DisallowedTools: fm.DisallowedTools,
-			Skills:          fm.Skills,
-			MCPServers:      fm.MCPServers,
-			Subagents:       fm.Subagents,
-			MaxTurns:        fm.MaxTurns,
-			Temperature:     fm.Temperature,
-			SystemPrompt:    strings.TrimSpace(body),
+			Name:             name,
+			SourcePath:       path,
+			Description:      strings.TrimSpace(fm.Description),
+			Default:          fm.Default,
+			Model:            strings.TrimSpace(fm.Model),
+			Thinking:         fm.Thinking,
+			Tools:            fm.Tools,
+			DisallowedTools:  fm.DisallowedTools,
+			Skills:           fm.Skills,
+			MCPServers:       fm.MCPServers,
+			Subagents:        fm.Subagents,
+			ApprovalUsers:    dedupeStrings(approvalUsers),
+			RawApprovalUsers: rawApprovalUsers,
+			MissingEnvVars:   dedupeStrings(missingEnvVars),
+			MaxTurns:         fm.MaxTurns,
+			Temperature:      fm.Temperature,
+			SystemPrompt:     strings.TrimSpace(body),
 		}
 		return nil
 	})
@@ -866,6 +888,9 @@ var commonFieldHints = map[string]string{
 	"disallowed-tools": "did you mean 'disallowed_tools'?",
 	"mcp-servers":      "did you mean 'mcp_servers'?",
 	"max-turns":        "did you mean 'max_turns'?",
+	"approval-users":   "did you mean 'approval_users'?",
+	"approvalUsers":    "did you mean 'approval_users'?",
+	"approvers":        "did you mean 'approval_users'?",
 }
 
 var channelFieldHints = map[string]string{

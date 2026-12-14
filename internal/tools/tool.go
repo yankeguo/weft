@@ -27,16 +27,42 @@ const (
 	ApprovalReadOnly ApprovalMode = "readonly"
 )
 
-// ApprovalRequest describes a pending side-effecting tool invocation.
+// ApprovalRequest describes a pending side-effecting tool invocation or explicit one-shot approval.
 type ApprovalRequest struct {
 	ToolName string
 	Summary  string
 	Detail   string
+	OneShot  bool // When true, never reuse or persist sticky session-wide approval
 }
 
 // Approver authorizes mutating tool invocations.
 type Approver interface {
 	Approve(ctx context.Context, req ApprovalRequest) (bool, error)
+}
+
+// UserApprovalRequest describes an explicit approval prompt initiated by an agent
+// (via the request_approval tool) and delivered as a separate interactive card to
+// the agent's configured approval_users.
+type UserApprovalRequest struct {
+	AgentName     string
+	ApprovalUsers []string
+	Title         string
+	Reason        string
+	Details       string
+}
+
+// UserApprovalResult records an authorized approver's decision for a UserApprovalRequest.
+type UserApprovalResult struct {
+	Approved   bool
+	ApproverID string
+	Reason     string
+}
+
+// UserApprovalRequester delivers a separate interactive approval card to one or more
+// configured approval_users and waits until an authorized approver responds, timeout
+// elapses, or ctx is canceled.
+type UserApprovalRequester interface {
+	RequestUserApproval(ctx context.Context, req UserApprovalRequest) (UserApprovalResult, error)
 }
 
 // StaticApprover always approves or denies based on Allow.
@@ -55,20 +81,21 @@ type SubagentRunner interface {
 
 // ExecContext supplies runtime context and policy hooks to tool executions.
 type ExecContext struct {
-	User           string
-	WorkDir        string
-	Model          *config.ModelConfig
-	Agent          *config.AgentConfig
-	Skills         map[string]*config.SkillConfig
-	Subagents      map[string]*config.AgentConfig
-	Approver       Approver
-	PathPolicy     func(op, absPath string) error // Optional hook for custom path enforcement
-	Sandbox        *sandbox.FS                    // Kernel-confined os.Root filesystem for user sessions
-	Isolation      *sandbox.UserIsolation         // Per-user UID/GID and scrubbed bash environment
-	UserEnv        map[string]string              // Per-user environment variables (key existence checked by load_skill)
-	SubagentRunner SubagentRunner
-	Depth          int
-	MaxDepth       int
+	User                  string
+	WorkDir               string
+	Model                 *config.ModelConfig
+	Agent                 *config.AgentConfig
+	Skills                map[string]*config.SkillConfig
+	Subagents             map[string]*config.AgentConfig
+	Approver              Approver
+	UserApprovalRequester UserApprovalRequester
+	PathPolicy            func(op, absPath string) error // Optional hook for custom path enforcement
+	Sandbox               *sandbox.FS                    // Kernel-confined os.Root filesystem for user sessions
+	Isolation             *sandbox.UserIsolation         // Per-user UID/GID and scrubbed bash environment
+	UserEnv               map[string]string              // Per-user environment variables (key existence checked by load_skill)
+	SubagentRunner        SubagentRunner
+	Depth                 int
+	MaxDepth              int
 }
 
 // ResolvePath resolves a tool path argument relative to ExecContext.WorkDir
@@ -157,18 +184,20 @@ func DefaultRegistry() *Registry {
 	r.Register(&BashTool{})
 	r.Register(&LoadSkillTool{})
 	r.Register(&DelegateAgentTool{})
+	r.Register(&RequestApprovalTool{})
 	return r
 }
 
 var builtinProtectedNames = map[string]bool{
-	"read_file":      true,
-	"write_file":     true,
-	"edit_file":      true,
-	"glob":           true,
-	"grep":           true,
-	"bash":           true,
-	"load_skill":     true,
-	"delegate_agent": true,
+	"read_file":        true,
+	"write_file":       true,
+	"edit_file":        true,
+	"glob":             true,
+	"grep":             true,
+	"bash":             true,
+	"load_skill":       true,
+	"delegate_agent":   true,
+	"request_approval": true,
 }
 
 // Register adds or replaces a tool in the registry. Nil or unnamed tools are ignored.
@@ -231,6 +260,9 @@ func (r *Registry) DefinitionsFor(agent *config.AgentConfig, hasSkills, hasSubag
 			continue
 		}
 		if name == "delegate_agent" && !hasSubagents {
+			continue
+		}
+		if name == "request_approval" && (agent == nil || !agent.HasApprovalUsers()) {
 			continue
 		}
 		if agent != nil && !agent.AllowsTool(name) {

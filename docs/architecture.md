@@ -218,7 +218,8 @@ System prompts are assembled in deterministic order:
 4. `<available_skills>` — Progressive-disclosure summary (`name`, `description`, file path, and declared `user_env` names) of skills permitted by the agent (when `model.tools` and `load_skill` are enabled). Full instructions and `[SET]`/`[NOT SET]` status are loaded on demand via `load_skill`.
 5. `<available_agents>` — Summary of subagents permitted by the agent's `subagents:` field (when `model.tools` and `delegate_agent` are enabled), callable via `delegate_agent`.
 6. `<mcp_servers>` — For active MCP servers (when `model.tools` is enabled): sanitized `./mcp_servers/<name>.md` Markdown guidance and server-advertised `initialize` instructions (bounded to 8 KiB); for servers deferred due to missing required `user_env` (`UnavailableMCP`), setup hints instructing the user to run `/set` in a DM or `weft env set`; for servers whose connection failed (`FailedMCP`), a concise auth-redacted error notice so the agent can inform the user instead of calling broken tools or aborting the entire turn.
-7. `<channel_context>` — When running inside a channel (`weft serve`), stable channel capabilities, formatting rules, exposed `channel__*` tools, and the Markdown body of `./channels/<name>.md` (per-message sender/quote/attachment metadata is attached to the user message to preserve prefix prompt caching).
+7. `<approval_workflow>` — When the agent configures `approval_users` and `request_approval` is allowed, concise guidance instructing the agent to request explicit approver sign-off before executing sensitive operations.
+8. `<channel_context>` — When running inside a channel (`weft serve`), stable channel capabilities, formatting rules, exposed `channel__*` tools, and the Markdown body of `./channels/<name>.md` (per-message sender/quote/attachment metadata is attached to the user message to preserve prefix prompt caching).
 
 ---
 
@@ -255,6 +256,7 @@ System prompts are assembled in deterministic order:
 | `bash` | **Yes** | Runs `/bin/sh -c` in an isolated process group (`Setpgid: true`), kills the entire process group on timeout/cancel, and captures output in a constant-memory, UTF-8 aligned head+tail buffer (32 KiB max). |
 | `load_skill` | No | Loads full `SKILL.md` instructions, companion file listing, and `[SET]`/`[NOT SET]` status for declared `user_env` variables. |
 | `delegate_agent` | No | Delegates a focused subtask to a permitted subagent in an isolated loop (guarded by max recursion depth `3`). |
+| `request_approval` | No | *(Exposed only when agent configures `approval_users`)* Sends a separate interactive approval card directly to each configured approver (`approval_users`) and waits for an authorized one-shot Approve/Deny decision before sensitive operations. |
 
 ### Dynamic Channel Tools (`weft serve`)
 
@@ -283,6 +285,9 @@ Mutating tools (`write_file`, `edit_file`, `bash`, plus mutating MCP tools per e
   - Three decisions are supported: **once** (`once`), **always for this session** (`session`, persisted in `./data/channels/<name>/approvals.json` and cleared on `/new`), or **deny** (`deny`).
   - Unresolved prompts expire after `approval_timeout` (default `5m`) or cancel immediately on `/stop` / `DELETE /runs/{run_id}`—automatically patching Feishu cards, posting timeout/cancel notices in WeCom, or emitting `approval_timeout` / `approval_canceled` SSE events on HTTP.
   - DM approvals always require `operator == requester`; group approvals default to requester-only unless `approval_users` is configured.
+- **Agent-Initiated Sensitive-Operation Approvals (`approval_users` + `request_approval`)**:
+  - Independent of the channel's `approval` mode (`ask` / `auto` / `readonly`), any agent (or delegated subagent) that configures `approval_users` in `./agents/<name>.md` exposes `request_approval(title, reason, details?)`.
+  - Calling `request_approval` delivers a separate one-shot interactive card directly to each configured approver (Feishu DM Card 2.0, WeCom DM `template_card`, or HTTP SSE `approval_required` with `kind: "agent"`), strictly validates that the responding operator is in `agent.approval_users` (never sticky, never wildcard), updates sibling cards upon resolution/timeout/cancellation, and returns `APPROVED` or `DENIED` to the agent.
 
 ---
 

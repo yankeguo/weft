@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,13 +32,26 @@ const (
 	DecisionDeny    ApprovalDecision = "deny"
 )
 
-// Label returns a concise, user-facing status label for interactive IM approval cards.
+// Label returns a concise, user-facing status label for interactive IM tool approval cards.
 func (d ApprovalDecision) Label() string {
 	switch d {
 	case DecisionOnce:
 		return "✅ 已批准（本次）"
 	case DecisionSession:
 		return "✅ 已批准（本会话始终允许）"
+	case DecisionDeny:
+		return "❌ 已拒绝"
+	default:
+		return string(d)
+	}
+}
+
+// UserApprovalLabel returns a concise status label for explicit sensitive-operation approval cards
+// triggered by an agent's request_approval tool.
+func (d ApprovalDecision) UserApprovalLabel() string {
+	switch d {
+	case DecisionOnce, DecisionSession:
+		return "✅ 已批准"
 	case DecisionDeny:
 		return "❌ 已拒绝"
 	default:
@@ -59,15 +73,30 @@ func ParseApprovalDecision(raw string) (ApprovalDecision, error) {
 	}
 }
 
-// PendingApproval describes an awaiting tool approval request.
+// PendingApprovalKind distinguishes automatic mutating-tool approvals from explicit
+// agent-initiated approval_users requests sent as separate interactive cards.
+type PendingApprovalKind string
+
+const (
+	ApprovalKindTool  PendingApprovalKind = "tool"
+	ApprovalKindAgent PendingApprovalKind = "agent"
+)
+
+// PendingApproval describes an awaiting approval request.
 type PendingApproval struct {
-	ID          string
-	RunID       string
-	SessionKey  string
-	RequesterID string
-	IsGroup     bool
-	Request     tools.ApprovalRequest
-	CreatedAt   time.Time
+	ID               string
+	Kind             PendingApprovalKind // "" / "tool" | "agent"
+	RunID            string
+	SessionKey       string
+	RequesterID      string
+	IsGroup          bool
+	AllowedApprovers []string // Non-nil enforces explicit per-request approver list (agent approval_users)
+	AgentName        string   // Set for ApprovalKindAgent
+	Title            string   // Set for ApprovalKindAgent
+	Reason           string   // Set for ApprovalKindAgent
+	Details          string   // Set for ApprovalKindAgent
+	Request          tools.ApprovalRequest
+	CreatedAt        time.Time
 
 	ch   chan approvalOutcome
 	done bool
@@ -136,11 +165,12 @@ func (b *ApprovalBroker) Register(sessionKey, requesterID string, isGroup bool, 
 	return b.RegisterWithRun("", sessionKey, requesterID, isGroup, req)
 }
 
-// RegisterWithRun creates a pending approval entry bound to runID with a unique random ID.
+// RegisterWithRun creates a pending tool approval entry bound to runID with a unique random ID.
 func (b *ApprovalBroker) RegisterWithRun(runID, sessionKey, requesterID string, isGroup bool, req tools.ApprovalRequest) *PendingApproval {
 	id := generateApprovalID()
 	p := &PendingApproval{
 		ID:          id,
+		Kind:        ApprovalKindTool,
 		RunID:       runID,
 		SessionKey:  sessionKey,
 		RequesterID: requesterID,
@@ -148,6 +178,57 @@ func (b *ApprovalBroker) RegisterWithRun(runID, sessionKey, requesterID string, 
 		Request:     req,
 		CreatedAt:   time.Now().UTC(),
 		ch:          make(chan approvalOutcome, 1),
+	}
+	b.mu.Lock()
+	b.pending[id] = p
+	b.mu.Unlock()
+	return p
+}
+
+// RegisterUserApproval creates a pending explicit sensitive-operation approval entry bound
+// to the agent's configured approval_users list. AllowedApprovers is always stored non-nil
+// so resolution strictly enforces membership and never falls back to channel defaults or stickiness.
+func (b *ApprovalBroker) RegisterUserApproval(
+	runID, sessionKey, requesterID string,
+	isGroup bool,
+	req tools.UserApprovalRequest,
+) *PendingApproval {
+	id := generateApprovalID()
+	allowed := make([]string, 0, len(req.ApprovalUsers))
+	for _, u := range req.ApprovalUsers {
+		u = strings.TrimSpace(u)
+		if u == "" || u == "*" || slices.Contains(allowed, u) {
+			continue
+		}
+		allowed = append(allowed, u)
+	}
+	var detailParts []string
+	if r := strings.TrimSpace(req.Reason); r != "" {
+		detailParts = append(detailParts, "Reason: "+r)
+	}
+	if d := strings.TrimSpace(req.Details); d != "" {
+		detailParts = append(detailParts, d)
+	}
+	p := &PendingApproval{
+		ID:               id,
+		Kind:             ApprovalKindAgent,
+		RunID:            runID,
+		SessionKey:       sessionKey,
+		RequesterID:      requesterID,
+		IsGroup:          isGroup,
+		AllowedApprovers: allowed,
+		AgentName:        strings.TrimSpace(req.AgentName),
+		Title:            strings.TrimSpace(req.Title),
+		Reason:           strings.TrimSpace(req.Reason),
+		Details:          strings.TrimSpace(req.Details),
+		Request: tools.ApprovalRequest{
+			ToolName: "request_approval",
+			Summary:  strings.TrimSpace(req.Title),
+			Detail:   strings.Join(detailParts, "\n\n"),
+			OneShot:  true,
+		},
+		CreatedAt: time.Now().UTC(),
+		ch:        make(chan approvalOutcome, 1),
 	}
 	b.mu.Lock()
 	b.pending[id] = p
@@ -187,12 +268,22 @@ func (b *ApprovalBroker) ResolveForRun(runID, id string, decision ApprovalDecisi
 	if runID != "" && p.RunID != runID {
 		return nil, fmt.Errorf("%w: %q does not belong to run %q", ErrApprovalNotFound, id, runID)
 	}
-	if checkOperator && cfg != nil && !cfg.AllowsApprover(operatorID, p.RequesterID, p.IsGroup) {
+	if p.AllowedApprovers != nil || p.Kind == ApprovalKindAgent {
+		// Explicit agent approval_users requests ALWAYS enforce exact operator membership
+		// (even when checkOperator is false) and never grant sticky session approvals.
+		op := strings.TrimSpace(operatorID)
+		if op == "" || !slices.Contains(p.AllowedApprovers, op) {
+			return nil, fmt.Errorf("%w: operator %q cannot resolve approval %q", ErrUnauthorizedApprover, operatorID, id)
+		}
+		if decision == DecisionSession {
+			decision = DecisionOnce
+		}
+	} else if checkOperator && cfg != nil && !cfg.AllowsApprover(operatorID, p.RequesterID, p.IsGroup) {
 		return nil, fmt.Errorf("%w: operator %q cannot resolve approval %q", ErrUnauthorizedApprover, operatorID, id)
 	}
 	p.done = true
 	delete(b.pending, id)
-	if decision == DecisionSession {
+	if decision == DecisionSession && p.Kind != ApprovalKindAgent {
 		if b.sessionAllowed[p.SessionKey] == nil {
 			b.sessionAllowed[p.SessionKey] = make(map[string]bool)
 		}

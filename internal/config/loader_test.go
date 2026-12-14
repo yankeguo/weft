@@ -1009,6 +1009,101 @@ allow_users: []
 	}
 }
 
+func TestAgentApprovalUsersConfigAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("OPS_APPROVER_2", "ou_lead2")
+
+	writeFile(t, filepath.Join(dir, "models", "m1.md"), "---\nprovider: openai\nmodel: gpt-4o\ndefault: true\n---\n")
+	writeFile(t, filepath.Join(dir, "agents", "ops.md"), `---
+default: true
+description: Production ops agent
+tools:
+  - read_file
+  - bash
+  - request_approval
+approval_users:
+  - ou_lead1
+  - ${OPS_APPROVER_2}
+  - ou_lead1
+---
+Always ask approval before deploying.
+`)
+	writeFile(t, filepath.Join(dir, "agents", "failclosed.md"), `---
+description: Unresolved approvers
+approval_users:
+  - ${UNSET_AGENT_APPROVER}
+---
+`)
+	writeFile(t, filepath.Join(dir, "agents", "wildcard.md"), `---
+description: Wildcard approver
+approval_users:
+  - "*"
+---
+`)
+	writeFile(t, filepath.Join(dir, "agents", "blocked-tool.md"), `---
+description: Approver configured but tool blocked
+tools:
+  - read_file
+approval_users:
+  - ou_lead1
+approvers:
+  - typo
+---
+`)
+
+	reg, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	ops := reg.Agents["ops"]
+	if ops == nil || !ops.HasApprovalUsers() {
+		t.Fatalf("expected ops agent with approval_users, got %+v", ops)
+	}
+	wantUsers := []string{"ou_lead1", "ou_lead2"}
+	if strings.Join(ops.ApprovalUsers, ",") != strings.Join(wantUsers, ",") {
+		t.Fatalf("ops.ApprovalUsers = %v, want %v", ops.ApprovalUsers, wantUsers)
+	}
+
+	fc := reg.Agents["failclosed"]
+	if fc == nil || !fc.HasApprovalUsers() || len(fc.ApprovalUsers) != 0 || len(fc.RawApprovalUsers) != 1 {
+		t.Fatalf("expected failclosed agent to preserve raw approval_users, got %+v", fc)
+	}
+
+	diags := reg.Validate()
+	var errMsgs, warnMsgs []string
+	for _, d := range diags {
+		if d.Severity == "error" {
+			errMsgs = append(errMsgs, d.String())
+		} else {
+			warnMsgs = append(warnMsgs, d.String())
+		}
+	}
+	errsJoined := strings.Join(errMsgs, "\n")
+	warnsJoined := strings.Join(warnMsgs, "\n")
+
+	if strings.Contains(errsJoined, `agent "ops"`) || strings.Contains(warnsJoined, `agent "ops"`) {
+		t.Fatalf("ops agent should validate cleanly, got errors:\n%s\nwarnings:\n%s", errsJoined, warnsJoined)
+	}
+	for _, wantErr := range []string{
+		`agent "failclosed" approval_users resolved to empty`,
+		`agent "wildcard" approval_users must contain explicit user IDs, not "*"`,
+	} {
+		if !strings.Contains(errsJoined, wantErr) {
+			t.Fatalf("expected error %q in:\n%s", wantErr, errsJoined)
+		}
+	}
+	for _, wantWarn := range []string{
+		`agent "failclosed" references unset environment variable ${UNSET_AGENT_APPROVER}`,
+		`agent "blocked-tool" configures approval_users, but tool "request_approval" is not allowed`,
+		`has unknown front matter field "approvers" — did you mean 'approval_users'?`,
+	} {
+		if !strings.Contains(warnsJoined, wantWarn) {
+			t.Fatalf("expected warning %q in:\n%s", wantWarn, warnsJoined)
+		}
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

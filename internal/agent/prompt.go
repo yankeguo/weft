@@ -196,7 +196,18 @@ func ComposeSystemPromptWithOptions(
 		}
 	}
 
-	// 7. Stable channel capabilities and formatting guidelines (cache-friendly)
+	// 7. Explicit agent approval workflow guidance (when approval_users is configured)
+	if toolsEnabled && ag != nil && ag.HasApprovalUsers() && ag.AllowsTool("request_approval") {
+		sections = append(sections, strings.Join([]string{
+			"<approval_workflow>",
+			"This agent has dedicated `approval_users` configured and provides the `request_approval` tool.",
+			"Before performing sensitive, destructive, or high-impact operations (or any action requiring human sign-off per your instructions), call `request_approval` with a clear `title`, `reason`, and exact `details`.",
+			"Calling `request_approval` sends a separate interactive approval card directly to the configured approver(s) and waits for their decision. Proceed ONLY if it returns `APPROVED`; if it returns `DENIED`, times out, or fails, do NOT perform the operation and inform the user clearly.",
+			"</approval_workflow>",
+		}, "\n"))
+	}
+
+	// 8. Stable channel capabilities and formatting guidelines (cache-friendly)
 	if chCtx := strings.TrimSpace(opts.ChannelContext); chCtx != "" {
 		sections = append(sections, "<channel_context>\n"+chCtx+"\n</channel_context>")
 	}

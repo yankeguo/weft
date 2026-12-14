@@ -82,6 +82,12 @@ type ApprovalCapableResponder interface {
 	Approver(sessionKey, requesterID string, isGroup bool) tools.Approver
 }
 
+// UserApprovalCapableResponder is optionally implemented by responders that can deliver
+// separate interactive approval cards to an agent's configured approval_users.
+type UserApprovalCapableResponder interface {
+	UserApprovalRequester(sessionKey, requesterID string, isGroup bool) tools.UserApprovalRequester
+}
+
 // ToolProvider is optionally implemented by drivers to expose channel-native
 // capabilities as dynamic per-turn LLM tools (e.g. channel__send_file, channel__read_history).
 type ToolProvider interface {

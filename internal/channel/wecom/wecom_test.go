@@ -1150,3 +1150,266 @@ func TestWeComWSDispatchCallbackCloseRace(t *testing.T) {
 		}
 	}
 }
+
+func TestWeComAgentApprovalUsersSeparateTemplateCards(t *testing.T) {
+	type proactiveCard struct {
+		chatID   string
+		chatType int
+		cardType string
+		taskID   string
+		title    string
+	}
+	var (
+		mu             sync.Mutex
+		proactiveCards []proactiveCard
+		updatedCards   []map[string]any
+		readyCh        = make(chan struct{})
+		readyOnce      sync.Once
+		serverConn     *websocket.Conn
+	)
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		mu.Lock()
+		serverConn = c
+		mu.Unlock()
+
+		for {
+			_, raw, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var f wsFrame
+			if json.Unmarshal(raw, &f) != nil {
+				continue
+			}
+			switch f.Cmd {
+			case cmdSubscribe:
+				ack, _ := json.Marshal(wsFrame{Headers: f.Headers, ErrCode: 0, ErrMsg: "ok"})
+				_ = c.Write(r.Context(), websocket.MessageText, ack)
+				readyOnce.Do(func() { close(readyCh) })
+			case cmdSendMsg:
+				var body struct {
+					ChatID       string         `json:"chatid"`
+					ChatType     int            `json:"chat_type"`
+					MsgType      string         `json:"msgtype"`
+					TemplateCard map[string]any `json:"template_card"`
+				}
+				_ = json.Unmarshal(f.Body, &body)
+				var title string
+				if mt, ok := body.TemplateCard["main_title"].(map[string]any); ok {
+					title, _ = mt["title"].(string)
+				}
+				cardType, _ := body.TemplateCard["card_type"].(string)
+				taskID, _ := body.TemplateCard["task_id"].(string)
+				mu.Lock()
+				proactiveCards = append(proactiveCards, proactiveCard{
+					chatID:   body.ChatID,
+					chatType: body.ChatType,
+					cardType: cardType,
+					taskID:   taskID,
+					title:    title,
+				})
+				mu.Unlock()
+				ack, _ := json.Marshal(wsFrame{Headers: f.Headers, ErrCode: 0, ErrMsg: "ok"})
+				_ = c.Write(r.Context(), websocket.MessageText, ack)
+			case cmdRespondUpdateMsg:
+				var body struct {
+					TemplateCard map[string]any `json:"template_card"`
+				}
+				_ = json.Unmarshal(f.Body, &body)
+				mu.Lock()
+				updatedCards = append(updatedCards, body.TemplateCard)
+				mu.Unlock()
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	drv := New(&config.ChannelConfig{
+		Name:            "wecom-ops",
+		Type:            config.ChannelTypeWeCom,
+		WSURL:           "ws" + strings.TrimPrefix(wsSrv.URL, "http"),
+		BotID:           "aib_ops",
+		Secret:          "sec_ops",
+		ApprovalTimeout: 2 * time.Second,
+	}, wsSrv.Client())
+	drv.ws.pingInterval = time.Hour
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- drv.Start(ctx, func(context.Context, channel.InboundMessage) {})
+	}()
+	defer func() {
+		cancel()
+		_ = drv.Close()
+		<-startDone
+	}()
+
+	select {
+	case <-readyCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("wecom ws did not subscribe in time")
+	}
+	pubDeadline := time.Now().Add(2 * time.Second)
+	for drv.ws.activeSession() == nil && time.Now().Before(pubDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if drv.ws.activeSession() == nil {
+		t.Fatal("client did not publish activeSession after subscribe ACK")
+	}
+
+	resp, err := drv.NewResponder(ctx, channel.InboundMessage{
+		ChannelName: "wecom-ops",
+		SenderID:    "dev_user",
+		ChatID:      "dev_user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uReq := resp.(channel.UserApprovalCapableResponder).UserApprovalRequester("sess_1", "dev_user", false)
+
+	resCh := make(chan struct {
+		res tools.UserApprovalResult
+		err error
+	}, 1)
+	go func() {
+		r, e := uReq.RequestUserApproval(ctx, tools.UserApprovalRequest{
+			AgentName:     "ops",
+			ApprovalUsers: []string{"boss1", "boss2"},
+			Title:         "Restart prod cluster",
+			Reason:        "High memory pressure",
+			Details:       "kubectl rollout restart deploy/api",
+		})
+		resCh <- struct {
+			res tools.UserApprovalResult
+			err error
+		}{r, e}
+	}()
+
+	// Wait until both separate DM button_interaction cards have been delivered.
+	deadline := time.Now().Add(3 * time.Second)
+	var task1, task2 string
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		if len(proactiveCards) >= 2 {
+			c0, c1 := proactiveCards[0], proactiveCards[1]
+			mu.Unlock()
+			if c0.chatID != "boss1" || c0.chatType != 1 || c0.cardType != "button_interaction" ||
+				c1.chatID != "boss2" || c1.chatType != 1 || c1.cardType != "button_interaction" ||
+				c0.taskID == c1.taskID {
+				t.Fatalf("unexpected proactive cards: %+v vs %+v", c0, c1)
+			}
+			task1, task2 = c0.taskID, c1.taskID
+			break
+		}
+		mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if task1 == "" || task2 == "" {
+		t.Fatal("timed out waiting for 2 separate WeCom approval cards")
+	}
+
+	sendCardClick := func(reqID, operator, taskID, decision string) {
+		mu.Lock()
+		c := serverConn
+		mu.Unlock()
+		body, _ := json.Marshal(map[string]any{
+			"msgid":    "ev_" + reqID,
+			"chattype": "single",
+			"from":     map[string]string{"userid": operator},
+			"event": map[string]any{
+				"eventtype": "template_card_event",
+				"template_card_event": map[string]string{
+					"task_id":   taskID,
+					"event_key": decision,
+				},
+			},
+		})
+		frame, _ := json.Marshal(wsFrame{
+			Cmd:     cmdEventCallback,
+			Headers: wsHeaders{ReqID: reqID},
+			Body:    body,
+		})
+		if err := c.Write(ctx, websocket.MessageText, frame); err != nil {
+			t.Fatalf("write template_card_event: %v", err)
+		}
+	}
+
+	// Unauthorized click by requester must NOT resolve approval.
+	sendCardClick("req_unauth", "dev_user", task1, "once")
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case out := <-resCh:
+		t.Fatalf("unauthorized operator should not resolve approval: %+v", out)
+	default:
+	}
+
+	// Authorized click by boss1 approves!
+	sendCardClick("req_ok", "boss1", task1, "once")
+	out := <-resCh
+	if out.err != nil || !out.res.Approved || out.res.ApproverID != "boss1" {
+		t.Fatalf("expected approved by boss1, got res=%+v err=%v", out.res, out.err)
+	}
+
+	// Verify boss1's card was updated via RespondUpdateCard AND boss2 received proactive notice!
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		uLen := len(updatedCards)
+		pLen := len(proactiveCards)
+		mu.Unlock()
+		if uLen >= 1 && pLen >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(updatedCards) < 1 || len(proactiveCards) < 3 {
+		mu.Unlock()
+		t.Fatalf("expected updated card for boss1 and notice for boss2; updated=%d proactive=%d", len(updatedCards), len(proactiveCards))
+	}
+	if proactiveCards[2].chatID != "boss2" || proactiveCards[2].cardType != "text_notice" {
+		mu.Unlock()
+		t.Fatalf("expected text_notice proactive card to boss2, got %+v", proactiveCards[2])
+	}
+	mu.Unlock()
+
+	// Late click by boss2 also gets an in-place RespondUpdateCard from cached outcome!
+	sendCardClick("req_late", "boss2", task2, "deny")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		uLen := len(updatedCards)
+		mu.Unlock()
+		if uLen >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(updatedCards) < 2 {
+		mu.Unlock()
+		t.Fatalf("expected cached RespondUpdateCard for late boss2 click, got %d updates", len(updatedCards))
+	}
+	mu.Unlock()
+
+	// Timeout sends proactive timeout notice cards to approvers.
+	drv.cfg.ApprovalTimeout = 40 * time.Millisecond
+	tRes, tErr := uReq.RequestUserApproval(ctx, tools.UserApprovalRequest{
+		AgentName:     "ops",
+		ApprovalUsers: []string{"boss1"},
+		Title:         "Timeout op",
+		Reason:        "Testing timeout",
+	})
+	if tRes.Approved || !errors.Is(tErr, tools.ErrApprovalTimeout) {
+		t.Fatalf("expected ErrApprovalTimeout, got res=%+v err=%v", tRes, tErr)
+	}
+}

@@ -1624,3 +1624,52 @@ func TestSlashWhoamiAndID(t *testing.T) {
 		t.Fatalf("/whoami or /id must never invoke the LLM, got %d call(s)", llmCalls.Load())
 	}
 }
+
+func TestBrokerUserApprovalStrictEnforcementAndRuntimeWiring(t *testing.T) {
+	broker := NewApprovalBroker()
+	cfg := &config.ChannelConfig{
+		Name:          "feishu",
+		ApprovalUsers: []string{"*"}, // Channel wildcard must NOT override explicit agent approval_users!
+	}
+
+	// 1. RegisterUserApproval strips "*" and empty strings, deduplicates, and strictly enforces AllowedApprovers.
+	p := broker.RegisterUserApproval("run_1", "sess_1", "ou_requester", false, tools.UserApprovalRequest{
+		AgentName:     "ops",
+		ApprovalUsers: []string{"ou_boss1", "*", "", "ou_boss2", "ou_boss1"},
+		Title:         "Delete prod table",
+		Reason:        "Cleanup",
+		Details:       "DROP TABLE audit;",
+	})
+	if p.Kind != ApprovalKindAgent || !slices.Equal(p.AllowedApprovers, []string{"ou_boss1", "ou_boss2"}) {
+		t.Fatalf("unexpected PendingApproval: kind=%q allowed=%v", p.Kind, p.AllowedApprovers)
+	}
+	// Empty operator, requester (not in list), or checkOperator=false must all be rejected!
+	for _, op := range []string{"", "ou_requester", "ou_random"} {
+		if _, err := broker.ResolveForRun("run_1", p.ID, DecisionOnce, op, cfg, false); !errors.Is(err, ErrUnauthorizedApprover) {
+			t.Fatalf("expected ErrUnauthorizedApprover for op=%q (checkOperator=false), got %v", op, err)
+		}
+	}
+	// DecisionSession on ApprovalKindAgent must be downgraded and NEVER become sticky!
+	resolved, err := broker.ResolveForRun("run_1", p.ID, DecisionSession, "ou_boss2", cfg, false)
+	if err != nil || resolved.ID != p.ID {
+		t.Fatalf("expected authorized resolve to succeed, got err=%v", err)
+	}
+	if broker.IsSessionAllowed("sess_1", "request_approval") {
+		t.Fatal("agent request_approval must never record sticky session approval")
+	}
+	dec, op, err := broker.Wait(context.Background(), p, time.Second)
+	if err != nil || dec != DecisionOnce || op != "ou_boss2" {
+		t.Fatalf("unexpected Wait result: dec=%q op=%q err=%v", dec, op, err)
+	}
+
+	// 2. Empty AllowedApprovers fails closed even if channel allows everyone.
+	pEmpty := broker.RegisterUserApproval("", "sess_2", "ou_requester", false, tools.UserApprovalRequest{
+		AgentName:     "ops",
+		ApprovalUsers: []string{"*"},
+		Title:         "Bad config",
+		Reason:        "Test",
+	})
+	if _, err := broker.Resolve(pEmpty.ID, DecisionOnce, "ou_requester", cfg, false); !errors.Is(err, ErrUnauthorizedApprover) {
+		t.Fatalf("expected fail-closed ErrUnauthorizedApprover for empty AllowedApprovers, got %v", err)
+	}
+}

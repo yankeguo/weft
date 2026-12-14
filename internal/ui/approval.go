@@ -35,7 +35,7 @@ func (a *TerminalApprover) Approve(ctx context.Context, req tools.ApprovalReques
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if a.alwaysAllowed[req.ToolName] {
+	if !req.OneShot && a.alwaysAllowed[req.ToolName] {
 		return true, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -54,7 +54,11 @@ func (a *TerminalApprover) Approve(ctx context.Context, req tools.ApprovalReques
 	if strings.TrimSpace(req.Detail) != "" && req.Detail != req.Summary {
 		fmt.Fprintln(a.Out, req.Detail)
 	}
-	fmt.Fprintf(a.Out, "Allow %s? [y]es / [n]o / [a]lways for session: ", req.ToolName)
+	if req.OneShot {
+		fmt.Fprintf(a.Out, "Approve %s? [y]es / [n]o: ", req.ToolName)
+	} else {
+		fmt.Fprintf(a.Out, "Allow %s? [y]es / [n]o / [a]lways for session: ", req.ToolName)
+	}
 
 	line, err := ReadLineUnbufferedContext(ctx, a.In)
 	if ctx.Err() != nil {
@@ -68,6 +72,9 @@ func (a *TerminalApprover) Approve(ctx context.Context, req tools.ApprovalReques
 	case "y", "yes":
 		return true, nil
 	case "a", "always":
+		if req.OneShot {
+			return false, nil
+		}
 		a.alwaysAllowed[req.ToolName] = true
 		return true, nil
 	default:

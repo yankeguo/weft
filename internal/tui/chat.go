@@ -522,15 +522,18 @@ func (m *chatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// 1. Inline tool approval card has top key priority (still allowing viewport scroll & detail expand).
 	if m.pendingApproval != nil {
 		isBash := m.pendingApproval.req.ToolName == "bash"
+		isOneShot := m.pendingApproval.req.OneShot
 		switch strings.ToLower(msg.String()) {
 		case "y":
 			m.resolveApproval(decisionAllowOnce)
 		case "enter":
-			if !isBash {
+			if !isBash && !isOneShot {
 				m.resolveApproval(decisionAllowOnce)
 			}
 		case "a":
-			m.resolveApproval(decisionAllowAlways)
+			if !isOneShot {
+				m.resolveApproval(decisionAllowAlways)
+			}
 		case "e":
 			if strings.TrimSpace(m.pendingApproval.req.Detail) != "" {
 				m.approvalExpanded = !m.approvalExpanded
@@ -1596,13 +1599,15 @@ func (m *chatModel) renderApprovalCard(iw int) string {
 
 	sb.WriteString("\n\n")
 	allowKey := "y / Enter"
-	if isBash {
+	if isBash || req.OneShot {
 		allowKey = "y"
 	}
-	toolLabel := truncateDisplayWidth(req.ToolName, max(12, contentW/3))
-	actions := m.theme.ApprovalKey.Render(allowKey) + " Allow once   " +
-		m.theme.ApprovalKey.Render("a") + " Always allow " + toolLabel + "   " +
-		m.theme.ApprovalKeyDeny.Render("n / Esc") + " Deny"
+	actions := m.theme.ApprovalKey.Render(allowKey) + " Allow once"
+	if !req.OneShot {
+		toolLabel := truncateDisplayWidth(req.ToolName, max(12, contentW/3))
+		actions += "   " + m.theme.ApprovalKey.Render("a") + " Always allow " + toolLabel
+	}
+	actions += "   " + m.theme.ApprovalKeyDeny.Render("n / Esc") + " Deny"
 	if hasExpandableDetail {
 		toggleLabel := "Expand"
 		if m.approvalExpanded {
@@ -1769,16 +1774,20 @@ func (m *chatModel) renderFooter(st StatusSnapshot, iw int) string {
 	switch {
 	case m.pendingApproval != nil:
 		allowKey := "y/Enter"
-		if m.pendingApproval.req.ToolName == "bash" {
+		if m.pendingApproval.req.ToolName == "bash" || m.pendingApproval.req.OneShot {
 			allowKey = "y"
 		}
 		pairs = []hintPair{
 			{allowKey, "allow"},
-			{"a", "always"},
-			{"n/Esc", "deny"},
-			{"e", "detail"},
-			{"↑/↓", "scroll"},
 		}
+		if !m.pendingApproval.req.OneShot {
+			pairs = append(pairs, hintPair{"a", "always"})
+		}
+		pairs = append(pairs,
+			hintPair{"n/Esc", "deny"},
+			hintPair{"e", "detail"},
+			hintPair{"↑/↓", "scroll"},
+		)
 	case m.busy:
 		pairs = []hintPair{
 			{"Esc/Ctrl+C", "interrupt"},

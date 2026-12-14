@@ -1791,3 +1791,214 @@ func TestCleanFeishuMentionsTenPlusUsers(t *testing.T) {
 		t.Fatalf("bot=@_user_10: got %q, want %q", got2, want2)
 	}
 }
+
+func TestFeishuAgentApprovalUsersSeparateInteractiveCards(t *testing.T) {
+	type sentRecord struct {
+		receiveIDType string
+		receiveID     string
+		msgType       string
+		content       string
+		msgID         string
+	}
+	var (
+		mu       sync.Mutex
+		sent     []sentRecord
+		patches  map[string]string = make(map[string]string)
+		msgSeq   int
+		firstApr = make(chan string, 1)
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/open-apis/auth/v3/tenant_access_token/internal", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+	})
+	mux.HandleFunc("/open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ReceiveID string `json:"receive_id"`
+			MsgType   string `json:"msg_type"`
+			Content   string `json:"content"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		msgSeq++
+		msgID := fmt.Sprintf("om_apr_%d", msgSeq)
+		sent = append(sent, sentRecord{
+			receiveIDType: r.URL.Query().Get("receive_id_type"),
+			receiveID:     body.ReceiveID,
+			msgType:       body.MsgType,
+			content:       body.Content,
+			msgID:         msgID,
+		})
+		if len(sent) == 2 {
+			// Extract approval ID from card callback value.
+			var card map[string]any
+			_ = json.Unmarshal([]byte(body.Content), &card)
+			if b, ok := card["body"].(map[string]any); ok {
+				if els, ok := b["elements"].([]any); ok && len(els) > 1 {
+					if cs, ok := els[1].(map[string]any); ok {
+						if cols, ok := cs["columns"].([]any); ok && len(cols) > 0 {
+							col0 := cols[0].(map[string]any)
+							btn := col0["elements"].([]any)[0].(map[string]any)
+							bh := btn["behaviors"].([]any)[0].(map[string]any)
+							val := bh["value"].(map[string]any)
+							if id, _ := val["weft_approval_id"].(string); id != "" {
+								select {
+								case firstApr <- id:
+								default:
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]string{"message_id": msgID}})
+	})
+	mux.HandleFunc("/open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			msgID := strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/")
+			var body struct {
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			patches[msgID] = body.Content
+			mu.Unlock()
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	drv := New(&config.ChannelConfig{
+		Name:            "feishu-ops",
+		Type:            config.ChannelTypeFeishu,
+		Domain:          srv.URL,
+		AppID:           "cli_a",
+		AppSecret:       "sec",
+		ApprovalTimeout: 2 * time.Second,
+	}, srv.Client())
+	defer drv.Close()
+
+	resp, err := drv.NewResponder(context.Background(), channel.InboundMessage{
+		ChannelName: "feishu-ops",
+		MessageID:   "om_user_1",
+		ChatID:      "oc_dm_dev",
+		SenderID:    "ou_dev",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uReq := resp.(channel.UserApprovalCapableResponder).UserApprovalRequester("sess_1", "ou_dev", false)
+
+	resCh := make(chan struct {
+		res tools.UserApprovalResult
+		err error
+	}, 1)
+	go func() {
+		r, e := uReq.RequestUserApproval(context.Background(), tools.UserApprovalRequest{
+			AgentName:     "ops",
+			ApprovalUsers: []string{"ou_lead1", "ou_lead2"},
+			Title:         "Delete production database",
+			Reason:        "User ou_dev requested cleanup",
+			Details:       "DROP DATABASE prod;",
+		})
+		resCh <- struct {
+			res tools.UserApprovalResult
+			err error
+		}{r, e}
+	}()
+
+	aprID := <-firstApr
+
+	// Verify 2 separate DM interactive cards were sent with receive_id_type=open_id.
+	mu.Lock()
+	if len(sent) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 separate cards sent, got %d", len(sent))
+	}
+	if sent[0].receiveIDType != "open_id" || sent[0].receiveID != "ou_lead1" || sent[1].receiveIDType != "open_id" || sent[1].receiveID != "ou_lead2" {
+		mu.Unlock()
+		t.Fatalf("unexpected card recipients: %+v", sent)
+	}
+	if !strings.Contains(sent[0].content, "敏感操作审批请求") || !strings.Contains(sent[0].content, "DROP DATABASE prod;") || strings.Contains(sent[0].content, "本会话允许") {
+		mu.Unlock()
+		t.Fatalf("unexpected user approval card JSON: %s", sent[0].content)
+	}
+	msgID2 := sent[1].msgID
+	mu.Unlock()
+
+	// Unauthorized click by requester (ou_dev) must be rejected!
+	unauthPayload, _ := json.Marshal(map[string]any{
+		"header": map[string]any{"event_id": "ev_u_unauth"},
+		"event": map[string]any{
+			"operator": map[string]any{"open_id": "ou_dev"},
+			"action":   map[string]any{"value": map[string]any{"weft_approval_id": aprID, "decision": "once"}},
+		},
+	})
+	unauthResp, _ := drv.handleCardAction("ev_u_unauth", unauthPayload)
+	if !strings.Contains(string(unauthResp), "无权") {
+		t.Fatalf("requester not in approval_users must be rejected, got %s", string(unauthResp))
+	}
+
+	// Authorized click by ou_lead1 approves and updates card in place; ou_lead2's card is patched!
+	okPayload, _ := json.Marshal(map[string]any{
+		"header": map[string]any{"event_id": "ev_u_ok"},
+		"event": map[string]any{
+			"operator": map[string]any{"open_id": "ou_lead1"},
+			"action":   map[string]any{"value": map[string]any{"weft_approval_id": aprID, "decision": "once"}},
+		},
+	})
+	okResp, _ := drv.handleCardAction("ev_u_ok", okPayload)
+	if !strings.Contains(string(okResp), "✅ 已批准") || !strings.Contains(string(okResp), "ou_lead1") {
+		t.Fatalf("unexpected approve callback response: %s", string(okResp))
+	}
+
+	out := <-resCh
+	if out.err != nil || !out.res.Approved || out.res.ApproverID != "ou_lead1" {
+		t.Fatalf("expected approved by ou_lead1, got res=%+v err=%v", out.res, out.err)
+	}
+
+	// Sibling approver's card (msgID2) must have been patched with the resolved card!
+	mu.Lock()
+	patched2 := patches[msgID2]
+	mu.Unlock()
+	if !strings.Contains(patched2, "✅ 已批准") || !strings.Contains(patched2, "ou_lead1") {
+		t.Fatalf("expected ou_lead2 card %s to be patched, got %q", msgID2, patched2)
+	}
+
+	// Late click by ou_lead2 returns cached resolved card.
+	latePayload, _ := json.Marshal(map[string]any{
+		"header": map[string]any{"event_id": "ev_u_late"},
+		"event": map[string]any{
+			"operator": map[string]any{"open_id": "ou_lead2"},
+			"action":   map[string]any{"value": map[string]any{"weft_approval_id": aprID, "decision": "deny"}},
+		},
+	})
+	lateResp, _ := drv.handleCardAction("ev_u_late", latePayload)
+	if !bytes.Equal(lateResp, okResp) {
+		t.Fatalf("expected cached resolved card on late click, got %s", string(lateResp))
+	}
+
+	// Verify inferFeishuReceiveIDType + timeout patches all sent cards.
+	if inferFeishuReceiveIDType("emp_99") != "user_id" || inferFeishuReceiveIDType("on_union") != "union_id" || inferFeishuReceiveIDType("oc_grp") != "chat_id" {
+		t.Fatal("unexpected inferFeishuReceiveIDType mapping")
+	}
+	drv.cfg.ApprovalTimeout = 40 * time.Millisecond
+	tRes, tErr := uReq.RequestUserApproval(context.Background(), tools.UserApprovalRequest{
+		AgentName:     "ops",
+		ApprovalUsers: []string{"emp_99"},
+		Title:         "Timeout test",
+		Reason:        "Wait timeout",
+	})
+	if tRes.Approved || !errors.Is(tErr, tools.ErrApprovalTimeout) {
+		t.Fatalf("expected ErrApprovalTimeout, got res=%+v err=%v", tRes, tErr)
+	}
+	mu.Lock()
+	lastSent := sent[len(sent)-1]
+	timeoutPatch := patches[lastSent.msgID]
+	mu.Unlock()
+	if lastSent.receiveIDType != "user_id" || !strings.Contains(timeoutPatch, "已超时") {
+		t.Fatalf("expected user_id delivery and timeout patch, got lastSent=%+v patch=%q", lastSent, timeoutPatch)
+	}
+}

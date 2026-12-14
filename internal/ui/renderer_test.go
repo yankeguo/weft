@@ -155,4 +155,20 @@ func TestTerminalApproverDecisionsAndContextCancel(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("TerminalApprover.Approve did not unblock on context cancellation")
 	}
+
+	// OneShot mode rejects 'a' (never sticky) and accepts 'y' without caching.
+	var oneShotOut bytes.Buffer
+	oneShotApprover := NewTerminalApprover(strings.NewReader("a\ny\nn\n"), &oneShotOut)
+	if ok, err := oneShotApprover.Approve(context.Background(), tools.ApprovalRequest{ToolName: "request_approval", Summary: "Deploy", OneShot: true}); err != nil || ok {
+		t.Fatalf("expected OneShot to reject 'a', got ok=%v err=%v", ok, err)
+	}
+	if ok, err := oneShotApprover.Approve(context.Background(), tools.ApprovalRequest{ToolName: "request_approval", Summary: "Deploy", OneShot: true}); err != nil || !ok {
+		t.Fatalf("expected OneShot to accept 'y', got ok=%v err=%v", ok, err)
+	}
+	if ok, err := oneShotApprover.Approve(context.Background(), tools.ApprovalRequest{ToolName: "request_approval", Summary: "Deploy", OneShot: true}); err != nil || ok {
+		t.Fatalf("expected OneShot second call to prompt again and deny 'n', got ok=%v err=%v", ok, err)
+	}
+	if strings.Contains(oneShotOut.String(), "[a]lways") {
+		t.Fatalf("OneShot prompt should not offer [a]lways:\n%s", oneShotOut.String())
+	}
 }

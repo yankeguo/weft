@@ -92,6 +92,7 @@ mcp_servers:                     # Optional MCP server allowlist; omit or ["*"] 
   - "*"
 subagents:                       # Agents this agent may delegate to via delegate_agent (default: none)
   - reviewer
+approval_users: []               # Optional explicit approver user IDs (supports ${VAR}); exposes request_approval tool
 ---
 You are a pragmatic engineering assistant.
 
@@ -103,12 +104,13 @@ You are a pragmatic engineering assistant.
 
 - **Default agent resolution order**: explicit `--agent <name>` (or channel's `agent:`) → agent with `default: true` → `./agents/default.md` → built-in fallback agent.
 - **Tool names & globs** valid for `tools` / `disallowed_tools`:
-  - Built-in tools: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`, `delegate_agent`, `*`.
+  - Built-in tools: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`, `delegate_agent`, `request_approval`, `*`.
   - MCP tools: `mcp__<server>__<tool>` (e.g. `mcp__github__*`).
   - Channel tools: `channel__*` (e.g. `channel__send_file`, `channel__send_image`, `channel__read_history`, `channel__react`, `channel__feishu_*`, `channel__wecom_*`).
 - **`disallowed_tools`** always overrides `tools`.
 - **`mcp_servers`**: omitting the field or specifying `["*"]` connects all enabled servers from `./mcp_servers/`; specifying an empty list (`mcp_servers: []`) disables all MCP servers for this agent.
 - **`subagents`** defaults to empty (no delegation). Setting `["*"]` permits delegating to any agent except itself.
+- **`approval_users`** (optional list of explicit user IDs; supports `${VAR}` expansion; wildcard `"*"` is disallowed): when configured, automatically exposes the built-in `request_approval` tool and injects `<approval_workflow>` guidance into the system prompt. Calling `request_approval(title, reason, details?)` sends a **separate interactive approval card** directly to each listed approver (Feishu DM Card JSON 2.0, WeCom DM `button_interaction` `template_card`, or HTTP SSE `approval_required` event with `kind: "agent"`) and waits until an authorized approver clicks **Approve** or **Deny** (updating sibling approvers' cards automatically and failing closed if unresolved or timed out). Users can run `/whoami` (or `/id`) in chat to inspect their exact user ID.
 
 ---
 
@@ -543,7 +545,7 @@ Let `<prefix>` be `path_prefix` (default `/channels/<name>`). All JSON error res
   - `tool_result`: `{"type":"tool_result","id","name","is_error","summary","duration_ms"?}`
   - `subagent_start`: `{"type":"subagent_start","agent","task","depth"}`
   - `subagent_end`: `{"type":"subagent_end","agent","error"?}`
-  - `approval_required`: `{"type":"approval_required","run_id","approval_id","tool","summary","detail"}`
+  - `approval_required`: `{"type":"approval_required","run_id","approval_id","tool","summary","detail"}` (for agent `request_approval` calls, also includes `"kind":"agent"`, `"approvers"`, `"title"`, `"reason"`, `"details"`, `"requester"`, and `"agent"`, and requires `"operator"` matching `approvers` on the resolve callback)
   - `approval_timeout`: `{"type":"approval_timeout","run_id","approval_id","tool"}`
   - `approval_canceled`: `{"type":"approval_canceled","run_id","approval_id","tool"}`
   - `file_delivered`: `{"type":"file_delivered","kind","path"?,"filename","mime_type","size"}` (fetch via `GET <prefix>/files?user=<user>&path=<path>`)
@@ -632,7 +634,7 @@ Run `weft check` (alias `weft doctor`, or `/check` inside `weft setup`) to print
 
 - **Front matter syntax & unknown fields**: Parses YAML front matter across `./models`, `./agents`, `./skills`, `./mcp_servers`, and `./channels`; warns on unknown keys with typo suggestions (`user-env` → `user_env`, `allowed_users` → `allow_users`, `approvers` → `approval_users`, etc.) and migration hints for removed legacy channel fields (`dm_agent`, `group_agent`, `corp_id`, `corp_secret`, `agent_id`, `token`, `encoding_aes_key`, `msg_format`, `base_url`).
 - **Models**: Supported `provider`, valid HTTP(S) `url`, positive `timeout`, non-negative `context_window` / `max_tokens` / `budget_tokens`, valid `temperature` / `top_p` ranges, Anthropic `max_tokens > budget_tokens`, multiple `default: true` declarations, unresolved `${VAR}`, and likely hardcoded secrets (`sk-`, `AIza`, `xai-`, `gsk_`, `ghp_`, `gho_`, `github_pat_`, `glpat-`, `xoxb-`, `xoxp-`, `Bearer `, `Basic `).
-- **Agents**: Non-negative `max_turns`, valid glob syntax in `tools` / `disallowed_tools`, unknown `model` / `tools` / `skills` / `mcp_servers` / `subagents` cross-references, missing `default: true` model when agents omit `model:`, and multiple `default: true` agents.
+- **Agents**: Non-negative `max_turns`, valid glob syntax in `tools` / `disallowed_tools`, unknown `model` / `tools` / `skills` / `mcp_servers` / `subagents` cross-references, missing `default: true` model when agents omit `model:`, multiple `default: true` agents, and `approval_users` integrity (fail-closed unresolved `${VAR}`, disallowed wildcard `"*"`, and warning if `request_approval` is blocked by `tools`/`disallowed_tools`).
 - **Skills**: Missing `description`, duplicate skill names, and `user_env` key validity / duplicate declarations.
 - **MCP Servers**: Valid `transport`, `approval`, `scope`, `command` / HTTP(S) `url`, glob syntax in `tools` / `disallowed_tools`, `user_env` key validity / duplicates, warning when a `secret: true` `user_env` key is referenced in `stdio` `args:` (cmdline exposure), hardcoded secrets, and unresolved non-`user_env` `${VAR}` references.
 - **Channels**: Valid `type`, `mode`, `domain`, `ws_url`, `approval` / `dm_approval` / `group_approval`, `group_policy`, `session_scope`, positive `approval_timeout`, unknown `agent` references, missing or unresolved required credentials (`error` if enabled, `warning` if disabled), fail-closed unresolved `allow_users` / `allow_chats` / `approval_users`, hardcoded channel secrets, unauthenticated Feishu webhooks or HTTP channels, duplicate enabled `app_id` or `bot_id`, HTTP route conflicts (including against built-in `/healthz` and sub-routes), and a warning when every configured channel has `enabled: false`.

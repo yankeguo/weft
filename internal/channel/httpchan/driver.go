@@ -978,6 +978,73 @@ func (r *sseResponder) Approver(sessionKey, requesterID string, isGroup bool) to
 	}
 }
 
+// UserApprovalRequester implements channel.UserApprovalCapableResponder for SSE streams,
+// emitting an approval_required event targeted at the agent's approval_users and awaiting
+// resolution via POST /runs/{run_id}/approvals/{approval_id}.
+func (r *sseResponder) UserApprovalRequester(sessionKey, requesterID string, isGroup bool) tools.UserApprovalRequester {
+	return &sseUserApprovalRequester{
+		resp:        r,
+		sessionKey:  sessionKey,
+		requesterID: requesterID,
+		isGroup:     isGroup,
+	}
+}
+
+type sseUserApprovalRequester struct {
+	resp        *sseResponder
+	sessionKey  string
+	requesterID string
+	isGroup     bool
+}
+
+func (u *sseUserApprovalRequester) RequestUserApproval(ctx context.Context, req tools.UserApprovalRequest) (tools.UserApprovalResult, error) {
+	r := u.resp
+	p := r.driver.broker.RegisterUserApproval(r.currentRunID(), u.sessionKey, u.requesterID, u.isGroup, req)
+	if len(p.AllowedApprovers) == 0 {
+		r.driver.broker.Cancel(p.ID)
+		return tools.UserApprovalResult{}, errors.New("no valid approval_users configured")
+	}
+	r.send("approval_required", map[string]any{
+		"run_id":      p.RunID,
+		"approval_id": p.ID,
+		"kind":        string(channel.ApprovalKindAgent),
+		"tool":        "request_approval",
+		"title":       p.Title,
+		"reason":      p.Reason,
+		"details":     p.Details,
+		"approvers":   p.AllowedApprovers,
+		"requester":   u.requesterID,
+		"agent":       p.AgentName,
+		"summary":     p.Request.Summary,
+		"detail":      p.Request.Detail,
+	})
+	decision, operatorID, err := r.driver.broker.Wait(ctx, p, r.driver.cfg.EffectiveApprovalTimeout())
+	if err != nil {
+		if errors.Is(err, channel.ErrApprovalTimeout) {
+			r.send("approval_timeout", map[string]any{
+				"run_id":      p.RunID,
+				"approval_id": p.ID,
+				"kind":        string(channel.ApprovalKindAgent),
+				"tool":        "request_approval",
+			})
+			return tools.UserApprovalResult{Approved: false, Reason: "timed out"}, tools.ErrApprovalTimeout
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			r.send("approval_canceled", map[string]any{
+				"run_id":      p.RunID,
+				"approval_id": p.ID,
+				"kind":        string(channel.ApprovalKindAgent),
+				"tool":        "request_approval",
+			})
+		}
+		return tools.UserApprovalResult{}, err
+	}
+	return tools.UserApprovalResult{
+		Approved:   decision == channel.DecisionOnce || decision == channel.DecisionSession,
+		ApproverID: operatorID,
+	}, nil
+}
+
 func (r *sseResponder) Finish(_ context.Context, finalText string, turnErr error) error {
 	if turnErr != nil {
 		ev := map[string]any{"error": turnErr.Error()}
@@ -1091,6 +1158,22 @@ func (a *nonStreamingApprover) Approve(_ context.Context, req tools.ApprovalRequ
 	}
 	a.resp.addWarning(fmt.Sprintf("tool %q was denied: interactive approval (approval: ask) is unavailable in non-streaming JSON mode; use SSE streaming or configure approval: auto/readonly", req.ToolName))
 	return false, nil
+}
+
+// UserApprovalRequester fails closed in non-streaming JSON mode because interactive
+// approval_users callbacks require SSE streaming so callers receive the approval_id.
+func (b *bufferedResponder) UserApprovalRequester(_, _ string, _ bool) tools.UserApprovalRequester {
+	return &nonStreamingUserApprovalRequester{resp: b}
+}
+
+type nonStreamingUserApprovalRequester struct {
+	resp *bufferedResponder
+}
+
+func (u *nonStreamingUserApprovalRequester) RequestUserApproval(_ context.Context, _ tools.UserApprovalRequest) (tools.UserApprovalResult, error) {
+	msg := "interactive approval (request_approval) is unavailable in non-streaming JSON mode; use SSE streaming (stream: true) so approvers can resolve the pending approval"
+	u.resp.addWarning(msg)
+	return tools.UserApprovalResult{}, errors.New(msg)
 }
 
 func (b *bufferedResponder) Finish(_ context.Context, finalText string, turnErr error) error {

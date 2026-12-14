@@ -72,6 +72,17 @@ type feishuThreadMeta struct {
 	threadID string
 }
 
+type sentApprovalCard struct {
+	approverID string
+	messageID  string
+}
+
+type feishuUserApprovalState struct {
+	cards        []sentApprovalCard
+	resolvedCard string
+	resolvedBy   string
+}
+
 // Driver implements the Feishu/Lark channel (`type: feishu`) using WebSocket long
 // connections (default) or HTTP webhooks, CardKit v1 streaming cards (with classic
 // card PATCH fallback), Card JSON 2.0 interactive approval cards, and Feishu-native tools.
@@ -90,6 +101,7 @@ type Driver struct {
 	eventDedup     map[string]time.Time
 	cardEventCache map[string]cachedCardResp // event_id -> idempotent callback response
 	approvalCache  map[string]cachedCardResp // approval_id -> finalized callback response
+	userApprovals  map[string]*feishuUserApprovalState // approval_id -> sent DM cards to approval_users
 
 	logMu sync.Mutex
 	logf  func(format string, args ...any)
@@ -113,6 +125,7 @@ func New(cfg *config.ChannelConfig, httpClient *http.Client) *Driver {
 		eventDedup:     make(map[string]time.Time),
 		cardEventCache: make(map[string]cachedCardResp),
 		approvalCache:  make(map[string]cachedCardResp),
+		userApprovals:  make(map[string]*feishuUserApprovalState),
 		procSem:        make(chan struct{}, maxMessageWorkers),
 	}
 	d.ws = newWSClient(cfg.Name, baseURL, cfg.AppID, cfg.AppSecret, httpClient, d.handleWSData)
@@ -943,6 +956,14 @@ func (d *Driver) handleCardAction(eventID string, payload []byte) ([]byte, error
 		return marshalCardToast("error", "无效的审批操作"), nil
 	}
 	pending, err := d.broker.Resolve(aprID, dec, operator, d.cfg, true)
+	if err != nil && errors.Is(err, channel.ErrUnauthorizedApprover) &&
+		ev.Event.Operator.UserID != "" && ev.Event.Operator.UserID != operator {
+		if altPending, altErr := d.broker.Resolve(aprID, dec, ev.Event.Operator.UserID, d.cfg, true); altErr == nil {
+			pending = altPending
+			err = nil
+			operator = ev.Event.Operator.UserID
+		}
+	}
 	if err != nil {
 		if errors.Is(err, channel.ErrUnauthorizedApprover) {
 			return marshalCardToast("warning", "无权执行此审批操作"), nil
@@ -956,17 +977,33 @@ func (d *Driver) handleCardAction(eventID string, payload []byte) ([]byte, error
 		return marshalCardToast("warning", channel.FormatUserError(err)), nil
 	}
 
-	label := dec.Label()
 	templateColor := "green"
 	if dec == channel.DecisionDeny {
 		templateColor = "red"
 	}
 
-	updatedCard := buildStaticCard2(
-		"工具执行审批 — "+label,
-		templateColor,
-		fmt.Sprintf("**工具**: `%s`\n**操作**: %s\n**审批人**: `%s`", pending.Request.ToolName, pending.Request.Summary, operator),
+	var (
+		label       string
+		updatedCard map[string]any
 	)
+	if pending.Kind == channel.ApprovalKindAgent {
+		label = dec.UserApprovalLabel()
+		updatedCard = buildUserApprovalResultCard(label, templateColor, pending, operator)
+		cardJSON, _ := json.Marshal(updatedCard)
+		d.mu.Lock()
+		if st, ok := d.userApprovals[aprID]; ok {
+			st.resolvedCard = string(cardJSON)
+			st.resolvedBy = operator
+		}
+		d.mu.Unlock()
+	} else {
+		label = dec.Label()
+		updatedCard = buildStaticCard2(
+			"工具执行审批 — "+label,
+			templateColor,
+			fmt.Sprintf("**工具**: `%s`\n**操作**: %s\n**审批人**: `%s`", pending.Request.ToolName, pending.Request.Summary, operator),
+		)
+	}
 	resp := map[string]any{
 		"toast": map[string]any{
 			"type":    "info",
@@ -1327,6 +1364,170 @@ func (r *feishuResponder) Approver(sessionKey, requesterID string, isGroup bool)
 	}
 }
 
+// UserApprovalRequester implements channel.UserApprovalCapableResponder so agents with
+// approval_users can dispatch separate interactive Card 2.0 DM cards directly to each approver.
+func (r *feishuResponder) UserApprovalRequester(sessionKey, requesterID string, isGroup bool) tools.UserApprovalRequester {
+	return &feishuUserApprovalRequester{
+		driver:      r.driver,
+		inbound:     r.inbound,
+		sessionKey:  sessionKey,
+		requesterID: requesterID,
+		isGroup:     isGroup,
+	}
+}
+
+type feishuUserApprovalRequester struct {
+	driver      *Driver
+	inbound     channel.InboundMessage
+	sessionKey  string
+	requesterID string
+	isGroup     bool
+}
+
+func (u *feishuUserApprovalRequester) RequestUserApproval(ctx context.Context, req tools.UserApprovalRequest) (tools.UserApprovalResult, error) {
+	d := u.driver
+	p := d.broker.RegisterUserApproval("", u.sessionKey, u.requesterID, u.isGroup, req)
+	if len(p.AllowedApprovers) == 0 {
+		d.broker.Cancel(p.ID)
+		return tools.UserApprovalResult{}, errors.New("no valid approval_users configured")
+	}
+
+	state := &feishuUserApprovalState{}
+	d.mu.Lock()
+	d.userApprovals[p.ID] = state
+	d.mu.Unlock()
+
+	cardJSON := buildUserApprovalCardJSON(p, d.cfg.Name, u.inbound)
+	var (
+		delivered int
+		sendErrs  []string
+	)
+	for _, approverID := range p.AllowedApprovers {
+		d.mu.Lock()
+		alreadyResolved := state.resolvedCard != ""
+		d.mu.Unlock()
+		if alreadyResolved {
+			break
+		}
+		idType := inferFeishuReceiveIDType(approverID)
+		msgID, err := d.api.SendMessageTo(ctx, idType, approverID, "interactive", cardJSON)
+		if err != nil {
+			d.log("[channel:%s] send approval card to %s (%s) failed: %v", d.cfg.Name, approverID, idType, err)
+			sendErrs = append(sendErrs, fmt.Sprintf("%s: %v", approverID, err))
+			continue
+		}
+		delivered++
+		if msgID == "" {
+			continue
+		}
+		var latePatchCard string
+		d.mu.Lock()
+		if state.resolvedCard != "" {
+			if state.resolvedBy != approverID {
+				latePatchCard = state.resolvedCard
+			}
+		} else {
+			state.cards = append(state.cards, sentApprovalCard{approverID: approverID, messageID: msgID})
+		}
+		d.mu.Unlock()
+		if latePatchCard != "" {
+			pCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if perr := d.api.PatchMessage(pCtx, msgID, latePatchCard); perr != nil {
+				d.log("[channel:%s] patch late approval card %s failed: %v", d.cfg.Name, msgID, perr)
+			}
+			cancel()
+		}
+	}
+
+	if delivered == 0 {
+		d.broker.Cancel(p.ID)
+		d.mu.Lock()
+		delete(d.userApprovals, p.ID)
+		d.mu.Unlock()
+		return tools.UserApprovalResult{}, fmt.Errorf("failed to deliver approval card to any approval_users (%s)", strings.Join(sendErrs, "; "))
+	}
+
+	decision, operatorID, err := d.broker.Wait(ctx, p, d.cfg.EffectiveApprovalTimeout())
+	if err != nil {
+		statusTitle := "🚫 已取消"
+		toastMsg := "该审批已取消"
+		reason := "canceled"
+		if errors.Is(err, channel.ErrApprovalTimeout) {
+			statusTitle = "⏱️ 已超时"
+			toastMsg = "该审批已超时"
+			reason = "timed out"
+		}
+		staleCard := buildUserApprovalResultCard(statusTitle, "grey", p, "")
+		staleJSON, _ := json.Marshal(staleCard)
+		respBytes, _ := json.Marshal(map[string]any{
+			"toast": map[string]any{"type": "info", "content": toastMsg},
+			"card":  map[string]any{"type": "raw", "data": staleCard},
+		})
+		d.putCachedApprovalOutcome(p.ID, respBytes)
+
+		d.mu.Lock()
+		state.resolvedCard = string(staleJSON)
+		cards := append([]sentApprovalCard(nil), state.cards...)
+		delete(d.userApprovals, p.ID)
+		d.mu.Unlock()
+
+		pCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		for _, c := range cards {
+			if perr := d.api.PatchMessage(pCtx, c.messageID, string(staleJSON)); perr != nil {
+				d.log("[channel:%s] patch stale user approval card %s failed: %v", d.cfg.Name, c.messageID, perr)
+			}
+		}
+		cancel()
+		if errors.Is(err, channel.ErrApprovalTimeout) {
+			return tools.UserApprovalResult{Approved: false, Reason: reason}, tools.ErrApprovalTimeout
+		}
+		return tools.UserApprovalResult{}, err
+	}
+
+	color := "green"
+	if decision == channel.DecisionDeny {
+		color = "red"
+	}
+	d.mu.Lock()
+	resolvedJSON := state.resolvedCard
+	cards := append([]sentApprovalCard(nil), state.cards...)
+	delete(d.userApprovals, p.ID)
+	d.mu.Unlock()
+	if resolvedJSON == "" {
+		b, _ := json.Marshal(buildUserApprovalResultCard(decision.UserApprovalLabel(), color, p, operatorID))
+		resolvedJSON = string(b)
+	}
+
+	pCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	for _, c := range cards {
+		if c.approverID == operatorID {
+			continue
+		}
+		if perr := d.api.PatchMessage(pCtx, c.messageID, resolvedJSON); perr != nil {
+			d.log("[channel:%s] patch sibling user approval card %s failed: %v", d.cfg.Name, c.messageID, perr)
+		}
+	}
+	cancel()
+
+	return tools.UserApprovalResult{
+		Approved:   decision == channel.DecisionOnce || decision == channel.DecisionSession,
+		ApproverID: operatorID,
+	}, nil
+}
+
+func inferFeishuReceiveIDType(id string) string {
+	switch {
+	case strings.HasPrefix(id, "ou_"):
+		return "open_id"
+	case strings.HasPrefix(id, "on_"):
+		return "union_id"
+	case strings.HasPrefix(id, "oc_"):
+		return "chat_id"
+	default:
+		return "user_id"
+	}
+}
+
 // feishuTurnHandles binds common channel tool interfaces to the current Feishu chat/thread.
 type feishuTurnHandles struct {
 	driver  *Driver
@@ -1655,6 +1856,122 @@ func buildApprovalCardJSON(p *channel.PendingApproval) string {
 	}
 	b, _ := json.Marshal(card)
 	return string(b)
+}
+
+func buildUserApprovalCardJSON(p *channel.PendingApproval, channelName string, inbound channel.InboundMessage) string {
+	var body strings.Builder
+	fmt.Fprintf(&body, "**操作**: %s", clampFeishuRunes(singleLineFeishu(p.Title), 140))
+	if req := strings.TrimSpace(p.RequesterID); req != "" {
+		fmt.Fprintf(&body, "\n**发起人**: `%s`", req)
+	}
+	if ag := strings.TrimSpace(p.AgentName); ag != "" {
+		fmt.Fprintf(&body, "\n**Agent**: `%s`", ag)
+	}
+	if channelName != "" {
+		scope := "私聊"
+		if inbound.IsGroup {
+			scope = "群聊"
+			if inbound.ChatID != "" {
+				scope = fmt.Sprintf("群聊 `%s`", inbound.ChatID)
+			}
+		}
+		fmt.Fprintf(&body, "\n**来源**: `%s` (%s)", channelName, scope)
+	}
+	if reason := strings.TrimSpace(p.Reason); reason != "" {
+		fmt.Fprintf(&body, "\n**原因**: %s", clampFeishuRunes(reason, 1000))
+	}
+	if details := strings.TrimSpace(p.Details); details != "" {
+		fmt.Fprintf(&body, "\n\n**详情**:\n%s", fencedCodeBlock(clampFeishuRunes(details, 1500)))
+	}
+
+	makeBtn := func(elemID, btnType, text string, dec channel.ApprovalDecision) map[string]any {
+		return map[string]any{
+			"tag":   "column",
+			"width": "auto",
+			"elements": []any{
+				map[string]any{
+					"tag":        "button",
+					"element_id": elemID,
+					"type":       btnType,
+					"text":       map[string]string{"tag": "plain_text", "content": text},
+					"behaviors": []any{
+						map[string]any{
+							"type": "callback",
+							"value": map[string]string{
+								"weft_approval_id": p.ID,
+								"decision":         string(dec),
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	card := map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{"update_multi": true},
+		"header": map[string]any{
+			"template": "orange",
+			"title": map[string]string{
+				"tag":     "plain_text",
+				"content": "敏感操作审批请求",
+			},
+		},
+		"body": map[string]any{
+			"elements": []any{
+				map[string]any{"tag": "markdown", "content": body.String()},
+				map[string]any{
+					"tag":                "column_set",
+					"flex_mode":          "none",
+					"horizontal_spacing": "small",
+					"columns": []any{
+						makeBtn("btn_user_approve", "primary", "批准", channel.DecisionOnce),
+						makeBtn("btn_user_deny", "danger", "拒绝", channel.DecisionDeny),
+					},
+				},
+			},
+		},
+	}
+	b, _ := json.Marshal(card)
+	return string(b)
+}
+
+func buildUserApprovalResultCard(statusLabel, templateColor string, p *channel.PendingApproval, operator string) map[string]any {
+	var body strings.Builder
+	fmt.Fprintf(&body, "**操作**: %s", clampFeishuRunes(singleLineFeishu(p.Title), 140))
+	if req := strings.TrimSpace(p.RequesterID); req != "" {
+		fmt.Fprintf(&body, "\n**发起人**: `%s`", req)
+	}
+	if ag := strings.TrimSpace(p.AgentName); ag != "" {
+		fmt.Fprintf(&body, "\n**Agent**: `%s`", ag)
+	}
+	if reason := strings.TrimSpace(p.Reason); reason != "" {
+		fmt.Fprintf(&body, "\n**原因**: %s", clampFeishuRunes(reason, 600))
+	}
+	if op := strings.TrimSpace(operator); op != "" {
+		fmt.Fprintf(&body, "\n**审批人**: `%s`", op)
+	}
+	fmt.Fprintf(&body, "\n**状态**: %s", statusLabel)
+	return buildStaticCard2("敏感操作审批 — "+statusLabel, templateColor, body.String())
+}
+
+func singleLineFeishu(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.TrimSpace(s)
+}
+
+func clampFeishuRunes(s string, maxRunes int) string {
+	runes := []rune(strings.TrimSpace(s))
+	if maxRunes <= 0 || len(runes) <= maxRunes {
+		return string(runes)
+	}
+	if maxRunes <= 1 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }
 
 func fencedCodeBlock(s string) string {

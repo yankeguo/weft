@@ -218,7 +218,8 @@ System Prompt 按固定确定顺序组装：
 4. `<available_skills>` — 当前 Agent 允许访问的 Skill 摘要清单（名称、描述、路径及声明的 `user_env` 变量名；当 `model.tools` 与 `load_skill` 开启时注入），运行时通过 `load_skill` 按需加载全文与 `[SET]`/`[NOT SET]` 状态。
 5. `<available_agents>` — 当前 Agent 的 `subagents:` 允许委派的子智能体摘要清单（当 `model.tools` 与 `delegate_agent` 开启时注入），通过 `delegate_agent` 调用。
 6. `<mcp_servers>` — 当 `model.tools` 开启时：对已连接的 MCP 服务器注入经过安全清洗的 `./mcp_servers/<name>.md` 使用指引与服务端握手返回的 `instructions`（上限 8 KiB）；对缺少必填 `user_env` 的服务器（`UnavailableMCP`）注入配置指引（引导用户在私聊执行 `/set` 或 CLI 执行 `weft env set`）；对连接失败的服务器（`FailedMCP`）注入经鉴权脱敏的失败说明，让 Agent 明确告知用户而不中断整轮对话。
-7. `<channel_context>` — 在渠道常驻模式（`weft serve`）下，注入当前渠道的稳定能力声明、格式规范、动态暴露的 `channel__*` 工具清单以及 `./channels/<name>.md` 正文指引（单条消息动态元数据随 User Message 附带，不破坏前缀 KV Cache）。
+7. `<approval_workflow>` — 当 Agent 配置了 `approval_users` 且允许使用 `request_approval` 时，注入精简审批指引，约束 Agent 在敏感操作前主动发起人工审批并严格遵守审批结果。
+8. `<channel_context>` — 在渠道常驻模式（`weft serve`）下，注入当前渠道的稳定能力声明、格式规范、动态暴露的 `channel__*` 工具清单以及 `./channels/<name>.md` 正文指引（单条消息动态元数据随 User Message 附带，不破坏前缀 KV Cache）。
 
 ---
 
@@ -255,6 +256,7 @@ System Prompt 按固定确定顺序组装：
 | `bash` | **是** | 在独立进程组（`Setpgid: true`）中运行 `/bin/sh -c`，超时或中断时终止整个进程组；采用定常内存、对齐 UTF-8 边界的首尾缓冲（上限 32 KiB）捕获输出。 |
 | `load_skill` | 否 | 按需加载允许访问的 Skill 完整 `SKILL.md` 正文、伴随文件清单以及声明的 `user_env` `[SET]`/`[NOT SET]` 状态。 |
 | `delegate_agent` | 否 | 在隔离上下文中将子任务委派给允许的子智能体（内置最大递归深度 `3` 保护）。 |
+| `request_approval` | 否 | *（仅当 Agent 配置了 `approval_users` 时暴露）* 向配置列表中的每位审批人单独发送可交互审批卡片，等待授权审批人一次性批准或拒绝后再决定是否执行敏感操作。 |
 
 ### 动态渠道工具（`weft serve`）
 
@@ -283,6 +285,9 @@ System Prompt 按固定确定顺序组装：
   - 支持三种决策：**仅允许本次**（`once`）、**本会话始终允许**（`session`，持久化在 `./data/channels/<name>/approvals.json`，`/new` 时清除）或**拒绝**（`deny`）。
   - 超过 `approval_timeout`（默认 `5m`）未响应或用户触发 `/stop` / `DELETE /runs/{run_id}` 取消时，自动更新飞书审批卡片、向企业微信发送超时/取消提示，或向 HTTP SSE 推送 `approval_timeout` / `approval_canceled` 事件。
   - 私聊审批始终校验 `operator == requester`；群聊默认仅发起人可审批，配置 `approval_users` 后按白名单鉴权。
+- **Agent 主动敏感操作审批（`approval_users` + `request_approval`）**：
+  - 独立于渠道级 `approval` 模式（`ask` / `auto` / `readonly`），任何在 `./agents/<name>.md` 中配置了 `approval_users` 的 Agent（含被委派的子智能体）都会自动获得 `request_approval(title, reason, details?)` 工具。
+  - 调用后会向每位审批人单独推送一次性可交互审批卡片（飞书私聊 Card 2.0、企微私聊 `template_card` 或 HTTP SSE `kind: "agent"` 的 `approval_required` 事件），严格校验点击人属于 `agent.approval_users`（不支持通配符、不产生会话粘性），任一审批人处理、超时或取消后同步更新其余卡片并将 `APPROVED` / `DENIED` 结果返回给 Agent。
 
 ---
 

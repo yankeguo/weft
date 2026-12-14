@@ -429,6 +429,11 @@ func (a *App) cmdAgents(_ commonFlags, args []string) error {
 		fmt.Fprintf(a.Stdout, "Skills:      %v\n", ag.Skills)
 		fmt.Fprintf(a.Stdout, "MCP Servers: %s\n", formatMCPServersField(ag.MCPServers))
 		fmt.Fprintf(a.Stdout, "Subagents:   %v\n", ag.Subagents)
+		if len(ag.ApprovalUsers) > 0 {
+			fmt.Fprintf(a.Stdout, "Approvers:   %v\n", ag.ApprovalUsers)
+		} else if len(ag.RawApprovalUsers) > 0 {
+			fmt.Fprintf(a.Stdout, "Approvers:   (unresolved — fail-closed: %v)\n", ag.RawApprovalUsers)
+		}
 		if ag.SystemPrompt != "" {
 			fmt.Fprintf(a.Stdout, "\nPrompt:\n%s\n", ag.SystemPrompt)
 		}
@@ -2074,23 +2079,29 @@ func (a *App) cmdRun(ctx context.Context, base commonFlags, args []string) error
 	}
 
 	var approver tools.Approver = tools.StaticApprover{Allow: false}
-	if approvalMode == tools.ApprovalAsk && a.isStdinTTY() {
-		approver = ui.NewTerminalApprover(a.Stdin, a.Stderr)
+	var interactivePrompt tools.Approver
+	if a.isStdinTTY() {
+		termApprover := ui.NewTerminalApprover(a.Stdin, a.Stderr)
+		interactivePrompt = termApprover
+		if approvalMode == tools.ApprovalAsk {
+			approver = termApprover
+		}
 	}
 
 	mcpMgr := mcp.NewManager(a.HTTPClient, a.version())
 	defer mcpMgr.Close()
 
 	runner := &agent.Runner{
-		Registry:     reg,
-		Store:        store,
-		Tools:        tools.DefaultRegistry(),
-		HTTPClient:   a.HTTPClient,
-		Approver:     approver,
-		ApprovalMode: approvalMode,
-		Observer:     obs,
-		Isolation:    iso,
-		MCPManager:   mcpMgr,
+		Registry:              reg,
+		Store:                 store,
+		Tools:                 tools.DefaultRegistry(),
+		HTTPClient:            a.HTTPClient,
+		Approver:              approver,
+		UserApprovalRequester: &cliUserApprovalRequester{currentUser: uctx.User, prompt: interactivePrompt},
+		ApprovalMode:          approvalMode,
+		Observer:              obs,
+		Isolation:             iso,
+		MCPManager:            mcpMgr,
 	}
 
 	runCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)

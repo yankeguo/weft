@@ -1282,3 +1282,70 @@ func TestCLIREPLAndTUIControllerCommands(t *testing.T) {
 		t.Fatalf("expected TUI /exit Quit=true")
 	}
 }
+
+func TestCLIAgentsShowApproversAndLocalRequester(t *testing.T) {
+	root := t.TempDir()
+	writeFile := func(rel, content string) {
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("models/m1.md", "---\nprovider: openai\nmodel: gpt-4o\ndefault: true\n---\n")
+	writeFile("agents/ops.md", "---\ndescription: Ops agent\napproval_users:\n  - ou_lead1\n---\n")
+	writeFile("agents/broken.md", "---\ndescription: Broken approver agent\napproval_users:\n  - ${UNSET_CLI_APPROVER}\n---\n")
+
+	var out, errBuf bytes.Buffer
+	app := &App{RootDir: root, Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}
+	if err := app.Run(context.Background(), []string{"agents", "show", "ops"}); err != nil {
+		t.Fatalf("agents show ops failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Approvers:   [ou_lead1]") {
+		t.Fatalf("expected Approvers in agents show ops:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := app.Run(context.Background(), []string{"agents", "show", "broken"}); err != nil {
+		t.Fatalf("agents show broken failed: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "unresolved — fail-closed") {
+		t.Fatalf("expected fail-closed Approvers indicator in agents show broken:\n%s", out.String())
+	}
+
+	// cliUserApprovalRequester: rejects local user not in approval_users; allows listed local user with one-shot prompt.
+	unauthReq := &cliUserApprovalRequester{
+		currentUser: "cli",
+		prompt:      ui.NewTerminalApprover(strings.NewReader("y\n"), &bytes.Buffer{}),
+	}
+	if _, err := unauthReq.RequestUserApproval(context.Background(), tools.UserApprovalRequest{
+		AgentName:     "ops",
+		ApprovalUsers: []string{"ou_lead1"},
+		Title:         "Deploy",
+		Reason:        "Prod release",
+	}); err == nil || !strings.Contains(err.Error(), "not in agent approval_users") {
+		t.Fatalf("expected unauthorized local user error, got %v", err)
+	}
+
+	var promptOut bytes.Buffer
+	authReq := &cliUserApprovalRequester{
+		currentUser: "alice",
+		prompt:      ui.NewTerminalApprover(strings.NewReader("y\n"), &promptOut),
+	}
+	res, err := authReq.RequestUserApproval(context.Background(), tools.UserApprovalRequest{
+		AgentName:     "ops",
+		ApprovalUsers: []string{"alice"},
+		Title:         "Deploy",
+		Reason:        "Prod release",
+		Details:       "deploy v2",
+	})
+	if err != nil || !res.Approved || res.ApproverID != "alice" {
+		t.Fatalf("expected local approval by alice, got res=%+v err=%v", res, err)
+	}
+	if strings.Contains(promptOut.String(), "[a]lways") {
+		t.Fatalf("local approval_users prompt must be one-shot (no [a]lways):\n%s", promptOut.String())
+	}
+}

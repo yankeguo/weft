@@ -339,3 +339,94 @@ func TestToolsHardeningRequiredFieldsCRLFImagesGlobAndFIFO(t *testing.T) {
 		}
 	}
 }
+
+type stubUserApprovalRequester struct {
+	gotReq UserApprovalRequest
+	res    UserApprovalResult
+	err    error
+}
+
+func (s *stubUserApprovalRequester) RequestUserApproval(_ context.Context, req UserApprovalRequest) (UserApprovalResult, error) {
+	s.gotReq = req
+	return s.res, s.err
+}
+
+func TestRequestApprovalToolVisibilityAndBehavior(t *testing.T) {
+	reg := DefaultRegistry()
+
+	// 1. Visibility in DefinitionsFor: hidden without approval_users, shown with approval_users, respects disallowed_tools.
+	hasTool := func(ag *config.AgentConfig) bool {
+		for _, d := range reg.DefinitionsFor(ag, false, false) {
+			if d.Name == "request_approval" {
+				return true
+			}
+		}
+		return false
+	}
+	if hasTool(&config.AgentConfig{Name: "plain"}) {
+		t.Fatal("request_approval must not be exposed when agent has no approval_users")
+	}
+	if !hasTool(&config.AgentConfig{Name: "ops", ApprovalUsers: []string{"ou_lead"}}) {
+		t.Fatal("request_approval must be exposed when agent configures approval_users")
+	}
+	if hasTool(&config.AgentConfig{Name: "blocked", ApprovalUsers: []string{"ou_lead"}, DisallowedTools: []string{"request_approval"}}) {
+		t.Fatal("request_approval must respect agent disallowed_tools")
+	}
+
+	tool := &RequestApprovalTool{}
+	if tool.Mutating() {
+		t.Fatal("request_approval must not be Mutating()")
+	}
+	sum, det := tool.Summarize(json.RawMessage(`{"title":"Drop table","reason":"Cleanup old data","details":"DROP TABLE logs;"}`))
+	if !strings.Contains(sum, "Drop table") || !strings.Contains(det, "DROP TABLE logs;") {
+		t.Fatalf("unexpected Summarize: sum=%q det=%q", sum, det)
+	}
+
+	// 2. Approved outcome forwards server-configured approval_users (filtering out "*" and duplicates).
+	stub := &stubUserApprovalRequester{res: UserApprovalResult{Approved: true, ApproverID: "ou_lead1"}}
+	ectx := &ExecContext{
+		Agent:                 &config.AgentConfig{Name: "ops", ApprovalUsers: []string{"ou_lead1", "*", "ou_lead2", "ou_lead1"}},
+		UserApprovalRequester: stub,
+	}
+	res, err := tool.Execute(context.Background(), ectx, json.RawMessage(`{"title":"Deploy prod","reason":"Release v2","details":"kubectl apply -f prod.yaml"}`))
+	if err != nil || res.IsError || !strings.Contains(res.Parts[0].Text, "APPROVED by ou_lead1") {
+		t.Fatalf("expected APPROVED result, got res=%+v err=%v", res, err)
+	}
+	if stub.gotReq.AgentName != "ops" || strings.Join(stub.gotReq.ApprovalUsers, ",") != "ou_lead1,ou_lead2" {
+		t.Fatalf("unexpected forwarded request: %+v", stub.gotReq)
+	}
+
+	// 3. Denied outcome returns IsError=true.
+	stub.res = UserApprovalResult{Approved: false, ApproverID: "ou_lead2"}
+	res, err = tool.Execute(context.Background(), ectx, json.RawMessage(`{"title":"Deploy prod","reason":"Release v2"}`))
+	if err != nil || !res.IsError || !strings.Contains(res.Parts[0].Text, "DENIED by ou_lead2") {
+		t.Fatalf("expected DENIED error result, got res=%+v err=%v", res, err)
+	}
+
+	// 4. Timeout returns IsError=true without aborting the turn.
+	stub.res = UserApprovalResult{}
+	stub.err = ErrApprovalTimeout
+	res, err = tool.Execute(context.Background(), ectx, json.RawMessage(`{"title":"Deploy prod","reason":"Release v2"}`))
+	if err != nil || !res.IsError || !strings.Contains(res.Parts[0].Text, "timed out") {
+		t.Fatalf("expected timeout error result, got res=%+v err=%v", res, err)
+	}
+
+	// 5. Context cancellation propagates as fatal turn error.
+	stub.err = context.Canceled
+	if _, err := tool.Execute(context.Background(), ectx, json.RawMessage(`{"title":"Deploy prod","reason":"Release v2"}`)); err != context.Canceled {
+		t.Fatalf("expected context.Canceled propagation, got %v", err)
+	}
+
+	// 6. Fail-closed when RawApprovalUsers resolved to empty or UserApprovalRequester is nil.
+	fcCtx := &ExecContext{
+		Agent:                 &config.AgentConfig{Name: "fc", RawApprovalUsers: []string{"${UNSET}"}},
+		UserApprovalRequester: stub,
+	}
+	if res, err := tool.Execute(context.Background(), fcCtx, json.RawMessage(`{"title":"X","reason":"Y"}`)); err != nil || !res.IsError || !strings.Contains(res.Parts[0].Text, "resolved to empty") {
+		t.Fatalf("expected fail-closed empty approval_users error, got res=%+v err=%v", res, err)
+	}
+	noReqCtx := &ExecContext{Agent: &config.AgentConfig{Name: "ops", ApprovalUsers: []string{"ou_lead1"}}}
+	if res, err := tool.Execute(context.Background(), noReqCtx, json.RawMessage(`{"title":"X","reason":"Y"}`)); err != nil || !res.IsError || !strings.Contains(res.Parts[0].Text, "approval unavailable") {
+		t.Fatalf("expected unavailable error without requester, got res=%+v err=%v", res, err)
+	}
+}

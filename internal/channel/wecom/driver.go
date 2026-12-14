@@ -37,6 +37,8 @@ const (
 	maxInboundTotalBytes = 40 * 1024 * 1024 // 40 MiB aggregate cap per inbound mixed message
 	inMemDedupTTL        = 15 * time.Minute
 	inMemDedupCap        = 4096
+	approvalCacheTTL     = 30 * time.Minute
+	approvalCacheCap     = 2048
 
 	// WeCom template_card text limits (conservative rune caps to prevent API rejections).
 	cardMaxTitleRunes    = 26
@@ -46,6 +48,25 @@ const (
 	cardMaxFieldKeyRunes = 16
 	cardMaxFieldValRunes = 40
 )
+
+type wecomTaskMapping struct {
+	approvalID string
+	createdAt  time.Time
+}
+
+type wecomApprovalRecipient struct {
+	approverID string
+	taskID     string
+}
+
+type wecomApprovalOutcome struct {
+	label     string
+	title     string
+	reason    string
+	requester string
+	operator  string
+	updatedAt time.Time
+}
 
 // Driver implements the WeCom AI Bot WebSocket long-connection channel (`type: wecom`).
 // It connects outbound to wss://openws.work.weixin.qq.com using bot_id + secret (no public URL
@@ -57,12 +78,14 @@ type Driver struct {
 	broker     *channel.ApprovalBroker
 	httpClient *http.Client
 
-	mu       sync.Mutex
-	onMsg    func(context.Context, channel.InboundMessage)
-	logf     func(format string, args ...any)
-	state    *channel.StateStore
-	runCtx   context.Context
-	seenMsgs map[string]time.Time
+	mu               sync.Mutex
+	onMsg            func(context.Context, channel.InboundMessage)
+	logf             func(format string, args ...any)
+	state            *channel.StateStore
+	runCtx           context.Context
+	seenMsgs         map[string]time.Time
+	taskToApproval   map[string]wecomTaskMapping
+	approvalOutcomes map[string]wecomApprovalOutcome
 }
 
 // New creates a new WeCom AI Bot WebSocket Driver.
@@ -71,10 +94,12 @@ func New(cfg *config.ChannelConfig, httpClient *http.Client) *Driver {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	d := &Driver{
-		cfg:        cfg,
-		broker:     channel.NewApprovalBroker(),
-		httpClient: httpClient,
-		seenMsgs:   make(map[string]time.Time),
+		cfg:              cfg,
+		broker:           channel.NewApprovalBroker(),
+		httpClient:       httpClient,
+		seenMsgs:         make(map[string]time.Time),
+		taskToApproval:   make(map[string]wecomTaskMapping),
+		approvalOutcomes: make(map[string]wecomApprovalOutcome),
 	}
 	d.ws = newWSClient(cfg.Name, cfg.EffectiveWeComWSURL(), cfg.BotID, cfg.Secret, httpClient, d.handleCallback)
 	return d
@@ -376,9 +401,37 @@ func (d *Driver) processEventCallback(ctx context.Context, reqID string, rawBody
 			d.log("[channel:%s] wecom template_card_event invalid decision %q: %v", d.cfg.Name, eventKey, err)
 			return
 		}
-		pending, err := d.broker.Resolve(taskID, dec, operator, d.cfg, true)
+		approvalID := d.resolveTaskApprovalID(taskID)
+		pending, err := d.broker.Resolve(approvalID, dec, operator, d.cfg, true)
 		if err != nil {
+			if errors.Is(err, channel.ErrApprovalNotFound) && reqID != "" {
+				if outcome, ok := d.getApprovalOutcome(approvalID); ok {
+					updatedCard := buildUserApprovalResultCard(taskID, outcome.label, outcome.title, outcome.reason, outcome.requester, outcome.operator)
+					if uerr := d.ws.RespondUpdateCard(ctx, reqID, updatedCard); uerr != nil {
+						d.log("[channel:%s] wecom update stale approval card failed (task=%s): %v", d.cfg.Name, taskID, uerr)
+					}
+					return
+				}
+			}
 			d.log("[channel:%s] wecom approval resolve failed (task=%s, operator=%s): %v", d.cfg.Name, taskID, operator, err)
+			return
+		}
+
+		if pending.Kind == channel.ApprovalKindAgent {
+			label := dec.UserApprovalLabel()
+			d.putApprovalOutcome(approvalID, wecomApprovalOutcome{
+				label:     label,
+				title:     pending.Title,
+				reason:    pending.Reason,
+				requester: pending.RequesterID,
+				operator:  operator,
+			})
+			if reqID != "" {
+				updatedCard := buildUserApprovalResultCard(taskID, label, pending.Title, pending.Reason, pending.RequesterID, operator)
+				if err := d.ws.RespondUpdateCard(ctx, reqID, updatedCard); err != nil {
+					d.log("[channel:%s] wecom update user approval card failed (task=%s): %v", d.cfg.Name, taskID, err)
+				}
+			}
 			return
 		}
 
@@ -839,6 +892,262 @@ func (r *wecomStreamResponder) Approver(sessionKey, requesterID string, isGroup 
 			}
 		},
 	}
+}
+
+// UserApprovalRequester implements channel.UserApprovalCapableResponder so agents with
+// approval_users can send separate proactive DM template_card prompts to each approver.
+func (r *wecomStreamResponder) UserApprovalRequester(sessionKey, requesterID string, isGroup bool) tools.UserApprovalRequester {
+	return &wecomUserApprovalRequester{
+		driver:      r.driver,
+		sessionKey:  sessionKey,
+		requesterID: requesterID,
+		isGroup:     isGroup,
+	}
+}
+
+type wecomUserApprovalRequester struct {
+	driver      *Driver
+	sessionKey  string
+	requesterID string
+	isGroup     bool
+}
+
+func (u *wecomUserApprovalRequester) RequestUserApproval(ctx context.Context, req tools.UserApprovalRequest) (tools.UserApprovalResult, error) {
+	d := u.driver
+	p := d.broker.RegisterUserApproval("", u.sessionKey, u.requesterID, u.isGroup, req)
+	if len(p.AllowedApprovers) == 0 {
+		d.broker.Cancel(p.ID)
+		return tools.UserApprovalResult{}, errors.New("no valid approval_users configured")
+	}
+
+	var (
+		recipients []wecomApprovalRecipient
+		sendErrs   []string
+	)
+	for i, approverID := range p.AllowedApprovers {
+		if _, alreadyDone := d.getApprovalOutcome(p.ID); alreadyDone {
+			break
+		}
+		taskID := fmt.Sprintf("%s_%d", p.ID, i)
+		d.putTaskMapping(taskID, p.ID)
+		card := buildUserApprovalPromptCard(taskID, p)
+		if err := d.ws.SendProactive(ctx, approverID, false, map[string]any{
+			"msgtype":       "template_card",
+			"template_card": card,
+		}); err != nil {
+			d.deleteTaskMapping(taskID)
+			d.log("[channel:%s] wecom send approval card to %s failed: %v", d.cfg.Name, approverID, err)
+			sendErrs = append(sendErrs, fmt.Sprintf("%s: %v", approverID, err))
+			continue
+		}
+		recipients = append(recipients, wecomApprovalRecipient{approverID: approverID, taskID: taskID})
+	}
+	if len(recipients) == 0 {
+		d.broker.Cancel(p.ID)
+		return tools.UserApprovalResult{}, fmt.Errorf("failed to deliver approval card to any approval_users (%s)", strings.Join(sendErrs, "; "))
+	}
+
+	decision, operatorID, err := d.broker.Wait(ctx, p, d.cfg.EffectiveApprovalTimeout())
+	if err != nil {
+		label := "🚫 已取消"
+		suffix := "_cancel"
+		if errors.Is(err, channel.ErrApprovalTimeout) {
+			label = "⏰ 已超时"
+			suffix = "_timeout"
+		}
+		d.putApprovalOutcome(p.ID, wecomApprovalOutcome{
+			label:     label,
+			title:     p.Title,
+			reason:    p.Reason,
+			requester: p.RequesterID,
+			operator:  "系统",
+		})
+		cbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		for _, rec := range recipients {
+			notice := buildUserApprovalResultCard(rec.taskID+suffix, label, p.Title, p.Reason, p.RequesterID, "系统")
+			if serr := d.ws.SendProactive(cbCtx, rec.approverID, false, map[string]any{
+				"msgtype":       "template_card",
+				"template_card": notice,
+			}); serr != nil {
+				d.log("[channel:%s] wecom user approval %s notice to %s failed: %v", d.cfg.Name, suffix, rec.approverID, serr)
+			}
+		}
+		cancel()
+		if errors.Is(err, channel.ErrApprovalTimeout) {
+			return tools.UserApprovalResult{Approved: false, Reason: "timed out"}, tools.ErrApprovalTimeout
+		}
+		return tools.UserApprovalResult{}, err
+	}
+
+	label := decision.UserApprovalLabel()
+	cbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	for _, rec := range recipients {
+		if rec.approverID == operatorID {
+			continue
+		}
+		notice := buildUserApprovalResultCard(rec.taskID+"_done", label, p.Title, p.Reason, p.RequesterID, operatorID)
+		if serr := d.ws.SendProactive(cbCtx, rec.approverID, false, map[string]any{
+			"msgtype":       "template_card",
+			"template_card": notice,
+		}); serr != nil {
+			d.log("[channel:%s] wecom sibling user approval notice to %s failed: %v", d.cfg.Name, rec.approverID, serr)
+		}
+	}
+	cancel()
+
+	return tools.UserApprovalResult{
+		Approved:   decision == channel.DecisionOnce || decision == channel.DecisionSession,
+		ApproverID: operatorID,
+	}, nil
+}
+
+func (d *Driver) putTaskMapping(taskID, approvalID string) {
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.taskToApproval) >= approvalCacheCap {
+		cutoff := now.Add(-approvalCacheTTL)
+		for k, v := range d.taskToApproval {
+			if v.createdAt.Before(cutoff) {
+				delete(d.taskToApproval, k)
+			}
+		}
+		if len(d.taskToApproval) >= approvalCacheCap {
+			var oldestKey string
+			var oldestTS time.Time
+			for k, v := range d.taskToApproval {
+				if oldestKey == "" || v.createdAt.Before(oldestTS) {
+					oldestKey = k
+					oldestTS = v.createdAt
+				}
+			}
+			if oldestKey != "" {
+				delete(d.taskToApproval, oldestKey)
+			}
+		}
+	}
+	d.taskToApproval[taskID] = wecomTaskMapping{approvalID: approvalID, createdAt: now}
+}
+
+func (d *Driver) deleteTaskMapping(taskID string) {
+	d.mu.Lock()
+	delete(d.taskToApproval, taskID)
+	d.mu.Unlock()
+}
+
+func (d *Driver) resolveTaskApprovalID(taskID string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if m, ok := d.taskToApproval[taskID]; ok && m.approvalID != "" {
+		return m.approvalID
+	}
+	return taskID
+}
+
+func (d *Driver) putApprovalOutcome(approvalID string, outcome wecomApprovalOutcome) {
+	now := time.Now()
+	outcome.updatedAt = now
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.approvalOutcomes) >= approvalCacheCap {
+		cutoff := now.Add(-approvalCacheTTL)
+		for k, v := range d.approvalOutcomes {
+			if v.updatedAt.Before(cutoff) {
+				delete(d.approvalOutcomes, k)
+			}
+		}
+		if len(d.approvalOutcomes) >= approvalCacheCap {
+			var oldestKey string
+			var oldestTS time.Time
+			for k, v := range d.approvalOutcomes {
+				if oldestKey == "" || v.updatedAt.Before(oldestTS) {
+					oldestKey = k
+					oldestTS = v.updatedAt
+				}
+			}
+			if oldestKey != "" {
+				delete(d.approvalOutcomes, oldestKey)
+			}
+		}
+	}
+	d.approvalOutcomes[approvalID] = outcome
+}
+
+func (d *Driver) getApprovalOutcome(approvalID string) (wecomApprovalOutcome, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	o, ok := d.approvalOutcomes[approvalID]
+	if !ok || time.Since(o.updatedAt) >= approvalCacheTTL {
+		return wecomApprovalOutcome{}, false
+	}
+	return o, true
+}
+
+func buildUserApprovalPromptCard(taskID string, p *channel.PendingApproval) map[string]any {
+	mainTitle := map[string]string{
+		"title": clampRunes("敏感操作审批", cardMaxTitleRunes),
+	}
+	if title := singleLineText(p.Title); title != "" {
+		mainTitle["desc"] = clampRunes(title, cardMaxDescRunes)
+	}
+	card := map[string]any{
+		"card_type":  "button_interaction",
+		"task_id":    taskID,
+		"main_title": mainTitle,
+		"button_list": []any{
+			map[string]any{"text": "批准", "style": 1, "key": string(channel.DecisionOnce)},
+			map[string]any{"text": "拒绝", "style": 3, "key": string(channel.DecisionDeny)},
+		},
+	}
+	if reason := singleLineText(p.Reason); reason != "" {
+		card["sub_title_text"] = clampRunes(reason, cardMaxSubTitleRunes)
+	}
+	var fields []map[string]string
+	if req := singleLineText(p.RequesterID); req != "" {
+		fields = append(fields, map[string]string{"keyname": "发起人", "value": clampRunes(req, cardMaxFieldValRunes)})
+	}
+	if ag := singleLineText(p.AgentName); ag != "" {
+		fields = append(fields, map[string]string{"keyname": "Agent", "value": clampRunes(ag, cardMaxFieldValRunes)})
+	}
+	if len(fields) > 0 {
+		card["horizontal_content_list"] = fields
+	}
+	if detail := strings.TrimSpace(p.Details); detail != "" {
+		card["quote_area"] = map[string]any{
+			"type":       0,
+			"title":      "操作详情",
+			"quote_text": clampRunes(detail, cardMaxQuoteRunes),
+		}
+	}
+	return card
+}
+
+func buildUserApprovalResultCard(taskID, label, title, reason, requester, operator string) map[string]any {
+	mainTitle := map[string]string{
+		"title": clampRunes("敏感操作审批 — "+label, cardMaxTitleRunes),
+	}
+	if t := singleLineText(title); t != "" {
+		mainTitle["desc"] = clampRunes(t, cardMaxDescRunes)
+	}
+	card := map[string]any{
+		"card_type":  "text_notice",
+		"task_id":    taskID,
+		"main_title": mainTitle,
+	}
+	if r := singleLineText(reason); r != "" {
+		card["sub_title_text"] = clampRunes(r, cardMaxSubTitleRunes)
+	}
+	var fields []map[string]string
+	if req := singleLineText(requester); req != "" {
+		fields = append(fields, map[string]string{"keyname": "发起人", "value": clampRunes(req, cardMaxFieldValRunes)})
+	}
+	if op := singleLineText(operator); op != "" {
+		fields = append(fields, map[string]string{"keyname": "审批人", "value": clampRunes(op, cardMaxFieldValRunes)})
+	}
+	if len(fields) > 0 {
+		card["horizontal_content_list"] = fields
+	}
+	return card
 }
 
 func buildApprovalPromptCard(p *channel.PendingApproval) map[string]any {

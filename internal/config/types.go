@@ -463,20 +463,29 @@ func (m *ModelConfig) EffectiveThinking(override *ThinkingConfig) ThinkingConfig
 
 // AgentConfig represents a resolved ./agents/<name>.md file.
 type AgentConfig struct {
-	Name            string
-	SourcePath      string
-	Description     string
-	Default         bool
-	Model           string
-	Thinking        *ThinkingConfig
-	Tools           []string
-	DisallowedTools []string
-	Skills          []string
-	MCPServers      []string
-	Subagents       []string
-	MaxTurns        int
-	Temperature     *float64
-	SystemPrompt    string
+	Name             string
+	SourcePath       string
+	Description      string
+	Default          bool
+	Model            string
+	Thinking         *ThinkingConfig
+	Tools            []string
+	DisallowedTools  []string
+	Skills           []string
+	MCPServers       []string
+	Subagents        []string
+	ApprovalUsers    []string // optional approver user IDs; exposes request_approval when configured
+	RawApprovalUsers []string
+	MissingEnvVars   []string
+	MaxTurns         int
+	Temperature      *float64
+	SystemPrompt     string
+}
+
+// HasApprovalUsers reports whether this agent configured approval_users in front matter
+// (including fail-closed entries that resolved to empty).
+func (a *AgentConfig) HasApprovalUsers() bool {
+	return a != nil && (len(a.ApprovalUsers) > 0 || len(a.RawApprovalUsers) > 0)
 }
 
 // EffectiveMaxTurns returns MaxTurns or the default of 50.
@@ -1543,15 +1552,16 @@ func (r *Registry) ResolveModel(agent *AgentConfig) (*ModelConfig, error) {
 }
 
 var builtinToolNames = map[string]bool{
-	"*":              true,
-	"read_file":      true,
-	"write_file":     true,
-	"edit_file":      true,
-	"glob":           true,
-	"grep":           true,
-	"bash":           true,
-	"load_skill":     true,
-	"delegate_agent": true,
+	"*":                true,
+	"read_file":        true,
+	"write_file":       true,
+	"edit_file":        true,
+	"glob":             true,
+	"grep":             true,
+	"bash":             true,
+	"load_skill":       true,
+	"delegate_agent":   true,
+	"request_approval": true,
 }
 
 // Validate runs cross-reference and configuration integrity checks and returns all diagnostics.
@@ -1784,6 +1794,33 @@ func (r *Registry) Validate() []Diagnostic {
 					Message:  fmt.Sprintf("agent %q references unknown mcp_server %q", name, srv),
 				})
 			}
+		}
+		if len(ag.RawApprovalUsers) > 0 && len(ag.ApprovalUsers) == 0 {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     ag.SourcePath,
+				Message:  fmt.Sprintf("agent %q approval_users resolved to empty (check ./.env or OS env; request_approval will fail closed)", name),
+			})
+		} else if slices.Contains(ag.ApprovalUsers, "*") {
+			diags = append(diags, Diagnostic{
+				Severity: "error",
+				File:     ag.SourcePath,
+				Message:  fmt.Sprintf("agent %q approval_users must contain explicit user IDs, not \"*\"", name),
+			})
+		}
+		if ag.HasApprovalUsers() && !ag.AllowsTool("request_approval") {
+			diags = append(diags, Diagnostic{
+				Severity: "warning",
+				File:     ag.SourcePath,
+				Message:  fmt.Sprintf("agent %q configures approval_users, but tool \"request_approval\" is not allowed by tools/disallowed_tools", name),
+			})
+		}
+		for _, envVar := range ag.MissingEnvVars {
+			diags = append(diags, Diagnostic{
+				Severity: "warning",
+				File:     ag.SourcePath,
+				Message:  fmt.Sprintf("agent %q references unset environment variable ${%s}", name, envVar),
+			})
 		}
 	}
 	if len(defaultAgents) > 1 {

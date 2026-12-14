@@ -633,20 +633,25 @@ func (rt *Runtime) handleMessageTracked(ctx context.Context, msg InboundMessage)
 			approver = a
 		}
 	}
+	var userApprovalRequester tools.UserApprovalRequester
+	if uap, ok := resp.(UserApprovalCapableResponder); ok {
+		userApprovalRequester = uap.UserApprovalRequester(lockKey, msg.SenderID, msg.IsGroup)
+	}
 
 	res, turnErr := rt.runner.RunTurn(turnCtx, agent.TurnRequest{
-		Session:          sess,
-		UserContext:      uctx,
-		Agent:            ag,
-		Model:            model,
-		ThinkingOverride: thinkingOverride,
-		UserParts:        userParts,
-		ExtraTools:       extraTools,
-		ChannelContext:   chContext,
-		Observer:         resp,
-		Approver:         approver,
-		ApprovalMode:     approvalMode,
-		Isolation:        iso,
+		Session:               sess,
+		UserContext:           uctx,
+		Agent:                 ag,
+		Model:                 model,
+		ThinkingOverride:      thinkingOverride,
+		UserParts:             userParts,
+		ExtraTools:            extraTools,
+		ChannelContext:        chContext,
+		Observer:              resp,
+		Approver:              approver,
+		UserApprovalRequester: userApprovalRequester,
+		ApprovalMode:          approvalMode,
+		Isolation:             iso,
 	})
 
 	finalText := ""

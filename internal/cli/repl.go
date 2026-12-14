@@ -38,10 +38,11 @@ type replState struct {
 	sess             *session.Session
 	ag               *config.AgentConfig
 	model            *config.ModelConfig
-	thinkingOverride *config.ThinkingConfig
-	approvalMode     tools.ApprovalMode
-	approver         tools.Approver
-	renderer         *ui.TerminalRenderer
+	thinkingOverride      *config.ThinkingConfig
+	approvalMode          tools.ApprovalMode
+	approver              tools.Approver
+	userApprovalRequester tools.UserApprovalRequester
+	renderer              *ui.TerminalRenderer
 	pendingImages    []llm.ContentPart
 	usage            llm.Usage
 }
@@ -133,26 +134,32 @@ func (a *App) cmdChat(ctx context.Context, base commonFlags, args []string) erro
 	defer mcpMgr.Close()
 
 	var approver tools.Approver = tools.StaticApprover{Allow: false}
-	if approvalMode == tools.ApprovalAsk && a.isStdinTTY() {
-		approver = ui.NewTerminalApprover(a.Stdin, a.Stdout)
+	var interactivePrompt tools.Approver
+	if a.isStdinTTY() {
+		termApprover := ui.NewTerminalApprover(a.Stdin, a.Stdout)
+		interactivePrompt = termApprover
+		if approvalMode == tools.ApprovalAsk {
+			approver = termApprover
+		}
 	}
 
 	st := &replState{
-		app:              a,
-		rootDir:          reg.RootDir,
-		reg:              reg,
-		store:            store,
-		uctx:             uctx,
-		isolation:        iso,
-		mcpMgr:           mcpMgr,
-		sess:             sess,
-		ag:               ag,
-		model:            model,
-		thinkingOverride: thinkingOverride,
-		approvalMode:     approvalMode,
-		approver:         approver,
-		renderer:         ui.NewTerminalRenderer(a.Stdout, a.Stdout, true),
-		usage:            sess.Usage,
+		app:                   a,
+		rootDir:               reg.RootDir,
+		reg:                   reg,
+		store:                 store,
+		uctx:                  uctx,
+		isolation:             iso,
+		mcpMgr:                mcpMgr,
+		sess:                  sess,
+		ag:                    ag,
+		model:                 model,
+		thinkingOverride:      thinkingOverride,
+		approvalMode:          approvalMode,
+		approver:              approver,
+		userApprovalRequester: &cliUserApprovalRequester{currentUser: uctx.User, prompt: interactivePrompt},
+		renderer:              ui.NewTerminalRenderer(a.Stdout, a.Stdout, true),
+		usage:                 sess.Usage,
 	}
 
 	if !noTUI && interactive {
@@ -662,15 +669,16 @@ func (st *replState) executeTurn(ctx context.Context, text string, extraImages [
 	}()
 
 	runner := &agent.Runner{
-		Registry:     st.reg,
-		Store:        st.store,
-		Tools:        tools.DefaultRegistry(),
-		HTTPClient:   st.app.HTTPClient,
-		Approver:     st.approver,
-		ApprovalMode: st.approvalMode,
-		Observer:     st.renderer,
-		Isolation:    st.isolation,
-		MCPManager:   st.mcpMgr,
+		Registry:              st.reg,
+		Store:                 st.store,
+		Tools:                 tools.DefaultRegistry(),
+		HTTPClient:            st.app.HTTPClient,
+		Approver:              st.approver,
+		UserApprovalRequester: st.userApprovalRequester,
+		ApprovalMode:          st.approvalMode,
+		Observer:              st.renderer,
+		Isolation:             st.isolation,
+		MCPManager:            st.mcpMgr,
 	}
 
 	res, err := runner.RunTurn(turnCtx, agent.TurnRequest{
@@ -723,6 +731,46 @@ func splitPathAndPrompt(s string) (path, prompt string, hasPrompt bool) {
 	}
 	p, rest, ok := strings.Cut(s, " ")
 	return p, strings.TrimSpace(rest), ok && strings.TrimSpace(rest) != ""
+}
+
+// cliUserApprovalRequester supports local one-shot approval prompts in CLI/TUI when
+// the active local user is explicitly listed in the agent's approval_users; otherwise it
+// fails closed so remote approvers are never bypassed locally.
+type cliUserApprovalRequester struct {
+	currentUser string
+	prompt      tools.Approver
+}
+
+func (r *cliUserApprovalRequester) RequestUserApproval(ctx context.Context, req tools.UserApprovalRequest) (tools.UserApprovalResult, error) {
+	if !slices.Contains(req.ApprovalUsers, r.currentUser) {
+		return tools.UserApprovalResult{}, fmt.Errorf("local CLI user %q is not in agent approval_users (%s); run via `weft serve` to send approval cards to remote approvers", r.currentUser, strings.Join(req.ApprovalUsers, ", "))
+	}
+	if r.prompt == nil {
+		return tools.UserApprovalResult{}, errors.New("interactive terminal is required for local approval_users confirmation")
+	}
+	var detail strings.Builder
+	if strings.TrimSpace(req.Reason) != "" {
+		detail.WriteString("Reason: " + strings.TrimSpace(req.Reason))
+	}
+	if strings.TrimSpace(req.Details) != "" {
+		if detail.Len() > 0 {
+			detail.WriteString("\n\n")
+		}
+		detail.WriteString(strings.TrimSpace(req.Details))
+	}
+	ok, err := r.prompt.Approve(ctx, tools.ApprovalRequest{
+		ToolName: "request_approval",
+		Summary:  req.Title,
+		Detail:   detail.String(),
+		OneShot:  true,
+	})
+	if err != nil {
+		return tools.UserApprovalResult{}, err
+	}
+	return tools.UserApprovalResult{
+		Approved:   ok,
+		ApproverID: r.currentUser,
+	}, nil
 }
 
 // chatTUIController adapts replState to the shared full-screen Bubble Tea TUI.
@@ -1453,15 +1501,16 @@ func (c *chatTUIController) RunTurn(ctx context.Context, text string, obs agent.
 		UserParts:        parts,
 	}
 	runner := &agent.Runner{
-		Registry:     c.st.reg,
-		Store:        c.st.store,
-		Tools:        tools.DefaultRegistry(),
-		HTTPClient:   c.st.app.HTTPClient,
-		Approver:     approver,
-		ApprovalMode: c.st.approvalMode,
-		Observer:     obs,
-		Isolation:    c.st.isolation,
-		MCPManager:   c.st.mcpMgr,
+		Registry:              c.st.reg,
+		Store:                 c.st.store,
+		Tools:                 tools.DefaultRegistry(),
+		HTTPClient:            c.st.app.HTTPClient,
+		Approver:              approver,
+		UserApprovalRequester: &cliUserApprovalRequester{currentUser: c.st.uctx.User, prompt: approver},
+		ApprovalMode:          c.st.approvalMode,
+		Observer:              obs,
+		Isolation:             c.st.isolation,
+		MCPManager:            c.st.mcpMgr,
 	}
 	c.st.mu.Unlock()
 

@@ -44,33 +44,35 @@ type ProviderFactory func(model *config.ModelConfig) (llm.Provider, error)
 
 // Runner orchestrates multi-turn LLM calls, tool execution, session persistence, and subagents.
 type Runner struct {
-	Registry        *config.Registry
-	Store           *session.Store
-	Tools           *tools.Registry
-	HTTPClient      *http.Client
-	ProviderFactory ProviderFactory
-	Approver        tools.Approver
-	ApprovalMode    tools.ApprovalMode
-	Observer        Observer
-	PathPolicy      func(op, absPath string) error
-	Isolation       *sandbox.UserIsolation
-	MCPManager      *mcp.Manager
+	Registry              *config.Registry
+	Store                 *session.Store
+	Tools                 *tools.Registry
+	HTTPClient            *http.Client
+	ProviderFactory       ProviderFactory
+	Approver              tools.Approver
+	UserApprovalRequester tools.UserApprovalRequester
+	ApprovalMode          tools.ApprovalMode
+	Observer              Observer
+	PathPolicy            func(op, absPath string) error
+	Isolation             *sandbox.UserIsolation
+	MCPManager            *mcp.Manager
 }
 
 // TurnRequest specifies all inputs for a single user turn.
 type TurnRequest struct {
-	Session          *session.Session
-	UserContext      *session.UserContext
-	Agent            *config.AgentConfig
-	Model            *config.ModelConfig
-	ThinkingOverride *config.ThinkingConfig
-	UserParts        []llm.ContentPart
-	ExtraTools       []tools.Tool           // Optional per-turn channel-provided tools
-	ChannelContext   string                 // Optional stable <channel_context> section for system prompt
-	Observer         Observer               // Optional per-turn observer override (defaults to Runner.Observer)
-	Approver         tools.Approver         // Optional per-turn approver override (defaults to Runner.Approver)
-	ApprovalMode     tools.ApprovalMode     // Optional per-turn approval mode override (defaults to Runner.ApprovalMode)
-	Isolation        *sandbox.UserIsolation // Optional per-turn user isolation (defaults to Runner.Isolation)
+	Session               *session.Session
+	UserContext           *session.UserContext
+	Agent                 *config.AgentConfig
+	Model                 *config.ModelConfig
+	ThinkingOverride      *config.ThinkingConfig
+	UserParts             []llm.ContentPart
+	ExtraTools            []tools.Tool                // Optional per-turn channel-provided tools
+	ChannelContext        string                      // Optional stable <channel_context> section for system prompt
+	Observer              Observer                    // Optional per-turn observer override (defaults to Runner.Observer)
+	Approver              tools.Approver              // Optional per-turn approver override (defaults to Runner.Approver)
+	UserApprovalRequester tools.UserApprovalRequester // Optional per-turn agent approval_users requester (defaults to Runner.UserApprovalRequester)
+	ApprovalMode          tools.ApprovalMode          // Optional per-turn approval mode override (defaults to Runner.ApprovalMode)
+	Isolation             *sandbox.UserIsolation      // Optional per-turn user isolation (defaults to Runner.Isolation)
 }
 
 // TurnResult summarizes the completed user turn.
@@ -218,51 +220,57 @@ func (r *Runner) RunTurn(ctx context.Context, req TurnRequest) (*TurnResult, err
 	if approver == nil {
 		approver = r.Approver
 	}
+	userApprovalReq := req.UserApprovalRequester
+	if userApprovalReq == nil {
+		userApprovalReq = r.UserApprovalRequester
+	}
 	approvalMode := req.ApprovalMode
 	if approvalMode == "" {
 		approvalMode = r.ApprovalMode
 	}
 	return r.runLoop(ctx, loopParams{
-		user:             req.UserContext.User,
-		sessionID:        req.Session.Meta.ID,
-		workDir:          req.UserContext.WorkDir,
-		agent:            req.Agent,
-		model:            req.Model,
-		provider:         provider,
-		thinkingOverride: req.ThinkingOverride,
-		sess:             req.Session,
-		isolation:        iso,
-		sbFS:             preflightFS,
-		userEnv:          userEnv,
-		extraTools:       req.ExtraTools,
-		channelContext:   req.ChannelContext,
-		approver:         approver,
-		approvalMode:     approvalMode,
-		depth:            0,
-		observer:         obs,
+		user:                  req.UserContext.User,
+		sessionID:             req.Session.Meta.ID,
+		workDir:               req.UserContext.WorkDir,
+		agent:                 req.Agent,
+		model:                 req.Model,
+		provider:              provider,
+		thinkingOverride:      req.ThinkingOverride,
+		sess:                  req.Session,
+		isolation:             iso,
+		sbFS:                  preflightFS,
+		userEnv:               userEnv,
+		extraTools:            req.ExtraTools,
+		channelContext:        req.ChannelContext,
+		approver:              approver,
+		userApprovalRequester: userApprovalReq,
+		approvalMode:          approvalMode,
+		depth:                 0,
+		observer:              obs,
 	})
 }
 
 type loopParams struct {
-	user                 string
-	sessionID            string
-	workDir              string
-	agent                *config.AgentConfig
-	model                *config.ModelConfig
-	provider             llm.Provider // optional prebuilt provider
-	thinkingOverride     *config.ThinkingConfig
-	systemPromptOverride string
-	channelContext       string
-	extraTools           []tools.Tool
-	sess                 *session.Session // nil for isolated in-memory loops
-	messages             []llm.Message    // used when sess == nil
-	isolation            *sandbox.UserIsolation
-	sbFS                 *sandbox.FS // optional preflighted sandbox FS owned by caller
-	userEnv              map[string]string
-	approver             tools.Approver
-	approvalMode         tools.ApprovalMode
-	depth                int
-	observer             Observer
+	user                  string
+	sessionID             string
+	workDir               string
+	agent                 *config.AgentConfig
+	model                 *config.ModelConfig
+	provider              llm.Provider // optional prebuilt provider
+	thinkingOverride      *config.ThinkingConfig
+	systemPromptOverride  string
+	channelContext        string
+	extraTools            []tools.Tool
+	sess                  *session.Session // nil for isolated in-memory loops
+	messages              []llm.Message    // used when sess == nil
+	isolation             *sandbox.UserIsolation
+	sbFS                  *sandbox.FS // optional preflighted sandbox FS owned by caller
+	userEnv               map[string]string
+	approver              tools.Approver
+	userApprovalRequester tools.UserApprovalRequester
+	approvalMode          tools.ApprovalMode
+	depth                 int
+	observer              Observer
 }
 
 func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error) {
@@ -402,22 +410,27 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 	if turnApprover == nil {
 		turnApprover = r.Approver
 	}
+	turnUserApprovalReq := p.userApprovalRequester
+	if turnUserApprovalReq == nil {
+		turnUserApprovalReq = r.UserApprovalRequester
+	}
 	turnApprovalMode := p.approvalMode
 	if turnApprovalMode == "" {
 		turnApprovalMode = r.ApprovalMode
 	}
 
 	subRunner := &subagentAdapter{
-		runner:       r,
-		user:         p.user,
-		sessionID:    p.sessionID,
-		workDir:      p.workDir,
-		isolation:    p.isolation,
-		userEnv:      p.userEnv,
-		approver:     turnApprover,
-		approvalMode: turnApprovalMode,
-		observer:     p.observer,
-		confined:     sbFS != nil,
+		runner:                r,
+		user:                  p.user,
+		sessionID:             p.sessionID,
+		workDir:               p.workDir,
+		isolation:             p.isolation,
+		userEnv:               p.userEnv,
+		approver:              turnApprover,
+		userApprovalRequester: turnUserApprovalReq,
+		approvalMode:          turnApprovalMode,
+		observer:              p.observer,
+		confined:              sbFS != nil,
 		onUsage: func(u llm.Usage) {
 			if !hasUsage(u) {
 				return
@@ -502,19 +515,20 @@ func (r *Runner) runLoop(ctx context.Context, p loopParams) (*TurnResult, error)
 
 		// Execute tool calls sequentially so mutating operations & approval prompts stay deterministic.
 		ectx := &tools.ExecContext{
-			User:           p.user,
-			WorkDir:        p.workDir,
-			Model:          p.model,
-			Agent:          p.agent,
-			Skills:         skillMap,
-			Subagents:      subMap,
-			Approver:       turnApprover,
-			PathPolicy:     r.PathPolicy,
-			Sandbox:        sbFS,
-			Isolation:      bashIso,
-			UserEnv:        p.userEnv,
-			SubagentRunner: subRunner,
-			Depth:          p.depth,
+			User:                  p.user,
+			WorkDir:               p.workDir,
+			Model:                 p.model,
+			Agent:                 p.agent,
+			Skills:                skillMap,
+			Subagents:             subMap,
+			Approver:              turnApprover,
+			UserApprovalRequester: turnUserApprovalReq,
+			PathPolicy:            r.PathPolicy,
+			Sandbox:               sbFS,
+			Isolation:             bashIso,
+			UserEnv:               p.userEnv,
+			SubagentRunner:        subRunner,
+			Depth:                 p.depth,
 		}
 
 		resultParts := make([]llm.ContentPart, 0, len(toolCalls))
@@ -748,17 +762,18 @@ func (r *Runner) observer() Observer {
 }
 
 type subagentAdapter struct {
-	runner       *Runner
-	user         string
-	sessionID    string
-	workDir      string
-	isolation    *sandbox.UserIsolation
-	userEnv      map[string]string
-	approver     tools.Approver
-	approvalMode tools.ApprovalMode
-	observer     Observer
-	confined     bool
-	onUsage      func(llm.Usage)
+	runner                *Runner
+	user                  string
+	sessionID             string
+	workDir               string
+	isolation             *sandbox.UserIsolation
+	userEnv               map[string]string
+	approver              tools.Approver
+	userApprovalRequester tools.UserApprovalRequester
+	approvalMode          tools.ApprovalMode
+	observer              Observer
+	confined              bool
+	onUsage               func(llm.Usage)
 }
 
 func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task string, depth int) (string, error) {
@@ -790,18 +805,19 @@ func (a *subagentAdapter) RunSubagent(ctx context.Context, targetAgent, task str
 	}
 	obs.OnSubagentStart(targetAgent, task, depth)
 	res, err := a.runner.runLoop(ctx, loopParams{
-		user:         a.user,
-		sessionID:    a.sessionID,
-		workDir:      a.workDir,
-		agent:        ag,
-		model:        model,
-		messages:     []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart(task)}}},
-		isolation:    iso,
-		userEnv:      a.userEnv,
-		approver:     a.approver,
-		approvalMode: a.approvalMode,
-		depth:        depth,
-		observer:     NopObserver{},
+		user:                  a.user,
+		sessionID:             a.sessionID,
+		workDir:               a.workDir,
+		agent:                 ag,
+		model:                 model,
+		messages:              []llm.Message{{Role: llm.RoleUser, Parts: []llm.ContentPart{llm.TextPart(task)}}},
+		isolation:             iso,
+		userEnv:               a.userEnv,
+		approver:              a.approver,
+		userApprovalRequester: a.userApprovalRequester,
+		approvalMode:          a.approvalMode,
+		depth:                 depth,
+		observer:              NopObserver{},
 	})
 	if res != nil && a.onUsage != nil && hasUsage(res.Usage) {
 		a.onUsage(res.Usage)

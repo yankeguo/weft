@@ -297,6 +297,38 @@ func TestChatAuditUXShiftEnterPasteApprovalSafetyAndLightTheme(t *testing.T) {
 		t.Fatalf("expected 'y' to send approval decision")
 	}
 
+	// 3b. OneShot approval card (request_approval) ignores both bare Enter and 'a', hides Always allow, and accepts 'y'.
+	oneShotReply := make(chan approvalDecision, 1)
+	m.pendingApproval = &approvalRequestMsg{
+		req: tools.ApprovalRequest{
+			ToolName: "request_approval",
+			Summary:  "Delete production DB",
+			Detail:   "Reason: cleanup",
+			OneShot:  true,
+		},
+		reply: oneShotReply,
+	}
+	cardView := m.renderApprovalCard(80)
+	if strings.Contains(cardView, "Always allow") {
+		t.Fatalf("OneShot approval card must not render Always allow:\n%s", cardView)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	select {
+	case dec := <-oneShotReply:
+		t.Fatalf("OneShot approval card must ignore Enter and 'a', got %v", dec)
+	default:
+	}
+	m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	select {
+	case dec := <-oneShotReply:
+		if dec != decisionAllowOnce {
+			t.Fatalf("expected decisionAllowOnce on 'y' for OneShot, got %v", dec)
+		}
+	default:
+		t.Fatalf("expected 'y' to resolve OneShot approval card")
+	}
+
 	// 4. Light-mode BackgroundColorMsg switches theme cleanly.
 	m.Update(tea.BackgroundColorMsg{Color: lipgloss.Color("#FFFFFF")})
 	if m.theme.IsDark {

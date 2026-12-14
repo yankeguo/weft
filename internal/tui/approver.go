@@ -40,12 +40,14 @@ func NewChannelApprover(program *tea.Program) *ChannelApprover {
 }
 
 func (a *ChannelApprover) Approve(ctx context.Context, req tools.ApprovalRequest) (bool, error) {
-	a.mu.Lock()
-	if a.alwaysAllowed[req.ToolName] {
+	if !req.OneShot {
+		a.mu.Lock()
+		if a.alwaysAllowed[req.ToolName] {
+			a.mu.Unlock()
+			return true, nil
+		}
 		a.mu.Unlock()
-		return true, nil
 	}
-	a.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -64,9 +66,11 @@ func (a *ChannelApprover) Approve(ctx context.Context, req tools.ApprovalRequest
 	case dec := <-replyCh:
 		switch dec {
 		case decisionAllowAlways:
-			a.mu.Lock()
-			a.alwaysAllowed[req.ToolName] = true
-			a.mu.Unlock()
+			if !req.OneShot {
+				a.mu.Lock()
+				a.alwaysAllowed[req.ToolName] = true
+				a.mu.Unlock()
+			}
 			return true, nil
 		case decisionAllowOnce:
 			return true, nil

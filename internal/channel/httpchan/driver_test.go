@@ -961,3 +961,151 @@ func TestHTTPChannelFilesSafetyNoMkdirOnGETAndSizeCaps(t *testing.T) {
 		t.Fatalf("expected 413 for oversized multipart upload, got %d", bigUpResp.StatusCode)
 	}
 }
+
+func TestHTTPChannelAgentApprovalUsersSSEAndBuffered(t *testing.T) {
+	chCfg := &config.ChannelConfig{
+		Name:            "api-ops",
+		Type:            config.ChannelTypeHTTP,
+		Enabled:         true,
+		PathPrefix:      "/channels/ops",
+		Agent:           "ops",
+		Approval:        config.ChannelApprovalAuto, // request_approval still requires approval_users even in auto mode!
+		ApprovalTimeout: 5 * time.Second,
+		Streaming:       true,
+	}
+
+	root := t.TempDir()
+	reg := &config.Registry{
+		RootDir: root,
+		Models: map[string]*config.ModelConfig{
+			"m1": {Name: "m1", Provider: config.ProviderOpenAI, Tools: true, Default: true},
+		},
+		Agents: map[string]*config.AgentConfig{
+			"ops": {
+				Name:          "ops",
+				Model:         "m1",
+				MaxTurns:      5,
+				ApprovalUsers: []string{"ops_lead"},
+			},
+		},
+		Skills:     map[string]*config.SkillConfig{},
+		MCPServers: map[string]*config.MCPServerConfig{},
+		Channels:   map[string]*config.ChannelConfig{chCfg.Name: chCfg},
+	}
+
+	var call int
+	provider := simpleProvider(func(_ context.Context, req *llm.GenerateRequest) (*llm.Response, error) {
+		call++
+		if call%2 == 1 {
+			return &llm.Response{
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					Parts: []llm.ContentPart{
+						llm.ToolCallPart("tc_apr", "request_approval", json.RawMessage(`{"title":"Drop prod DB","reason":"Cleanup requested by alice","details":"DROP DATABASE prod;"}`)),
+					},
+				},
+				StopReason: "tool_calls",
+			}, nil
+		}
+		last := req.Messages[len(req.Messages)-1]
+		return &llm.Response{
+			Message:    llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{llm.TextPart("result: " + last.Parts[0].ToolResult[0].Text)}},
+			StopReason: "stop",
+		}, nil
+	})
+
+	drv := New(chCfg)
+	rt, err := channel.NewRuntime(channel.RuntimeOptions{
+		Registry:      reg,
+		Drivers:       []channel.Driver{drv},
+		IsolationMode: sandbox.ModeOff,
+		ProviderFactory: func(*config.ModelConfig) (llm.Provider, error) {
+			return provider, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drv.AttachRuntime(rt)
+	mux := http.NewServeMux()
+	drv.RegisterHTTP(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// 1. SSE streaming mode emits approval_required with kind="agent" and enforces operator against approval_users!
+	sseResp, err := http.Post(ts.URL+"/channels/ops/turns?stream=true", "application/json", strings.NewReader(`{"user":"alice","thread_key":"t1","text":"drop prod"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+
+	scanner := bufio.NewScanner(sseResp.Body)
+	var (
+		sawApproval bool
+		finalDeltas strings.Builder
+	)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var ev map[string]any
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev) != nil {
+			continue
+		}
+		switch ev["type"] {
+		case "approval_required":
+			sawApproval = true
+			if ev["kind"] != "agent" || ev["title"] != "Drop prod DB" {
+				t.Fatalf("unexpected approval_required payload: %+v", ev)
+			}
+			runID, _ := ev["run_id"].(string)
+			aprID, _ := ev["approval_id"].(string)
+			url := ts.URL + "/channels/ops/runs/" + runID + "/approvals/" + aprID
+
+			// Missing operator must be rejected with 403!
+			rMissing, _ := http.Post(url, "application/json", strings.NewReader(`{"decision":"once"}`))
+			rMissing.Body.Close()
+			if rMissing.StatusCode != http.StatusForbidden {
+				t.Fatalf("expected 403 when operator omitted on agent approval, got %d", rMissing.StatusCode)
+			}
+			// Requester "alice" not in approval_users must be rejected with 403!
+			rReq, _ := http.Post(url, "application/json", strings.NewReader(`{"decision":"once","operator":"alice"}`))
+			rReq.Body.Close()
+			if rReq.StatusCode != http.StatusForbidden {
+				t.Fatalf("expected 403 for unauthorized operator alice, got %d", rReq.StatusCode)
+			}
+			// Authorized operator "ops_lead" succeeds with 200!
+			rOK, _ := http.Post(url, "application/json", strings.NewReader(`{"decision":"once","operator":"ops_lead"}`))
+			rOK.Body.Close()
+			if rOK.StatusCode != http.StatusOK {
+				t.Fatalf("expected 200 for authorized ops_lead, got %d", rOK.StatusCode)
+			}
+		case "text_delta":
+			if txt, ok := ev["text"].(string); ok {
+				finalDeltas.WriteString(txt)
+			}
+		}
+	}
+	if !sawApproval {
+		t.Fatal("expected approval_required SSE event")
+	}
+	if !strings.Contains(finalDeltas.String(), "APPROVED by ops_lead") {
+		t.Fatalf("expected APPROVED by ops_lead in final text, got %q", finalDeltas.String())
+	}
+
+	// 2. Non-streaming JSON mode returns an actionable warning instead of blocking.
+	bufResp, err := http.Post(ts.URL+"/channels/ops/turns?stream=false", "application/json", strings.NewReader(`{"user":"alice","thread_key":"t2","text":"drop prod"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bufBody struct {
+		Text     string   `json:"text"`
+		Warnings []string `json:"warnings"`
+	}
+	_ = json.NewDecoder(bufResp.Body).Decode(&bufBody)
+	bufResp.Body.Close()
+	if bufResp.StatusCode != http.StatusOK || len(bufBody.Warnings) == 0 || !strings.Contains(bufBody.Text, "non-streaming JSON mode") {
+		t.Fatalf("expected actionable warning in non-streaming JSON mode, status=%d body=%+v", bufResp.StatusCode, bufBody)
+	}
+}

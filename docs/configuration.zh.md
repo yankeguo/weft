@@ -92,6 +92,7 @@ mcp_servers:                     # 可选 MCP 服务器白名单；省略或 ["*
   - "*"
 subagents:                       # 允许通过 delegate_agent 委派的子智能体列表（默认为空）
   - reviewer
+approval_users: []               # 可选：显式审批人用户 ID 列表（支持 ${VAR}）；配置后自动提供 request_approval 工具
 ---
 你是一位务实的工程助手。
 
@@ -103,12 +104,13 @@ subagents:                       # 允许通过 delegate_agent 委派的子智�
 
 - **默认 Agent 解析顺序**：显式指定 `--agent <name>`（或渠道的 `agent:`）→ 标记 `default: true` 的 Agent → `./agents/default.md` → 内置兜底默认 Agent。
 - **工具名与通配符**（可用于 `tools` / `disallowed_tools`）：
-  - 内置工具：`read_file`、`write_file`、`edit_file`、`glob`、`grep`、`bash`、`load_skill`、`delegate_agent`、`*`。
+  - 内置工具：`read_file`、`write_file`、`edit_file`、`glob`、`grep`、`bash`、`load_skill`、`delegate_agent`、`request_approval`、`*`。
   - MCP 工具：`mcp__<server>__<tool>`（如 `mcp__github__*`）。
   - 渠道工具：`channel__*`（如 `channel__send_file`、`channel__send_image`、`channel__read_history`、`channel__react`、`channel__feishu_*`、`channel__wecom_*`）。
 - **`disallowed_tools`** 优先级始终高于 `tools`。
 - **`mcp_servers`**：省略该字段或设为 `["*"]` 时自动连接 `./mcp_servers/` 中所有已启用的服务器；显式设为 `mcp_servers: []` 时该 Agent 不连接任何 MCP 服务器。
 - **`subagents`** 默认为空（禁止委派）；设为 `["*"]` 时允许委派给除自身以外的所有 Agent。
+- **`approval_users`**（可选显式审批人用户 ID 列表，支持 `${VAR}` 插值，禁止使用通配符 `"*"`）：配置后自动为该 Agent 暴露内置 `request_approval` 工具并在系统提示词中注入 `<approval_workflow>` 指引。Agent 调用 `request_approval(title, reason, details?)` 时，会向列表中每位审批人**单独发送一张可交互审批卡片**（飞书私聊 Card JSON 2.0、企业微信私聊 `button_interaction` 模板卡片，或 HTTP SSE `kind: "agent"` 的 `approval_required` 事件），等待其中任意授权审批人点击**批准**或**拒绝**后返回结果（同时自动同步更新其余审批人卡片状态；未解析环境变量或超时均默认拒绝）。审批人可在对话中发送 `/whoami`（或 `/id`）获取应填写的用户 ID。
 
 ---
 
@@ -541,7 +543,7 @@ WEFT_HTTP_TOKEN=replace-with-a-long-random-token
   - `tool_result`：`{"type":"tool_result","id","name","is_error","summary","duration_ms"?}`
   - `subagent_start`：`{"type":"subagent_start","agent","task","depth"}`
   - `subagent_end`：`{"type":"subagent_end","agent","error"?}`
-  - `approval_required`：`{"type":"approval_required","run_id","approval_id","tool","summary","detail"}`
+  - `approval_required`：`{"type":"approval_required","run_id","approval_id","tool","summary","detail"}`（由 Agent `request_approval` 发起时还会附带 `"kind":"agent"`、`"approvers"`、`"title"`、`"reason"`、`"details"`、`"requester"` 与 `"agent"`，且审批回调必须提供命中 `approvers` 的 `"operator"`）
   - `approval_timeout`：`{"type":"approval_timeout","run_id","approval_id","tool"}`
   - `approval_canceled`：`{"type":"approval_canceled","run_id","approval_id","tool"}`
   - `file_delivered`：`{"type":"file_delivered","kind","path"?,"filename","mime_type","size"}`（可凭 `path` 调用 `GET <prefix>/files?user=<user>&path=<path>` 下载）
@@ -630,7 +632,7 @@ WEFT_HTTP_TOKEN=...
 
 - **Front Matter 语法与未知字段**：校验 `./models`、`./agents`、`./skills`、`./mcp_servers` 与 `./channels` 的 YAML 语法；对未知字段发出警告并提供拼写纠错提示（如 `user-env` → `user_env`、`allowed_users` → `allow_users`、`approvers` → `approval_users` 等）以及旧版渠道字段迁移提示（`dm_agent`、`group_agent`、`corp_id`、`corp_secret`、`agent_id`、`token`、`encoding_aes_key`、`msg_format`、`base_url`）。
 - **模型**：受支持的 `provider`、合法 HTTP(S) `url`、正数 `timeout`、非负 `context_window`/`max_tokens`/`budget_tokens`、合法 `temperature`/`top_p` 范围、Anthropic `max_tokens > budget_tokens`、多个 `default: true` 声明、未设置的 `${VAR}` 以及疑似硬编码密钥（`sk-`、`AIza`、`xai-`、`gsk_`、`ghp_`、`gho_`、`github_pat_`、`glpat-`、`xoxb-`、`xoxp-`、`Bearer `、`Basic `）。
-- **智能体**：非负 `max_turns`、`tools`/`disallowed_tools` 通配符语法、无效的 `model`/`tools`/`skills`/`mcp_servers`/`subagents` 引用、Agent 省略 `model:` 且缺少 `default: true` 默认模型，以及多个 `default: true` Agent。
+- **智能体**：非负 `max_turns`、`tools`/`disallowed_tools` 通配符语法、无效的 `model`/`tools`/`skills`/`mcp_servers`/`subagents` 引用、Agent 省略 `model:` 且缺少 `default: true` 默认模型、多个 `default: true` Agent，以及 `approval_users` 校验（默认拒绝的未解析 `${VAR}`、禁止通配符 `"*"`、以及 `request_approval` 被 `tools`/`disallowed_tools` 屏蔽时的警告）。
 - **技能**：缺失 `description`、重名 Skill，以及 `user_env` 键名合法性与重复声明。
 - **MCP 服务器**：合法 `transport`/`approval`/`scope`/`command`/HTTP(S) `url`、`tools`/`disallowed_tools` 通配符、`user_env` 键名与重复检查、在 `stdio` `args:` 中引用 `secret: true` `user_env` 的命令行暴露警告、硬编码密钥与未设置的非 `user_env` `${VAR}` 引用。
 - **渠道**：合法 `type`/`mode`/`domain`/`ws_url`/`approval`/`dm_approval`/`group_approval`/`group_policy`/`session_scope`、正数 `approval_timeout`、未知 `agent` 引用、缺失或未解析的必填凭据（启用渠道报 `error`，禁用渠道报 `warning`）、默认拒绝的未解析 `allow_users`/`allow_chats`/`approval_users`、硬编码渠道密钥、无鉴权飞书 Webhook 或 HTTP 渠道、启用的渠道间重复 `app_id` 或 `bot_id`、HTTP 路由冲突（含与内置 `/healthz` 及子路由的冲突），以及全部渠道均为 `enabled: false` 的提醒。

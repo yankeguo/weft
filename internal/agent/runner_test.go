@@ -869,3 +869,130 @@ func TestRunnerFailedMCPWiredIntoPromptAndSanitized(t *testing.T) {
 		t.Fatalf("expected Basic and both Bearer tokens redacted:\n%s", mixedPrompt)
 	}
 }
+
+type fakeUserApprovalRequester struct {
+	calls []tools.UserApprovalRequest
+	res   tools.UserApprovalResult
+	err   error
+}
+
+func (f *fakeUserApprovalRequester) RequestUserApproval(_ context.Context, req tools.UserApprovalRequest) (tools.UserApprovalResult, error) {
+	f.calls = append(f.calls, req)
+	return f.res, f.err
+}
+
+func TestRunnerRequestApprovalAndSubagentPropagation(t *testing.T) {
+	root := t.TempDir()
+	model := &config.ModelConfig{Name: "m1", Provider: config.ProviderOpenAI, Tools: true, Default: true}
+	parentAg := &config.AgentConfig{
+		Name:          "lead",
+		Model:         "m1",
+		MaxTurns:      5,
+		Subagents:     []string{"deployer"},
+		ApprovalUsers: []string{"ou_boss1"},
+	}
+	childAg := &config.AgentConfig{
+		Name:          "deployer",
+		Model:         "m1",
+		MaxTurns:      5,
+		ApprovalUsers: []string{"ou_sec_lead"},
+	}
+	plainAg := &config.AgentConfig{Name: "plain", Model: "m1", MaxTurns: 5}
+	reg := &config.Registry{
+		RootDir: root,
+		Models:  map[string]*config.ModelConfig{"m1": model},
+		Agents: map[string]*config.AgentConfig{
+			"lead":     parentAg,
+			"deployer": childAg,
+			"plain":    plainAg,
+		},
+		Skills:     map[string]*config.SkillConfig{},
+		MCPServers: map[string]*config.MCPServerConfig{},
+		Channels:   map[string]*config.ChannelConfig{},
+	}
+
+	// System prompt includes <approval_workflow> only when approval_users is configured.
+	if p := ComposeSystemPrompt(reg, plainAg, model, root, "u1"); strings.Contains(p, "<approval_workflow>") {
+		t.Fatalf("plain agent should not have <approval_workflow>:\n%s", p)
+	}
+	if p := ComposeSystemPrompt(reg, parentAg, model, root, "u1"); !strings.Contains(p, "<approval_workflow>") || !strings.Contains(p, "request_approval") {
+		t.Fatalf("agent with approval_users should include <approval_workflow>:\n%s", p)
+	}
+
+	store := session.NewStore(root)
+	uctx, err := session.ResolveUserContext(root, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := store.Create(uctx, session.Meta{Agent: "lead", Model: "m1", WorkDir: uctx.WorkDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqStub := &fakeUserApprovalRequester{
+		res: tools.UserApprovalResult{Approved: true, ApproverID: "ou_sec_lead"},
+	}
+	turnNum := 0
+	r := &Runner{
+		Registry:     reg,
+		Store:        store,
+		Tools:        tools.DefaultRegistry(),
+		ApprovalMode: tools.ApprovalReadOnly, // request_approval MUST work even in readonly mode!
+		ProviderFactory: func(*config.ModelConfig) (llm.Provider, error) {
+			return &scriptedProvider{script: func(_ int, req *llm.GenerateRequest) (*llm.Response, error) {
+				turnNum++
+				switch turnNum {
+				case 1:
+					// Parent delegates to child agent "deployer" which has its own approval_users.
+					return &llm.Response{
+						Message: llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{
+							llm.ToolCallPart("c1", "delegate_agent", json.RawMessage(`{"agent":"deployer","task":"deploy v2"}`)),
+						}},
+						StopReason: "tool_calls",
+					}, nil
+				case 2:
+					// Child calls request_approval.
+					return &llm.Response{
+						Message: llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{
+							llm.ToolCallPart("c2", "request_approval", json.RawMessage(`{"title":"Deploy v2","reason":"Production release","details":"deploy --env=prod"}`)),
+						}},
+						StopReason: "tool_calls",
+					}, nil
+				case 3:
+					// Child finishes after seeing APPROVED tool result.
+					last := req.Messages[len(req.Messages)-1]
+					toolOut := last.Parts[0].ToolResult[0].Text
+					return &llm.Response{
+						Message:    llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{llm.TextPart("child got: " + toolOut)}},
+						StopReason: "stop",
+					}, nil
+				default:
+					last := req.Messages[len(req.Messages)-1]
+					toolOut := last.Parts[0].ToolResult[0].Text
+					return &llm.Response{
+						Message:    llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{llm.TextPart("parent done: " + toolOut)}},
+						StopReason: "stop",
+					}, nil
+				}
+			}}, nil
+		},
+	}
+
+	res, err := r.RunTurn(context.Background(), TurnRequest{
+		Session:               sess,
+		UserContext:           uctx,
+		Agent:                 parentAg,
+		Model:                 model,
+		UserParts:             []llm.ContentPart{llm.TextPart("please deploy")},
+		UserApprovalRequester: reqStub,
+	})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if len(reqStub.calls) != 1 || reqStub.calls[0].AgentName != "deployer" || strings.Join(reqStub.calls[0].ApprovalUsers, ",") != "ou_sec_lead" {
+		t.Fatalf("expected child agent approval_users request, got %+v", reqStub.calls)
+	}
+	if !strings.Contains(res.FinalMessage.TextContent(), "APPROVED by ou_sec_lead") {
+		t.Fatalf("unexpected final message: %q", res.FinalMessage.TextContent())
+	}
+}

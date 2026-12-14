@@ -94,12 +94,13 @@ Every `weft` root directory follows a strict, container-friendly layout:
   - `max_turns` (int, default `50`): maximum tool-calling iterations per user turn.
   - `tools` (string list, optional): allowlist of tools; omit or `["*"]` for all tools. Supports glob patterns such as `mcp__github__*` or `channel__*`.
   - `disallowed_tools` (string list, optional): denylist applied after `tools` (also supports glob patterns).
-    - Built-in runtime tool names: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`, `delegate_agent`.
+    - Built-in runtime tool names: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`, `delegate_agent`, `request_approval`.
     - MCP tools are exposed as `mcp__<server>__<tool>`.
     - Channel tools are exposed as `channel__*` (e.g. `channel__send_file`, `channel__send_image`, `channel__feishu_send_card`, `channel__wecom_send_card`).
   - `skills` (string list, optional): skill names exposed to this agent; omit or `["*"]` for all discovered skills.
   - `mcp_servers` (string list, optional): MCP server names from `./mcp_servers/` connected for this agent. Omit or use `["*"]` for all enabled MCP servers; set `mcp_servers: []` to disable all MCP servers for this agent.
   - `subagents` (string list, optional): agent names this agent may delegate tasks to via `delegate_agent`; omit for none, `["*"]` for all except self.
+  - `approval_users` (string list, optional, supports `${VAR}`): explicit approver user IDs (e.g. Feishu `open_id` or WeCom `userid`, obtained via `/whoami` or `/id`; wildcard `"*"` is disallowed). When configured, exposes the `request_approval` tool so the agent can send a separate interactive approval card to each listed approver and wait for an Approve/Deny decision before sensitive operations.
 - **Markdown body**: the agent's system prompt / persona instructions.
 
 ## 4. `./skills/<name>/SKILL.md` Schema

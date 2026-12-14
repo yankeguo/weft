@@ -538,11 +538,17 @@ func (a *apiClient) GetBotInfo(ctx context.Context) (string, error) {
 
 // SendMessage sends a message to a chat_id (receive_id_type=chat_id) and returns message_id.
 func (a *apiClient) SendMessage(ctx context.Context, chatID, msgType, contentJSON string) (string, error) {
+	return a.SendMessageTo(ctx, "chat_id", chatID, msgType, contentJSON)
+}
+
+// SendMessageTo sends a message to an explicit Feishu receive_id (e.g. open_id, user_id,
+// union_id, or chat_id) and returns the created message_id.
+func (a *apiClient) SendMessageTo(ctx context.Context, receiveIDType, receiveID, msgType, contentJSON string) (string, error) {
 	var data struct {
 		MessageID string `json:"message_id"`
 	}
-	err := a.doJSON(ctx, http.MethodPost, "/open-apis/im/v1/messages?receive_id_type=chat_id", map[string]any{
-		"receive_id": chatID,
+	err := a.doJSON(ctx, http.MethodPost, "/open-apis/im/v1/messages?receive_id_type="+url.QueryEscape(receiveIDType), map[string]any{
+		"receive_id": receiveID,
 		"msg_type":   msgType,
 		"content":    contentJSON,
 		"uuid":       newFeishuUUID(),
