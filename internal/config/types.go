@@ -68,9 +68,10 @@ const (
 )
 
 const (
-	ChannelTypeFeishu = "feishu"
-	ChannelTypeWeCom  = "wecom"
-	ChannelTypeHTTP   = "http"
+	ChannelTypeFeishu   = "feishu"
+	ChannelTypeWeCom    = "wecom"
+	ChannelTypeDingTalk = "dingtalk"
+	ChannelTypeHTTP     = "http"
 )
 
 const (
@@ -103,6 +104,8 @@ func NormalizeChannelType(raw string) string {
 		return ChannelTypeFeishu
 	case "wecom", "wxwork", "qiwei":
 		return ChannelTypeWeCom
+	case "dingtalk", "ding", "dingding":
+		return ChannelTypeDingTalk
 	case "http", "sse", "api":
 		return ChannelTypeHTTP
 	default:
@@ -113,7 +116,7 @@ func NormalizeChannelType(raw string) string {
 // IsValidChannelType reports whether t is a supported built-in channel type.
 func IsValidChannelType(t string) bool {
 	switch NormalizeChannelType(t) {
-	case ChannelTypeFeishu, ChannelTypeWeCom, ChannelTypeHTTP:
+	case ChannelTypeFeishu, ChannelTypeWeCom, ChannelTypeDingTalk, ChannelTypeHTTP:
 		return true
 	default:
 		return false
@@ -1132,11 +1135,11 @@ func RelDisplayPath(rootDir, target string) string {
 // ChannelConfig represents a resolved ./channels/<name>.md file.
 // Each channel is strictly bound to a single Agent (Agent field, falling back to
 // the default agent when omitted), while multiple channels of the same or different
-// types may coexist (e.g. feishu-1 -> agent1, feishu-2 -> agent2, wecom-1 -> agent3).
+// types may coexist (e.g. feishu-1 -> agent1, dingtalk-1 -> agent2, wecom-1 -> agent3).
 type ChannelConfig struct {
 	Name            string
 	SourcePath      string
-	Type            string // feishu | wecom | http
+	Type            string // feishu | wecom | dingtalk | http
 	Enabled         bool   // default true
 	Description     string
 	Agent           string // strongly bound agent (optional; inherits default agent if empty)
@@ -1173,6 +1176,18 @@ type ChannelConfig struct {
 	Secret         string
 	RawSecret      string
 	WelcomeMessage string // optional welcome text on enter_chat event
+
+	// DingTalk Stream Mode long-connection settings
+	ClientID               string
+	RawClientID            string
+	ClientSecret           string
+	RawClientSecret        string
+	RobotCode              string // optional override (defaults to ClientID)
+	APIURL                 string // optional override (default https://api.dingtalk.com)
+	OAPIURL                string // optional override (default https://oapi.dingtalk.com)
+	CardTemplateID         string // optional AI Card template ID for native streaming
+	CardTemplateKey        string // optional Markdown variable key in AI Card template (default "content")
+	ApprovalCardTemplateID string // optional Interactive Card template ID for Stream button approvals
 
 	// HTTP / Webhook settings
 	WebhookPath  string // e.g. /channels/<name>/webhook
@@ -1274,6 +1289,41 @@ func (c *ChannelConfig) EffectiveWeComWSURL() string {
 		return strings.TrimSpace(c.WSURL)
 	}
 	return "wss://openws.work.weixin.qq.com"
+}
+
+// EffectiveDingTalkAPIURL returns the DingTalk New OpenAPI base URL without trailing slash.
+func (c *ChannelConfig) EffectiveDingTalkAPIURL() string {
+	if c != nil && strings.TrimSpace(c.APIURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(c.APIURL), "/")
+	}
+	return "https://api.dingtalk.com"
+}
+
+// EffectiveDingTalkOAPIURL returns the DingTalk OAPI base URL without trailing slash.
+func (c *ChannelConfig) EffectiveDingTalkOAPIURL() string {
+	if c != nil && strings.TrimSpace(c.OAPIURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(c.OAPIURL), "/")
+	}
+	return "https://oapi.dingtalk.com"
+}
+
+// EffectiveDingTalkRobotCode returns the DingTalk robotCode (defaulting to ClientID).
+func (c *ChannelConfig) EffectiveDingTalkRobotCode() string {
+	if c == nil {
+		return ""
+	}
+	if rc := strings.TrimSpace(c.RobotCode); rc != "" {
+		return rc
+	}
+	return strings.TrimSpace(c.ClientID)
+}
+
+// EffectiveDingTalkCardTemplateKey returns the Markdown variable key for DingTalk AI Card streaming.
+func (c *ChannelConfig) EffectiveDingTalkCardTemplateKey() string {
+	if c != nil && strings.TrimSpace(c.CardTemplateKey) != "" {
+		return strings.TrimSpace(c.CardTemplateKey)
+	}
+	return "content"
 }
 
 // EffectiveWebhookPath returns the normalized HTTP webhook route path.
@@ -1387,6 +1437,12 @@ func (c *ChannelConfig) TargetSummary() string {
 			return "websocket (wecom aibot)"
 		}
 		return fmt.Sprintf("websocket (%s)", RedactURL(ws))
+	case ChannelTypeDingTalk:
+		api := strings.TrimSpace(c.APIURL)
+		if api == "" {
+			return "stream (dingtalk)"
+		}
+		return fmt.Sprintf("stream (%s)", RedactURL(api))
 	case ChannelTypeHTTP:
 		p := c.EffectivePathPrefix()
 		if p == "" {
@@ -2014,8 +2070,9 @@ func (r *Registry) Validate() []Diagnostic {
 		}
 		httpRoutes = append(httpRoutes, registeredRoute{pattern: pattern, owner: fmt.Sprintf("channel %q", chName)})
 	}
-	feishuApps := make(map[string]string) // app_id -> channel name
-	wecomBots := make(map[string]string)  // bot_id -> channel name
+	feishuApps := make(map[string]string)   // app_id -> channel name
+	wecomBots := make(map[string]string)    // bot_id -> channel name
+	dingtalkApps := make(map[string]string) // client_id -> channel name
 	for _, name := range r.ChannelNames() {
 		ch := r.Channels[name]
 		credSeverity := "error"
@@ -2026,7 +2083,7 @@ func (r *Registry) Validate() []Diagnostic {
 			diags = append(diags, Diagnostic{
 				Severity: "error",
 				File:     ch.SourcePath,
-				Message:  fmt.Sprintf("channel %q has unsupported type %q (expected feishu|wecom|http)", name, ch.Type),
+				Message:  fmt.Sprintf("channel %q has unsupported type %q (expected feishu|wecom|dingtalk|http)", name, ch.Type),
 			})
 		}
 		for _, pair := range []struct {
@@ -2242,6 +2299,62 @@ func (r *Registry) Validate() []Diagnostic {
 					})
 				} else {
 					wecomBots[ch.BotID] = name
+				}
+			}
+
+		case ChannelTypeDingTalk:
+			for _, uCheck := range []struct{ field, raw string }{
+				{"api_url", ch.APIURL},
+				{"oapi_url", ch.OAPIURL},
+			} {
+				if v := strings.TrimSpace(uCheck.raw); v != "" {
+					if u, err := url.Parse(v); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+						diags = append(diags, Diagnostic{
+							Severity: "error",
+							File:     ch.SourcePath,
+							Message:  fmt.Sprintf("dingtalk channel %q has invalid %s %q (expected http(s) URL)", name, uCheck.field, RedactURL(v)),
+						})
+					}
+				}
+			}
+			if strings.TrimSpace(ch.ClientID) == "" {
+				msg := fmt.Sprintf("dingtalk channel %q requires client_id", name)
+				if strings.TrimSpace(ch.RawClientID) != "" {
+					msg = fmt.Sprintf("dingtalk channel %q client_id %q resolved to empty", name, ch.RawClientID)
+				}
+				diags = append(diags, Diagnostic{
+					Severity: credSeverity,
+					File:     ch.SourcePath,
+					Message:  msg,
+				})
+			}
+			if strings.TrimSpace(ch.ClientSecret) == "" {
+				msg := fmt.Sprintf("dingtalk channel %q requires client_secret", name)
+				if strings.TrimSpace(ch.RawClientSecret) != "" {
+					msg = fmt.Sprintf("dingtalk channel %q client_secret %q resolved to empty", name, ch.RawClientSecret)
+				}
+				diags = append(diags, Diagnostic{
+					Severity: credSeverity,
+					File:     ch.SourcePath,
+					Message:  msg,
+				})
+			}
+			if looksLikeChannelSecret(ch.RawClientSecret) {
+				diags = append(diags, Diagnostic{
+					Severity: "warning",
+					File:     ch.SourcePath,
+					Message:  fmt.Sprintf("channel %q client_secret appears to contain a hardcoded secret; use ${ENV_VAR} and store secrets in ./.env", name),
+				})
+			}
+			if ch.Enabled && ch.ClientID != "" {
+				if prev, exists := dingtalkApps[ch.ClientID]; exists {
+					diags = append(diags, Diagnostic{
+						Severity: "warning",
+						File:     ch.SourcePath,
+						Message:  fmt.Sprintf("dingtalk channel %q shares the same client_id as channel %q", name, prev),
+					})
+				} else {
+					dingtalkApps[ch.ClientID] = name
 				}
 			}
 

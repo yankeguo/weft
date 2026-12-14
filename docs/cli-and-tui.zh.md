@@ -202,7 +202,7 @@ weft sessions --all-users
 
 ### IM / 渠道模式（`weft serve`）
 
-在飞书、企业微信与 HTTP 渠道的对话中，用户可直接发送以下斜杠命令（均在进入 LLM 之前拦截，确保凭据绝不进入 `session.jsonl` 或上游模型）：
+在飞书、企业微信、钉钉与 HTTP 渠道的对话中，用户可直接发送以下斜杠命令（均在进入 LLM 之前拦截，确保凭据绝不进入 `session.jsonl` 或上游模型）：
 
 | 命令 | 说明 |
 | --- | --- |
@@ -213,7 +213,7 @@ weft sessions --all-users
 | `/unset <KEY>` | 删除已保存的环境变量并刷新缓存的 MCP 连接。 |
 | `/agent` | 查看当前渠道绑定的 Agent 与模型（只读；渠道与 Agent 为 1:1 强绑定）。 |
 | `/status` | 查看渠道名称/类型、用户标识、当前会话 ID 与消息数、绑定 Agent/模型、生效审批策略与 Token 用量。 |
-| `/whoami`（`/id`） | 查看当前发送者用户 ID（如飞书 `open_id`、企微 `userid` 或 HTTP `user`）、工作区用户、渠道与会话 `chat_id`，便于填写 `approval_users`、`allow_users` 与 `allow_chats`。 |
+| `/whoami`（`/id`） | 查看当前发送者用户 ID（如飞书 `open_id`、企微 `userid`、钉钉 `userId` 或 HTTP `user`）、工作区用户、渠道与会话 `chat_id`，便于填写 `approval_users`、`allow_users` 与 `allow_chats`。 |
 | `/help` | 查看渠道可用斜杠命令说明。 |
 
 > **安全提醒 —— 群聊与 `/set`**：群聊会映射到共享工作区（`<channel>_chat_<chat_id>`）。请**切勿在群聊中使用 `/set` 提交个人令牌**（消息既会被群成员看到，也会写入群共享工作区）；个人凭据请务必在机器人**单聊（私聊）**中配置，如在群内误发请立即撤回。

@@ -911,13 +911,14 @@ func TestCLIMaskSensitiveKVAndDetailRedaction(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeFile(".env", "FS_APP=cli_123\nFS_SEC=feishu-sec-9999\nFS_VT=vt-9999\nFS_EK=ek-9999\nWC_BOT=bot_1\nWC_SEC=wc-sec-9999\n")
+	writeFile(".env", "FS_APP=cli_123\nFS_SEC=feishu-sec-9999\nFS_VT=vt-9999\nFS_EK=ek-9999\nWC_BOT=bot_1\nWC_SEC=wc-sec-9999\nDT_CID=ding_cid_1\nDT_SEC=dt-sec-9999\n")
 	writeFile("models/m1.md", "---\nprovider: openai\nurl: https://user:topsecret@api.example.com/v1?api_key=leakme\nmodel: gpt-5\ndefault: true\n---\n")
 	writeFile("agents/default.md", "---\ndefault: true\ndescription: Default agent\n---\nHi.\n")
 	writeFile("skills/s1/SKILL.md", "---\nname: s1\ndescription: Skill one\nuser_env:\n  REGION:\n    hint: Region name\n    required: false\n    secret: false\n---\nBody.\n")
 	writeFile("mcp_servers/stdio1.md", "---\ntransport: stdio\ncommand: $USER_BIN\nworkdir: $USER_WD\nargs:\n  - \"--token=${TOK:-fallback_secret}\"\nuser_env:\n  USER_BIN: Path to binary\n  USER_WD:\n    hint: Working directory\n    required: false\n    secret: false\n---\n")
 	writeFile("channels/fs.md", "---\ntype: feishu\nmode: webhook\ndomain: https://u:pass@open.example.com?tok=secret\ndm_approval: auto\ngroup_approval: readonly\napp_id: ${FS_APP}\napp_secret: ${FS_SEC}\nverify_token: ${FS_VT}\nencrypt_key: ${FS_EK}\n---\n")
 	writeFile("channels/wc.md", "---\ntype: wecom\nws_url: wss://u:pass@ws.example.com/bot?k=secret\nbot_id: ${WC_BOT}\nsecret: ${WC_SEC}\nwelcome_message: Hello WeCom\n---\n")
+	writeFile("channels/dt.md", "---\ntype: dingtalk\napi_url: https://u:pass@api.example.com?k=secret\nclient_id: ${DT_CID}\nclient_secret: ${DT_SEC}\ncard_template_id: tpl_ai.schema\n---\n")
 	writeFile("channels/openhttp.md", "---\ntype: http\npath_prefix: /channels/open\n---\n")
 
 	runCLI := func(args ...string) (string, error) {
@@ -961,6 +962,12 @@ func TestCLIMaskSensitiveKVAndDetailRedaction(t *testing.T) {
 	wcOut, err := runCLI("channels", "show", "wc")
 	if err != nil || strings.Contains(wcOut, "pass") || strings.Contains(wcOut, "wc-sec-9999") || !strings.Contains(wcOut, "Hello WeCom") {
 		t.Fatalf("channels show wc unexpected:\n%s (err=%v)", wcOut, err)
+	}
+
+	// DingTalk show redacts API URL and masks client_secret.
+	dtOut, err := runCLI("channels", "show", "dt")
+	if err != nil || strings.Contains(dtOut, "pass") || strings.Contains(dtOut, "dt-sec-9999") || !strings.Contains(dtOut, "tpl_ai.schema") || !strings.Contains(dtOut, "Client Secret:") {
+		t.Fatalf("channels show dt unexpected:\n%s (err=%v)", dtOut, err)
 	}
 
 	// HTTP unauthenticated channel explicitly indicates unauthenticated.

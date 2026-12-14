@@ -646,6 +646,16 @@ type rawChannelFrontMatter struct {
 	Secret         string `yaml:"secret"`
 	WelcomeMessage string `yaml:"welcome_message"`
 
+	// DingTalk (Stream mode long connection)
+	ClientID               string `yaml:"client_id"`
+	ClientSecret           string `yaml:"client_secret"`
+	RobotCode              string `yaml:"robot_code"`
+	APIURL                 string `yaml:"api_url"`
+	OAPIURL                string `yaml:"oapi_url"`
+	CardTemplateID         string `yaml:"card_template_id"`
+	CardTemplateKey        string `yaml:"card_template_key"`
+	ApprovalCardTemplateID string `yaml:"approval_card_template_id"`
+
 	// HTTP / Webhook
 	WebhookPath string `yaml:"webhook_path"`
 	PathPrefix  string `yaml:"path_prefix"`
@@ -767,6 +777,15 @@ func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, boo
 		botIDExp, rawBotID := expand(fm.BotID)
 		secretExp, rawSecret := expand(fm.Secret)
 
+		clientIDExp, rawClientID := expand(fm.ClientID)
+		clientSecretExp, rawClientSecret := expand(fm.ClientSecret)
+		robotCodeExp, _ := expand(fm.RobotCode)
+		apiURLExp, _ := expand(fm.APIURL)
+		oapiURLExp, _ := expand(fm.OAPIURL)
+		cardTemplateIDExp, _ := expand(fm.CardTemplateID)
+		cardTemplateKeyExp, _ := expand(fm.CardTemplateKey)
+		approvalCardTemplateIDExp, _ := expand(fm.ApprovalCardTemplateID)
+
 		webhookPathExp, _ := expand(fm.WebhookPath)
 		pathPrefixExp, _ := expand(fm.PathPrefix)
 		authTokenExp, rawAuthToken := expand(fm.AuthToken)
@@ -805,12 +824,22 @@ func loadChannelsDir(reg *Registry, dir string, lookup func(string) (string, boo
 			RawEncryptKey:   rawEncryptKey,
 			VerifyToken:     verifyTokenExp,
 			RawVerifyToken:  rawVerifyToken,
-			WSURL:           wsURLExp,
-			BotID:           botIDExp,
-			RawBotID:        rawBotID,
-			Secret:          secretExp,
-			RawSecret:       rawSecret,
-			WelcomeMessage:  strings.TrimSpace(fm.WelcomeMessage),
+			WSURL:                  wsURLExp,
+			BotID:                  botIDExp,
+			RawBotID:               rawBotID,
+			Secret:                 secretExp,
+			RawSecret:              rawSecret,
+			WelcomeMessage:         strings.TrimSpace(fm.WelcomeMessage),
+			ClientID:               clientIDExp,
+			RawClientID:            rawClientID,
+			ClientSecret:           clientSecretExp,
+			RawClientSecret:        rawClientSecret,
+			RobotCode:              robotCodeExp,
+			APIURL:                 apiURLExp,
+			OAPIURL:                oapiURLExp,
+			CardTemplateID:         cardTemplateIDExp,
+			CardTemplateKey:        cardTemplateKeyExp,
+			ApprovalCardTemplateID: approvalCardTemplateIDExp,
 			WebhookPath:     webhookPathExp,
 			PathPrefix:      pathPrefixExp,
 			AuthToken:       authTokenExp,
@@ -906,6 +935,10 @@ var channelFieldHints = map[string]string{
 	"allowed_users":    "did you mean 'allow_users'?",
 	"allowed_chats":    "did you mean 'allow_chats'?",
 	"approvers":        "did you mean 'approval_users'?",
+	"app_key":          "did you mean 'client_id' (for DingTalk) or 'app_id' (for Feishu)?",
+	"clientId":         "did you mean 'client_id'?",
+	"clientSecret":     "did you mean 'client_secret'?",
+	"cardTemplateId":   "did you mean 'card_template_id'?",
 }
 
 func decodeFrontMatterWithUnknowns[T any](raw []byte, extraAllowed map[string]bool) (meta T, body string, hasFM bool, unknownKeys []string, err error) {

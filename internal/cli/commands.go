@@ -21,6 +21,7 @@ import (
 
 	"github.com/yankeguo/weft/internal/agent"
 	"github.com/yankeguo/weft/internal/channel"
+	"github.com/yankeguo/weft/internal/channel/dingtalk"
 	"github.com/yankeguo/weft/internal/channel/feishu"
 	"github.com/yankeguo/weft/internal/channel/httpchan"
 	"github.com/yankeguo/weft/internal/channel/wecom"
@@ -1137,6 +1138,22 @@ func (a *App) printChannelDetail(reg *config.Registry, ch *config.ChannelConfig)
 		if ch.WelcomeMessage != "" {
 			fmt.Fprintf(a.Stdout, "Welcome Msg:   %s\n", ch.WelcomeMessage)
 		}
+	case config.ChannelTypeDingTalk:
+		fmt.Fprintf(a.Stdout, "API URL:       %s\n", config.RedactURL(ch.EffectiveDingTalkAPIURL()))
+		if strings.TrimSpace(ch.OAPIURL) != "" {
+			fmt.Fprintf(a.Stdout, "OAPI URL:      %s\n", config.RedactURL(ch.EffectiveDingTalkOAPIURL()))
+		}
+		fmt.Fprintf(a.Stdout, "Client ID:     %s\n", maskSensitiveKV("client_id", ch.RawClientID, ch.ClientID, ch.MissingEnvVars))
+		fmt.Fprintf(a.Stdout, "Client Secret: %s\n", maskSensitiveKV("client_secret", ch.RawClientSecret, ch.ClientSecret, ch.MissingEnvVars))
+		if strings.TrimSpace(ch.RobotCode) != "" {
+			fmt.Fprintf(a.Stdout, "Robot Code:    %s\n", ch.RobotCode)
+		}
+		if strings.TrimSpace(ch.CardTemplateID) != "" {
+			fmt.Fprintf(a.Stdout, "AI Card Tpl:   %s (key=%s)\n", ch.CardTemplateID, ch.EffectiveDingTalkCardTemplateKey())
+		}
+		if strings.TrimSpace(ch.ApprovalCardTemplateID) != "" {
+			fmt.Fprintf(a.Stdout, "Approval Tpl:  %s\n", ch.ApprovalCardTemplateID)
+		}
 	case config.ChannelTypeHTTP:
 		fmt.Fprintf(a.Stdout, "Path Prefix:   %s\n", ch.EffectivePathPrefix())
 		if ch.RawAuthToken != "" || ch.AuthToken != "" {
@@ -1261,6 +1278,8 @@ func (a *App) cmdServe(ctx context.Context, base commonFlags, args []string) err
 			}
 		case config.ChannelTypeWeCom:
 			drivers = append(drivers, wecom.New(ch, a.HTTPClient))
+		case config.ChannelTypeDingTalk:
+			drivers = append(drivers, dingtalk.New(ch, a.HTTPClient))
 		case config.ChannelTypeHTTP:
 			hd := httpchan.New(ch)
 			drivers = append(drivers, hd)

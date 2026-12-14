@@ -264,13 +264,14 @@ When serving IM or HTTP channels, `weft` registers only the `channel__*` tools a
 
 | Tool | Exposed On | Description |
 | --- | --- | --- |
-| `channel__send_file` | Feishu, WeCom, HTTP | Sends a workspace file to the active chat (or emits `file_delivered` with `path` on HTTP). |
-| `channel__send_image` | Feishu, WeCom, HTTP | Sends a workspace image (`PNG`/`JPEG`/`WebP`/`GIF`) to the active chat. |
+| `channel__send_file` | Feishu, WeCom, DingTalk, HTTP | Sends a workspace file to the active chat (or emits `file_delivered` with `path` on HTTP). |
+| `channel__send_image` | Feishu, WeCom, DingTalk, HTTP | Sends a workspace image (`PNG`/`JPEG`/`WebP`/`GIF`) to the active chat. |
 | `channel__read_history` | Feishu | Fetches recent messages (default 20, max 50) from the active thread or chat. |
 | `channel__react` | Feishu | Adds an emoji reaction (e.g. `THUMBSUP`, `OK`, `DONE`) to a message. |
 | `channel__feishu_send_card` | Feishu | Sends a structured Card JSON 2.0 card with colored header and Markdown body. |
 | `channel__feishu_list_members` | Feishu (groups only) | Lists group chat members (`open_id` and display name, default 50, max 100). |
 | `channel__wecom_send_card` | WeCom | Sends a WeCom `text_notice` `template_card` with optional emphasis metric, key-value fields, and link. |
+| `channel__dingtalk_send_card` | DingTalk | Sends a structured DingTalk Markdown card or single-button `sampleActionCard`. |
 
 ### Approval Policy
 
@@ -281,13 +282,13 @@ Mutating tools (`write_file`, `edit_file`, `bash`, plus mutating MCP tools per e
   - `auto` (or `-y` / `--yes`) — Auto-approves mutating tools without prompting.
   - `readonly` (default when stdin is not a TTY: piped `weft chat`, non-TTY `weft run`, non-TTY `weft setup`) — Denies all mutating tools while keeping read-only tools enabled.
 - **Multi-Channel Daemon (`weft serve`, configured per channel via `approval` / `dm_approval` / `group_approval`)**:
-  - `ask` (default) uses an asynchronous `ApprovalBroker`: Feishu sends a Card JSON 2.0 interactive button card, WeCom sends a `button_interaction` `template_card`, and HTTP SSE emits an `approval_required` event resolved via `POST <prefix>/runs/{run_id}/approvals/{approval_id}`.
+  - `ask` (default) uses an asynchronous `ApprovalBroker`: Feishu sends a Card JSON 2.0 interactive button card, WeCom sends a `button_interaction` `template_card`, DingTalk sends an interactive Stream card (when `approval_card_template_id` is configured) or a zero-template Markdown prompt resolved via chat reply (`y`/`a`/`n` or `/approve`/`/deny`), and HTTP SSE emits an `approval_required` event resolved via `POST <prefix>/runs/{run_id}/approvals/{approval_id}`.
   - Three decisions are supported: **once** (`once`), **always for this session** (`session`, persisted in `./data/channels/<name>/approvals.json` and cleared on `/new`), or **deny** (`deny`).
-  - Unresolved prompts expire after `approval_timeout` (default `5m`) or cancel immediately on `/stop` / `DELETE /runs/{run_id}`—automatically patching Feishu cards, posting timeout/cancel notices in WeCom, or emitting `approval_timeout` / `approval_canceled` SSE events on HTTP.
+  - Unresolved prompts expire after `approval_timeout` (default `5m`) or cancel immediately on `/stop` / `DELETE /runs/{run_id}`—automatically patching Feishu/DingTalk cards, posting timeout/cancel notices in WeCom/DingTalk, or emitting `approval_timeout` / `approval_canceled` SSE events on HTTP.
   - DM approvals always require `operator == requester`; group approvals default to requester-only unless `approval_users` is configured.
 - **Agent-Initiated Sensitive-Operation Approvals (`approval_users` + `request_approval`)**:
   - Independent of the channel's `approval` mode (`ask` / `auto` / `readonly`), any agent (or delegated subagent) that configures `approval_users` in `./agents/<name>.md` exposes `request_approval(title, reason, details?)`.
-  - Calling `request_approval` delivers a separate one-shot interactive card directly to each configured approver (Feishu DM Card 2.0, WeCom DM `template_card`, or HTTP SSE `approval_required` with `kind: "agent"`), strictly validates that the responding operator is in `agent.approval_users` (never sticky, never wildcard), updates sibling cards upon resolution/timeout/cancellation, and returns `APPROVED` or `DENIED` to the agent.
+  - Calling `request_approval` delivers a separate one-shot interactive card directly to each configured approver (Feishu DM Card 2.0, WeCom DM `template_card`, DingTalk DM card/Markdown prompt, or HTTP SSE `approval_required` with `kind: "agent"`), strictly validates that the responding operator is in `agent.approval_users` (never sticky, never wildcard), updates sibling cards upon resolution/timeout/cancellation, and returns `APPROVED` or `DENIED` to the agent.
 
 ---
 

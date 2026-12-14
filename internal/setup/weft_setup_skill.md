@@ -32,9 +32,10 @@ Every `weft` root directory follows a strict, container-friendly layout:
 ├── mcp_servers/                  # MCP server definitions: relative path without .md = server name.
 │   ├── filesystem.md             #   -> server name: "filesystem" (transport: stdio)
 │   └── github.md                 #   -> server name: "github" (transport: streamable-http or sse)
-├── channels/                     # IM & HTTP channel definitions for `weft serve` (feishu, wecom, http).
+├── channels/                     # IM & HTTP channel definitions for `weft serve` (feishu, wecom, dingtalk, http).
 │   ├── feishu.md                 #   -> Feishu WebSocket long-connection bot + CardKit streaming
 │   ├── wecom.md                  #   -> WeCom AI Bot WebSocket long-connection bot
+│   ├── dingtalk.md               #   -> DingTalk Stream Mode long-connection bot + optional AI Card streaming
 │   └── api.md                    #   -> Generic HTTP/SSE channel endpoint
 ├── data/                         # Runtime persistent data (single Docker VOLUME mount point).
 │   ├── channels/                 # Per-channel persistent state (0700 root:root):
@@ -96,11 +97,11 @@ Every `weft` root directory follows a strict, container-friendly layout:
   - `disallowed_tools` (string list, optional): denylist applied after `tools` (also supports glob patterns).
     - Built-in runtime tool names: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`, `delegate_agent`, `request_approval`.
     - MCP tools are exposed as `mcp__<server>__<tool>`.
-    - Channel tools are exposed as `channel__*` (e.g. `channel__send_file`, `channel__send_image`, `channel__feishu_send_card`, `channel__wecom_send_card`).
+    - Channel tools are exposed as `channel__*` (e.g. `channel__send_file`, `channel__send_image`, `channel__feishu_send_card`, `channel__wecom_send_card`, `channel__dingtalk_send_card`).
   - `skills` (string list, optional): skill names exposed to this agent; omit or `["*"]` for all discovered skills.
   - `mcp_servers` (string list, optional): MCP server names from `./mcp_servers/` connected for this agent. Omit or use `["*"]` for all enabled MCP servers; set `mcp_servers: []` to disable all MCP servers for this agent.
   - `subagents` (string list, optional): agent names this agent may delegate tasks to via `delegate_agent`; omit for none, `["*"]` for all except self.
-  - `approval_users` (string list, optional, supports `${VAR}`): explicit approver user IDs (e.g. Feishu `open_id` or WeCom `userid`, obtained via `/whoami` or `/id`; wildcard `"*"` is disallowed). When configured, exposes the `request_approval` tool so the agent can send a separate interactive approval card to each listed approver and wait for an Approve/Deny decision before sensitive operations.
+  - `approval_users` (string list, optional, supports `${VAR}`): explicit approver user IDs (e.g. Feishu `open_id`, WeCom `userid`, or DingTalk `userId`, obtained via `/whoami` or `/id`; wildcard `"*"` is disallowed). When configured, exposes the `request_approval` tool so the agent can send a separate interactive approval card to each listed approver and wait for an Approve/Deny decision before sensitive operations.
 - **Markdown body**: the agent's system prompt / persona instructions.
 
 ## 4. `./skills/<name>/SKILL.md` Schema
@@ -167,7 +168,7 @@ Every `weft` root directory follows a strict, container-friendly layout:
 - **Channel name**: relative file path under `channels/` without `.md`. Served by `weft serve`.
 - **1-to-1 Agent binding & multi-instance support**: each channel binds strictly to one Agent (`agent:`), while multiple channels of the same or different types can coexist (e.g., `channels/feishu-1.md` -> `agent1`, `channels/feishu-2.md` -> `agent2`, `channels/wecom-1.md` -> `agent3`). Per-channel runtime state persists in `./data/channels/<name>/` (`threads.json`, `dedup.json`, `approvals.json`).
 - **Front matter** (YAML between `---` fences):
-  - `type` (required): `feishu` (alias `lark`) | `wecom` (aliases `wxwork`, `qiwei`) | `http` (aliases `sse`, `api`).
+  - `type` (required): `feishu` (alias `lark`) | `wecom` (aliases `wxwork`, `qiwei`) | `dingtalk` (aliases `ding`, `dingding`) | `http` (aliases `sse`, `api`).
   - `enabled` (bool, default `true`): set `false` to disable without deleting the file.
   - `description` (optional string): summary shown in `weft channels`.
   - `agent` (optional string): single strongly bound agent from `./agents/` (omitting falls back to the default agent).
@@ -187,6 +188,10 @@ Every `weft` root directory follows a strict, container-friendly layout:
     - `bot_id`, `secret` (required; use `${VAR}` in `./.env`).
     - `ws_url` (optional, default `wss://openws.work.weixin.qq.com`), `welcome_message` (optional reply on `enter_chat`).
     - Exposes dynamic tools: `channel__send_file`, `channel__send_image`, `channel__wecom_send_card`.
+  - **For `type: dingtalk`** (Stream Mode outbound WebSocket long connection, DM & group `@` chats, no public domain required):
+    - `client_id`, `client_secret` (required; use `${VAR}` in `./.env`).
+    - Optional: `robot_code` (defaults to `client_id`), `api_url` (default `https://api.dingtalk.com`), `oapi_url` (default `https://oapi.dingtalk.com`), `card_template_id` + `card_template_key` (default `"content"`) for AI Card streaming, `approval_card_template_id` for native Stream interactive approval card buttons (zero-template chat-reply approvals work out of the box when omitted).
+    - Exposes dynamic tools: `channel__send_file`, `channel__send_image`, `channel__dingtalk_send_card`.
   - **For `type: http`** (generic HTTP + SSE):
     - `path_prefix` (default `/channels/<name>`), `auth_token` (`${VAR}` — strongly recommended for non-loopback deployments; `Authorization: Bearer <token>`).
     - Mounted endpoints (served on `--listen` / `WEFT_LISTEN`, default `:8080`):

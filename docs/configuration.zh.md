@@ -314,7 +314,7 @@ user_env:
 
 | 字段 | 类型 / 取值 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `type`（别名 `provider`） | `feishu`（`lark`）\| `wecom`（`wxwork`、`qiwei`）\| `http`（`sse`、`api`） | *（必填）* | 渠道驱动类型。 |
+| `type`（别名 `provider`） | `feishu`（`lark`）\| `wecom`（`wxwork`、`qiwei`）\| `dingtalk`（`ding`、`dingding`）\| `http`（`sse`、`api`） | *（必填）* | 渠道驱动类型。 |
 | `enabled` | 布尔值 | `true` | `weft serve` 默认是否启动该渠道（设为 `false` 时仍可通过 `--channel <name>` 显式启动）。 |
 | `description` | 字符串 | `""` | 渠道说明，展示在 `weft channels show` 中。 |
 | `agent` | 字符串 | *（默认 Agent）* | 强绑定的单个 Agent 名称（来自 `./agents/`）。 |
@@ -327,11 +327,11 @@ user_env:
 | `allow_users` | 字符串列表（支持 `${VAR}`） | *（允许全部）* | 允许访问的用户 ID 白名单（省略或 `["*"]` 表示放行所有人）。可在对话中发送 `/whoami`（或 `/id`）获取精确用户 ID。 |
 | `allow_chats` | 字符串列表（支持 `${VAR}`） | *（允许全部）* | 允许访问的群聊 ID 白名单（省略或 `["*"]` 表示放行所有群）。可在群聊中 `@` 机器人发送 `/whoami`（或 `/id`）获取群 `chat_id`。 |
 | `approval_users` | 字符串列表（支持 `${VAR}`） | *（仅发起人）* | 可选群聊审批人白名单（`["*"]` 允许任意群成员审批）。私聊审批始终仅允许消息发起人本人操作。可在对话中发送 `/whoami`（或 `/id`）获取需要填写的审批人用户 ID。 |
-| `streaming` | 布尔值 | `true` | 是否开启流式回复（飞书 CardKit v1、企微 `msgtype: stream`、HTTP 默认 SSE）。 |
+| `streaming` | 布尔值 | `true` | 是否开启流式回复（飞书 CardKit v1、企微 `msgtype: stream`、钉钉配置 `card_template_id` 时启用 AI 卡片流式、HTTP 默认 SSE）。 |
 
 > **默认拒绝（Fail-Closed）安全原则**：
 > 1. **白名单列表（`allow_users`、`allow_chats`、`approval_users`）**：完全省略字段时采用默认开放策略（`approval_users` 默认为仅发起人）。但只要**显式配置了列表**（例如 `allow_users: ["${ADMIN_OPEN_ID}"]`）且所有条目因环境变量未设置而解析为空，`weft` 会严格**默认拒绝全部访问**，并在 `weft check` 中报错。
-> 2. **凭据字段**：所有引用了未设置 `${VAR}` 的必填凭据（`app_id`、`app_secret`、`verify_token`、`encrypt_key`、`bot_id`、`secret`、`auth_token`）在启用渠道下会触发 `weft check` 错误（禁用渠道为警告），并在运行时拒绝未鉴权流量。
+> 2. **凭据字段**：所有引用了未设置 `${VAR}` 的必填凭据（`app_id`、`app_secret`、`verify_token`、`encrypt_key`、`bot_id`、`secret`、`client_id`、`client_secret`、`auth_token`）在启用渠道下会触发 `weft check` 错误（禁用渠道为警告），并在运行时拒绝未鉴权流量。
 
 ---
 
@@ -494,6 +494,68 @@ WECOM_BOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 - **流式回复与超长续发**：优先通过 `aibot_respond_msg`（`msgtype: stream`）原生流式输出，上限约 20,000 UTF-8 字节；超出上限或需要主动续发时自动按约 4,000 UTF-8 字节拆分为 `aibot_send_msg` Markdown 消息。
 - **交互式审批卡片**：通过 `button_interaction` 类型的 `template_card` 发起审批（`task_id` 绑定审批 ID），支持 `approval_users` 校验，点击后通过 `aibot_respond_update_msg` 原地更新卡片状态，超时或 `/stop` 取消时主动推送状态通知。
 - **动态暴露工具**：`channel__send_file`、`channel__send_image`（经由 WebSocket 3 步 512 KiB 分片上传）以及 `channel__wecom_send_card`（企微智能机器人不支持的 `channel__read_history` 与 `channel__react` 会自动省略）。
+
+---
+
+### 钉钉（`type: dingtalk`）
+
+钉钉渠道采用官方 **Stream 模式（出向 WebSocket 长连接）**协议（`POST /v1.0/gateway/connections/open` → `wss://...`），无需公网域名、HTTPS 证书或入站 Webhook 地址。
+
+#### 1. 钉钉开放平台后台配置步骤
+
+1. 登录[钉钉开放平台](https://open-dev.dingtalk.com)创建**企业内部应用**，在**凭证与基础信息**页面记录 **Client ID**（AppKey）与 **Client Secret**（AppSecret）。
+2. 在**添加应用能力**中启用**机器人**，将**消息接收模式**设为 **Stream 模式**。
+3. 在**权限管理**中按需开通以下权限：
+   - **企业内机器人发送消息权限 / 媒体文件上传与下载权限**：用于单聊/群聊主动推送、`approval_users` 审批私聊通知、入站附件下载以及出站 `channel__send_file` / `channel__send_image`。
+   - **`Card.Instance.Write`** 与 **`Card.Streaming.Write`** *（可选）*：仅在配置了 `card_template_id`（AI 卡片流式输出）或 `approval_card_template_id`（原生交互卡片审批按钮）时需要开通。
+4. 在**版本管理与发布**中发布应用版本，并确保目标成员（含 `approval_users` 中的审批人）位于应用的**可用范围**内。
+
+#### 2. 渠道配置示例（`./channels/dingtalk.md`）
+
+```markdown
+---
+type: dingtalk                   # dingtalk（别名 ding / dingding）
+enabled: true
+description: 钉钉研发办公助手
+client_id: ${DINGTALK_CLIENT_ID}
+client_secret: ${DINGTALK_CLIENT_SECRET}
+# robot_code: ${DINGTALK_ROBOT_CODE}                 # 可选，默认与 client_id 相同
+# api_url: https://api.dingtalk.com                  # 可选：新版 OpenAPI 网关覆盖地址
+# oapi_url: https://oapi.dingtalk.com                # 可选：旧版 OAPI 网关覆盖地址（用于媒体上传）
+# card_template_id: 382e4302-551d-4880-bf29-a30acfab2e71.schema  # 可选：AI 卡片模板 ID（启用流式打字机卡片）
+# card_template_key: content                         # 可选：AI 卡片模板中的 Markdown 变量名（默认 content）
+# approval_card_template_id: <your-template-id>      # 可选：带 Stream 回调按钮的审批卡片模板 ID
+agent: assistant                 # 强绑定的单个 Agent（来自 ./agents/，省略时使用默认 Agent）
+approval: ask                    # ask | auto | readonly
+dm_approval: ask                 # 可选：私聊独立审批策略
+group_approval: ask              # 可选：群聊独立审批策略
+approval_timeout: 5m
+group_policy: mention            # mention（默认）| all | disabled
+allow_users: ["*"]
+allow_chats: ["*"]
+approval_users: []               # 可选群聊审批人 userId（员工工号）列表（默认仅发起人可批）
+streaming: true                  # 配置 card_template_id 时启用 AI 卡片流式（未配置时自动以 Markdown 回复）
+---
+当前对话位于钉钉客户端，请保持回复清晰简洁，优先使用标准 Markdown 标题与分点列表。
+```
+
+在 `./.env` 中添加凭据：
+
+```dotenv
+DINGTALK_CLIENT_ID=dingxxxxxxxxxxxxxxxx
+DINGTALK_CLIENT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+#### 3. 钉钉运行时行为与能力
+
+- **出向 Stream 长连接生命周期**：通过 `/v1.0/gateway/connections/open` 自动订阅 `/v1.0/im/bot/messages/get` 与 `/v1.0/card/instances/callback`，原生响应 `SYSTEM/ping` 心跳与 `SYSTEM/disconnect` 优雅重连，断线后按带抖动的指数退避（`2s`..`60s`）自动重连。
+- **身份与群聊行为**：默认使用钉钉企业员工 `userId`（`senderStaffId`，缺失时回退至 `senderId`，可通过 `/whoami` 查看）。私聊映射到 `<channel>_<userid>`；群聊映射到 `<channel>_chat_<conversationId>`。钉钉群聊仅在 `@` 机器人时推送消息（设为 `group_policy: disabled` 可禁用群聊）。
+- **入站多媒体与富文本**：支持 `text`、`richText`（图文混排，单条最多 10 张图、上限 40 MiB）、`picture`、`file`、`audio`（优先使用钉钉语音转写 `recognition` 文本，无转写时自动下载音频文件）及 `video`（经由 `/v1.0/robot/messageFiles/download` 拉取）。
+- **AI 卡片流式输出与自动降级**：配置 `card_template_id` 且 `streaming: true` 时，仅在真实 LLM 回合启动（`OnRunStart`）时延迟创建 AI 卡片（斜杠命令仍直接回复干净的 Markdown），并通过 `PUT /v1.0/card/streaming`（`isFull: true`）实时推送打字机更新与收尾。未配置模板或建卡失败时自动降级为分段 Markdown 回复（优先走 `sessionWebhook`，过期后自动切至 OpenAPI `oToMessages/batchSend` / `groupMessages/send`）。
+- **审批交互（零模板开箱可用 + 原生卡片可选）**：
+  - **零模板默认模式**（未设置 `approval_card_template_id`）：发送结构化 Markdown 审批提示（若 Agent 配置了 `approval_users`，则向每位审批人主动发送私聊 Markdown 审批请求），审批人直接在会话中回复 `y` / `a` / `n`、`同意` / `始终允许` / `拒绝` 或 `/approve <编号>` / `/always <编号>` / `/deny <编号>` 即可完成审批。
+  - **原生交互卡片模式**（配置了 `approval_card_template_id`）：以 `callbackType: "STREAM"` 投放互动审批卡片，通过 `/v1.0/card/instances/callback` 接收按钮点击（读取 `cardPrivateData.params.decision` 或按钮 actionId），并通过 `PUT /v1.0/card/instances` 原地刷新当前及同批审批人卡片状态。
+- **动态暴露工具**：`channel__send_file`、`channel__send_image`（经由 `oapi.dingtalk.com/media/upload` 上传后通过 OpenAPI `sampleFile` / `sampleImageMsg` 投递）以及 `channel__dingtalk_send_card`（发送 Markdown 卡片或单按钮 `sampleActionCard`）。
 
 ---
 

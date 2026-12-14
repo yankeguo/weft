@@ -10,8 +10,8 @@
 
 ## 核心特性
 
-- **文件系统即配置**：以 Markdown 文件定义模型（`./models/*.md`）、智能体（`./agents/*.md`）、技能（`./skills/*/SKILL.md`）、MCP 服务器（`./mcp_servers/*.md`，原生支持 `stdio`、`sse`、`streamable-http`）与渠道入口（`./channels/*.md`，原生支持 `feishu`、`wecom` 与通用 `http` SSE），支持 `${VAR}` / `${VAR:-default}` 变量插值、隔离式 `.env` 加载以及每用户独立 `user_env` 凭据。
-- **内置多渠道常驻服务（`weft serve`）**：单容器运行飞书（WebSocket 长连接免公网域名，或加密 Webhook + CardKit v1 流式卡片 + Card JSON 2.0 交互审批 + 群历史/表情/卡片/群成员工具）、企业微信智能机器人（出向 WebSocket 长连接免公网域名 + 原生流式回复 + 单聊/群聊 `@` 提及 + `template_card` 审批 + WebSocket 分片媒体上传）与通用 HTTP/SSE 渠道，采用 1:1 渠道-Agent 强绑定、按渠道真实能力动态注入 `channel__*` 工具以及对 KV Cache 友好的 `<channel_context>` 提示词注入。
+- **文件系统即配置**：以 Markdown 文件定义模型（`./models/*.md`）、智能体（`./agents/*.md`）、技能（`./skills/*/SKILL.md`）、MCP 服务器（`./mcp_servers/*.md`，原生支持 `stdio`、`sse`、`streamable-http`）与渠道入口（`./channels/*.md`，原生支持 `feishu`、`wecom`、`dingtalk` 与通用 `http` SSE），支持 `${VAR}` / `${VAR:-default}` 变量插值、隔离式 `.env` 加载以及每用户独立 `user_env` 凭据。
+- **内置多渠道常驻服务（`weft serve`）**：单容器运行飞书（WebSocket 长连接免公网域名，或加密 Webhook + CardKit v1 流式卡片 + Card JSON 2.0 交互审批 + 群历史/表情/卡片/群成员工具）、企业微信智能机器人（出向 WebSocket 长连接免公网域名 + 原生流式回复 + 单聊/群聊 `@` 提及 + `template_card` 审批 + WebSocket 分片媒体上传）、钉钉（Stream 模式出向 WebSocket 长连接免公网域名 + 可选 AI 卡片流式 + 零模板/原生卡片审批 + 媒体收发）与通用 HTTP/SSE 渠道，采用 1:1 渠道-Agent 强绑定、按渠道真实能力动态注入 `channel__*` 工具以及对 KV Cache 友好的 `<channel_context>` 提示词注入。
 - **轻量化自研多协议 LLM 层**：基于 Go 标准库 HTTP 与流式 SSE 解析器（单事件上限 32 MiB），原生支持 `openai`、`openai-responses`、`anthropic`（跨轮保留 `thinking.signature` / `redacted_thinking`）与 `gemini`（保留 `thinkingConfig` 与 `thoughtSignature`）。
 - **全屏终端 TUI**：基于 Bubble Tea + Glamour 实现实时 Markdown/代码高亮渲染、可折叠思考块（`Ctrl+T`）、工具/子智能体耗时卡片、可展开内联工具审批卡片、可滚动斜杠命令及参数补全浮层；支持 `--no-tui` 或非 TTY 管道模式自动降级为纯文本输出。
 - **引导式 `weft setup` 配置模式**：内置统一模型选择界面与 `models.dev` 实时配置向导、启动前配置检查诊断卡片、`/channels` 与 `/check` 巡检，以及 `/fix` 一键将问题注入对话快速修复。
@@ -113,7 +113,7 @@ docker run --rm -p 8080:8080 \
 ## 详细文档
 
 - [架构与核心设计](./docs/architecture.zh.md) — 单一根目录契约、容器化与 PID 1 清理器、密钥与 `user_env` 隔离模型、Linux 多 UID 沙箱、提示词装配、多协议 LLM 层、内置/渠道工具与审批机制。
-- [配置参考手册](./docs/configuration.zh.md) — `models/`、`agents/`、`skills/`、`mcp_servers/`、`user_env`、`channels/`（飞书、企业微信智能机器人、HTTP/SSE API）、`.env` 与 `weft check` 完整 Schema 与端到端配置指南。
+- [配置参考手册](./docs/configuration.zh.md) — `models/`、`agents/`、`skills/`、`mcp_servers/`、`user_env`、`channels/`（飞书、企业微信智能机器人、钉钉 Stream、HTTP/SSE API）、`.env` 与 `weft check` 完整 Schema 与端到端配置指南。
 - [CLI、TUI 与 Setup 指南](./docs/cli-and-tui.zh.md) — 子命令与参数、`weft serve` 运维指南、`weft env` 凭据管理、TUI 快捷键、对话/IM 渠道/Setup 斜杠命令以及 `weft setup` 向导流程。
 
 ## 开源协议

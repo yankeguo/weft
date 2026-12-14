@@ -202,7 +202,7 @@ When stdin and stdout are an interactive TTY (and `--no-tui` is not set), both `
 
 ### IM / Channel Mode (`weft serve`)
 
-Inside Feishu, WeCom, and HTTP channels, users can send the following slash commands directly in chat (intercepted before entering the LLM so secrets never reach `session.jsonl` or the model):
+Inside Feishu, WeCom, DingTalk, and HTTP channels, users can send the following slash commands directly in chat (intercepted before entering the LLM so secrets never reach `session.jsonl` or the model):
 
 | Command | Description |
 | --- | --- |
@@ -213,7 +213,7 @@ Inside Feishu, WeCom, and HTTP channels, users can send the following slash comm
 | `/unset <KEY>` | Remove a saved environment variable and refresh cached MCP connections. |
 | `/agent` | Display the bound agent and model for this channel (read-only; channels are 1:1 bound to a single agent). |
 | `/status` | Display channel name/type, user principal, active session ID and message count, bound agent/model, effective approval policy, and token usage. |
-| `/whoami` (`/id`) | Display your sender user ID (e.g. Feishu `open_id`, WeCom `userid`, or HTTP `user`), workspace user, channel, and chat ID for configuring `approval_users`, `allow_users`, and `allow_chats`. |
+| `/whoami` (`/id`) | Display your sender user ID (e.g. Feishu `open_id`, WeCom `userid`, DingTalk `userId`, or HTTP `user`), workspace user, channel, and chat ID for configuring `approval_users`, `allow_users`, and `allow_chats`. |
 | `/help` | Show available channel slash commands. |
 
 > **Warning — Group Chats & `/set`**: A group chat maps to a shared workspace (`<channel>_chat_<chat_id>`). Never send personal tokens with `/set` in a group chat (both visible in chat history and stored in the shared group workspace); always configure personal credentials in a **direct message** with the bot, or recall the message immediately if sent by mistake.

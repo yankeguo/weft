@@ -264,13 +264,14 @@ System Prompt 按固定确定顺序组装：
 
 | 工具 | 暴露渠道 | 说明 |
 | --- | --- | --- |
-| `channel__send_file` | 飞书、企业微信、HTTP | 从用户工作区发送文件到当前会话（HTTP 渠道触发带 `path` 字段的 `file_delivered` 事件）。 |
-| `channel__send_image` | 飞书、企业微信、HTTP | 从用户工作区发送图片（`PNG`/`JPEG`/`WebP`/`GIF`）到当前会话。 |
+| `channel__send_file` | 飞书、企业微信、钉钉、HTTP | 从用户工作区发送文件到当前会话（HTTP 渠道触发带 `path` 字段的 `file_delivered` 事件）。 |
+| `channel__send_image` | 飞书、企业微信、钉钉、HTTP | 从用户工作区发送图片（`PNG`/`JPEG`/`WebP`/`GIF`）到当前会话。 |
 | `channel__read_history` | 飞书 | 读取当前话题或会话近期消息（默认 20 条，上限 50 条）。 |
 | `channel__react` | 飞书 | 为指定消息添加表情回复（如 `THUMBSUP`、`OK`、`DONE`）。 |
 | `channel__feishu_send_card` | 飞书 | 发送带彩色标题栏与 Markdown 正文的飞书 Card JSON 2.0 结构化卡片。 |
 | `channel__feishu_list_members` | 飞书（仅群聊） | 列出当前飞书群成员（`open_id` 与昵称，默认 50，上限 100）。 |
 | `channel__wecom_send_card` | 企业微信 | 发送企业微信 `text_notice` 模板卡片（支持核心指标、键值行与跳转链接）。 |
+| `channel__dingtalk_send_card` | 钉钉 | 发送钉钉结构化 Markdown 卡片或单按钮 `sampleActionCard`。 |
 
 ### 审批策略
 
@@ -281,13 +282,13 @@ System Prompt 按固定确定顺序组装：
   - `auto`（或 `-y` / `--yes`）— 自动放行全部有副作用工具。
   - `readonly`（非 TTY stdin 默认：管道 `weft chat`、非 TTY `weft run`、非 TTY `weft setup`）— 拒绝所有有副作用工具，仅允许只读操作。
 - **多渠道常驻服务（`weft serve`，按渠道配置 `approval` / `dm_approval` / `group_approval`）**：
-  - `ask`（默认）通过异步 `ApprovalBroker` 协调：飞书发送 Card JSON 2.0 交互按钮卡片，企业微信发送 `button_interaction` `template_card`，HTTP SSE 发送 `approval_required` 事件并通过 `POST <prefix>/runs/{run_id}/approvals/{approval_id}` 回调确认。
+  - `ask`（默认）通过异步 `ApprovalBroker` 协调：飞书发送 Card JSON 2.0 交互按钮卡片，企业微信发送 `button_interaction` `template_card`，钉钉在配置 `approval_card_template_id` 时发送 Stream 交互卡片（未配置时发送零模板 Markdown 提示并通过聊天回复 `y`/`a`/`n` 或 `/approve`/`/deny` 确认），HTTP SSE 发送 `approval_required` 事件并通过 `POST <prefix>/runs/{run_id}/approvals/{approval_id}` 回调确认。
   - 支持三种决策：**仅允许本次**（`once`）、**本会话始终允许**（`session`，持久化在 `./data/channels/<name>/approvals.json`，`/new` 时清除）或**拒绝**（`deny`）。
-  - 超过 `approval_timeout`（默认 `5m`）未响应或用户触发 `/stop` / `DELETE /runs/{run_id}` 取消时，自动更新飞书审批卡片、向企业微信发送超时/取消提示，或向 HTTP SSE 推送 `approval_timeout` / `approval_canceled` 事件。
+  - 超过 `approval_timeout`（默认 `5m`）未响应或用户触发 `/stop` / `DELETE /runs/{run_id}` 取消时，自动更新飞书/钉钉审批卡片、向企业微信/钉钉发送超时或取消提示，或向 HTTP SSE 推送 `approval_timeout` / `approval_canceled` 事件。
   - 私聊审批始终校验 `operator == requester`；群聊默认仅发起人可审批，配置 `approval_users` 后按白名单鉴权。
 - **Agent 主动敏感操作审批（`approval_users` + `request_approval`）**：
   - 独立于渠道级 `approval` 模式（`ask` / `auto` / `readonly`），任何在 `./agents/<name>.md` 中配置了 `approval_users` 的 Agent（含被委派的子智能体）都会自动获得 `request_approval(title, reason, details?)` 工具。
-  - 调用后会向每位审批人单独推送一次性可交互审批卡片（飞书私聊 Card 2.0、企微私聊 `template_card` 或 HTTP SSE `kind: "agent"` 的 `approval_required` 事件），严格校验点击人属于 `agent.approval_users`（不支持通配符、不产生会话粘性），任一审批人处理、超时或取消后同步更新其余卡片并将 `APPROVED` / `DENIED` 结果返回给 Agent。
+  - 调用后会向每位审批人单独推送一次性可交互审批卡片（飞书私聊 Card 2.0、企微私聊 `template_card`、钉钉私聊卡片/Markdown 审批提示，或 HTTP SSE `kind: "agent"` 的 `approval_required` 事件），严格校验点击人属于 `agent.approval_users`（不支持通配符、不产生会话粘性），任一审批人处理、超时或取消后同步更新其余卡片并将 `APPROVED` / `DENIED` 结果返回给 Agent。
 
 ---
 

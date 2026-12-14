@@ -316,7 +316,7 @@ The relative file path under `./channels/` without `.md` becomes the channel nam
 
 | Field | Type / Values | Default | Description |
 | --- | --- | --- | --- |
-| `type` (alias `provider`) | `feishu` (`lark`) \| `wecom` (`wxwork`, `qiwei`) \| `http` (`sse`, `api`) | *(required)* | Channel driver type. |
+| `type` (alias `provider`) | `feishu` (`lark`) \| `wecom` (`wxwork`, `qiwei`) \| `dingtalk` (`ding`, `dingding`) \| `http` (`sse`, `api`) | *(required)* | Channel driver type. |
 | `enabled` | boolean | `true` | Whether `weft serve` starts this channel automatically (disabled channels can still be started explicitly via `--channel <name>`). |
 | `description` | string | `""` | Human-readable description shown in `weft channels show`. |
 | `agent` | string | *(default agent)* | Single agent name from `./agents/` bound to this channel. |
@@ -329,11 +329,11 @@ The relative file path under `./channels/` without `.md` becomes the channel nam
 | `allow_users` | list of strings (supports `${VAR}`) | *(all allowed)* | Sender ID allowlist (`["*"]` or omitted allows everyone). Run `/whoami` (or `/id`) in chat to inspect your exact sender ID. |
 | `allow_chats` | list of strings (supports `${VAR}`) | *(all allowed)* | Group chat ID allowlist (`["*"]` or omitted allows all chats). Run `/whoami` (or `/id`) in the group chat to inspect its `chat_id`. |
 | `approval_users` | list of strings (supports `${VAR}`) | *(requester only)* | Optional group approver allowlist (`["*"]` allows any group member). Direct message approvals always require the original requester. Run `/whoami` (or `/id`) in chat to get the exact user ID to put here. |
-| `streaming` | boolean | `true` | Enable streaming replies (Feishu CardKit v1, WeCom `msgtype: stream`, HTTP default SSE). |
+| `streaming` | boolean | `true` | Enable streaming replies (Feishu CardKit v1, WeCom `msgtype: stream`, DingTalk AI Card when `card_template_id` is set, HTTP default SSE). |
 
 > **Fail-closed security rules**:
 > 1. **Allowlists (`allow_users`, `allow_chats`, `approval_users`)**: Omitting a list allows default open access (or requester-only for `approval_users`). However, if a list **is configured** (e.g. `allow_users: ["${ADMIN_OPEN_ID}"]`) and **every entry resolves to empty** because the env var is unset, `weft` **fails closed** (denies all access) and reports an error in `weft check`.
-> 2. **Credentials**: Unresolved `${VAR}` credentials (`app_id`, `app_secret`, `verify_token`, `encrypt_key`, `bot_id`, `secret`, `auth_token`) fail `weft check` with an `error` for enabled channels (`warning` for disabled channels) and refuse unauthenticated traffic at runtime.
+> 2. **Credentials**: Unresolved `${VAR}` credentials (`app_id`, `app_secret`, `verify_token`, `encrypt_key`, `bot_id`, `secret`, `client_id`, `client_secret`, `auth_token`) fail `weft check` with an `error` for enabled channels (`warning` for disabled channels) and refuse unauthenticated traffic at runtime.
 
 ---
 
@@ -496,6 +496,68 @@ WECOM_BOT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 - **Streaming & overflow**: Streams natively via `aibot_respond_msg` (`msgtype: stream`) up to WeCom's ~20,000 UTF-8 byte stream cap; replies exceeding that limit (or proactive continuations) automatically chunk into `aibot_send_msg` Markdown messages (~4,000 UTF-8 bytes per chunk).
 - **Interactive approvals**: Sends a `button_interaction` `template_card` keyed by `task_id` (the approval ID), respects `approval_users`, updates the card in place via `aibot_respond_update_msg` upon click, and sends proactive timeout/cancel notices when an approval expires or `/stop` is issued.
 - **Dynamic tools exposed**: `channel__send_file`, `channel__send_image` (using 3-step 512 KiB chunked WebSocket upload), and `channel__wecom_send_card`. (`channel__read_history` and `channel__react` are not supported by the WeCom AI Bot protocol and are omitted automatically.)
+
+---
+
+### DingTalk (`type: dingtalk`)
+
+DingTalk uses the official **DingTalk Stream Mode (WebSocket outbound long connection)** protocol (`POST /v1.0/gateway/connections/open` → `wss://...`). No public domain, TLS certificate, or inbound webhook URL is required.
+
+#### 1. DingTalk Open Platform Console Setup
+
+1. Open the [DingTalk Open Platform](https://open-dev.dingtalk.com) and create an **Enterprise Internal App** (企业内部应用). Note its **Client ID** (AppKey) and **Client Secret** (AppSecret) under **Credentials & Basic Info**.
+2. Under **Add Application Capability** (添加应用能力), enable **Robot** (机器人) and set **Message Receiving Mode** (消息接收模式) to **Stream Mode** (Stream 模式).
+3. Under **Permissions** (权限管理), grant:
+   - **Robot message sending & media permissions** (企业内机器人发送消息权限 / 媒体文件上传与下载) — required for proactive DM/group messages, `approval_users` DM prompts, inbound media downloads, and outbound `channel__send_file` / `channel__send_image`.
+   - **`Card.Instance.Write`** and **`Card.Streaming.Write`** *(optional)* — only needed if you configure `card_template_id` (AI Card streaming) or `approval_card_template_id` (native interactive approval card buttons).
+4. Publish a version under **Version Management & Release** (版本管理与发布) and ensure target users (including any `approval_users`) are within the app's availability scope.
+
+#### 2. Channel Configuration (`./channels/dingtalk.md`)
+
+```markdown
+---
+type: dingtalk                   # dingtalk (aliases: ding, dingding)
+enabled: true
+description: DingTalk engineering assistant
+client_id: ${DINGTALK_CLIENT_ID}
+client_secret: ${DINGTALK_CLIENT_SECRET}
+# robot_code: ${DINGTALK_ROBOT_CODE}                 # Optional; defaults to client_id
+# api_url: https://api.dingtalk.com                  # Optional override for New OpenAPI
+# oapi_url: https://oapi.dingtalk.com                # Optional override for OAPI (media upload)
+# card_template_id: 382e4302-551d-4880-bf29-a30acfab2e71.schema  # Optional AI Card template ID for streaming
+# card_template_key: content                         # Optional Markdown variable key in AI Card template (default: content)
+# approval_card_template_id: <your-template-id>      # Optional Interactive Card template ID with Stream callback buttons
+agent: assistant                 # Strongly bound agent from ./agents/ (omit for default agent)
+approval: ask                    # ask | auto | readonly
+dm_approval: ask                 # Optional DM override
+group_approval: ask              # Optional group override
+approval_timeout: 5m
+group_policy: mention            # mention (default) | all | disabled
+allow_users: ["*"]
+allow_chats: ["*"]
+approval_users: []               # Optional group approver userId (staffId) list (defaults to requester)
+streaming: true                  # Used when card_template_id is configured (falls back to Markdown otherwise)
+---
+You are replying inside DingTalk. Keep answers structured with concise Markdown headings and bullet lists.
+```
+
+Add credentials to `./.env`:
+
+```dotenv
+DINGTALK_CLIENT_ID=dingxxxxxxxxxxxxxxxx
+DINGTALK_CLIENT_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+#### 3. DingTalk Runtime Behavior & Capabilities
+
+- **Outbound Stream lifecycle**: Registers subscriptions for `/v1.0/im/bot/messages/get` and `/v1.0/card/instances/callback` via `/v1.0/gateway/connections/open`, handles `SYSTEM/ping` heartbeats and `SYSTEM/disconnect` graceful reconnects automatically, and reconnects with jittered exponential backoff (`2s`..`60s`).
+- **Identity & group behavior**: Identifies users by DingTalk enterprise `userId` (`senderStaffId`, falling back to `senderId` when absent; inspect via `/whoami`). DMs map to `<channel>_<userid>`; groups map to `<channel>_chat_<conversationId>`. DingTalk bots only receive group messages when `@`-mentioned (`group_policy: disabled` ignores group chats).
+- **Inbound media & rich text**: Supports `text`, `richText` (text + embedded images up to 10 images / 40 MiB), `picture`, `file`, `audio` (uses speech `recognition` text directly, falling back to audio file download), and `video` via `/v1.0/robot/messageFiles/download`.
+- **AI Card streaming & Markdown fallback**: When `card_template_id` is configured and `streaming: true`, turns lazily create an AI Card (`createAndDeliver`) on `OnRunStart` (so instant slash commands stay fast Markdown replies), stream updates via `PUT /v1.0/card/streaming` (`isFull: true`), and finalize cleanly. If `card_template_id` is omitted or card creation fails, replies automatically fall back to chunked Markdown via `sessionWebhook` (with automatic fallback to OpenAPI `oToMessages/batchSend` / `groupMessages/send` when the webhook expires).
+- **Approvals (zero-template & native card)**:
+  - **Zero-template default** (no `approval_card_template_id`): Sends structured Markdown approval prompts (and proactive DMs to each user in an agent's `approval_users`) that approvers can resolve directly in chat via `y` / `a` / `n`, `同意` / `始终允许` / `拒绝`, or `/approve <id>` / `/always <id>` / `/deny <id>`.
+  - **Native interactive cards** (when `approval_card_template_id` is set): Sends interactive cards with `callbackType: "STREAM"`, handles `/v1.0/card/instances/callback` clicks (reading `cardPrivateData.params.decision` or action IDs), and updates clicked/sibling cards in place via `PUT /v1.0/card/instances`.
+- **Dynamic tools exposed**: `channel__send_file`, `channel__send_image` (uploaded via `oapi.dingtalk.com/media/upload` and delivered via OpenAPI `sampleFile` / `sampleImageMsg`), and `channel__dingtalk_send_card` (Markdown card or single-button `sampleActionCard`).
 
 ---
 

@@ -406,6 +406,8 @@ func TestLoadChannelsAndValidate(t *testing.T) {
 		"FS_APP_SECRET=fs_secret_val",
 		"WC_BOT_ID=aibot_123456",
 		"WC_BOT_SECRET=wc_secret_val",
+		"DT_CLIENT_ID=ding_cid_123",
+		"DT_CLIENT_SECRET=dt_secret_val",
 		"HTTP_TOK=http_tok_val",
 	}, "\n")+"\n")
 	writeFile(t, filepath.Join(root, "models", "m.md"), "---\nprovider: openai\nmodel: gpt-5\ndefault: true\n---\n")
@@ -452,6 +454,15 @@ welcome_message: 你好，我是企微智能助手
 ---
 Keep answers concise for WeCom AI Bot.
 `)
+	writeFile(t, filepath.Join(root, "channels", "ding.md"), `---
+type: dingtalk
+client_id: ${DT_CLIENT_ID}
+client_secret: ${DT_CLIENT_SECRET}
+card_template_id: 382e4302-551d-4880-bf29-a30acfab2e71.schema
+agent: default
+---
+Keep answers crisp for DingTalk.
+`)
 	writeFile(t, filepath.Join(root, "channels", "api.md"), `---
 type: http
 path_prefix: /api/v1
@@ -467,8 +478,8 @@ auth_token: ${HTTP_TOK}
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if len(reg.Channels) != 4 {
-		t.Fatalf("expected 4 channels, got %d (%v)", len(reg.Channels), reg.ChannelNames())
+	if len(reg.Channels) != 5 {
+		t.Fatalf("expected 5 channels, got %d (%v)", len(reg.Channels), reg.ChannelNames())
 	}
 
 	fs := reg.Channels["feishu"]
@@ -499,6 +510,14 @@ auth_token: ${HTTP_TOK}
 		t.Fatalf("unexpected default ws_url: %q", wc.EffectiveWeComWSURL())
 	}
 
+	dt := reg.Channels["ding"]
+	if dt == nil || dt.Type != ChannelTypeDingTalk || dt.ClientID != "ding_cid_123" || dt.ClientSecret != "dt_secret_val" || dt.EffectiveDingTalkRobotCode() != "ding_cid_123" || dt.EffectiveDingTalkCardTemplateKey() != "content" {
+		t.Fatalf("unexpected dingtalk channel: %+v", dt)
+	}
+	if dt.EffectiveDingTalkAPIURL() != "https://api.dingtalk.com" || dt.EffectiveDingTalkOAPIURL() != "https://oapi.dingtalk.com" {
+		t.Fatalf("unexpected default dingtalk URLs: api=%q oapi=%q", dt.EffectiveDingTalkAPIURL(), dt.EffectiveDingTalkOAPIURL())
+	}
+
 	diags := reg.Validate()
 	if len(diags) != 0 {
 		t.Fatalf("expected clean validation, got %v", diags)
@@ -519,6 +538,14 @@ path_prefix: /api/v1
 auth_token: literal_http_secret
 ---
 `)
+	writeFile(t, filepath.Join(root, "channels", "bad3.md"), `---
+type: ding
+api_url: ftp://invalid
+client_id: ding_cid_123
+client_secret: literal_dt_secret
+app_key: wrong_field
+---
+`)
 	reg2, err := Load(root)
 	if err != nil {
 		t.Fatalf("Load2 failed: %v", err)
@@ -536,6 +563,10 @@ auth_token: literal_http_secret
 		`shares the same bot_id`,
 		`auth_token appears to contain a hardcoded secret`,
 		`conflicts with channel "api"`,
+		`invalid api_url`,
+		`client_secret appears to contain a hardcoded secret`,
+		`shares the same client_id`,
+		`did you mean 'client_id'`,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected diagnostic %q in:\n%s", want, joined)
