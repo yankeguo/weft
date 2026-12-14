@@ -191,6 +191,7 @@ weft sessions --all-users
 | `/image <path> [prompt] \| clear` | 附加本地图片（附带提示词则立即发送，否则暂存供下一条消息携带），或 `clear` 清空暂存图片。 |
 | `/reload` | 从启动根目录热重载 `./models`、`./agents`、`./skills`、`./mcp_servers`、`./channels` 与 `./.env`。 |
 | `/user` | 查看根目录、当前用户、工作区路径、会话目录与图片资产数。 |
+| `/whoami`（`/id`） | 查看当前用户 ID（若 `user.yaml` 中记录了渠道与外部 ID 也会一并显示）。 |
 | `/sessions` | 列出当前用户已保存的会话。 |
 | `/resume <id\|last>` | 恢复并切换至已有会话（同步还原历史记录与绑定 Agent，并关闭旧会话的会话级 MCP 连接）。 |
 | `/new` / `/clear` | 清空暂存图片、关闭会话级 MCP 连接并开启全新会话。 |
@@ -212,6 +213,7 @@ weft sessions --all-users
 | `/unset <KEY>` | 删除已保存的环境变量并刷新缓存的 MCP 连接。 |
 | `/agent` | 查看当前渠道绑定的 Agent 与模型（只读；渠道与 Agent 为 1:1 强绑定）。 |
 | `/status` | 查看渠道名称/类型、用户标识、当前会话 ID 与消息数、绑定 Agent/模型、生效审批策略与 Token 用量。 |
+| `/whoami`（`/id`） | 查看当前发送者用户 ID（如飞书 `open_id`、企微 `userid` 或 HTTP `user`）、工作区用户、渠道与会话 `chat_id`，便于填写 `approval_users`、`allow_users` 与 `allow_chats`。 |
 | `/help` | 查看渠道可用斜杠命令说明。 |
 
 > **安全提醒 —— 群聊与 `/set`**：群聊会映射到共享工作区（`<channel>_chat_<chat_id>`）。请**切勿在群聊中使用 `/set` 提交个人令牌**（消息既会被群成员看到，也会写入群共享工作区）；个人凭据请务必在机器人**单聊（私聊）**中配置，如在群内误发请立即撤回。

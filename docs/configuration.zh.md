@@ -322,9 +322,9 @@ user_env:
 | `approval_timeout` | Go duration | `5m` | IM/HTTP 交互式审批等待超时时间，超时自动拒绝该次工具调用。 |
 | `group_policy` | `mention` \| `all` \| `disabled` | `mention` | 群聊触发规则（`mention`：仅响应 `@` 提及；`all`：响应所有群消息；`disabled`：禁用群聊）。 |
 | `session_scope` | `thread` \| `chat` | `thread` | 会话隔离粒度（`thread`：在平台支持时按话题/线程隔离；`chat`：整群或单聊共用同一会话）。 |
-| `allow_users` | 字符串列表（支持 `${VAR}`） | *（允许全部）* | 允许访问的用户 ID 白名单（省略或 `["*"]` 表示放行所有人）。 |
-| `allow_chats` | 字符串列表（支持 `${VAR}`） | *（允许全部）* | 允许访问的群聊 ID 白名单（省略或 `["*"]` 表示放行所有群）。 |
-| `approval_users` | 字符串列表（支持 `${VAR}`） | *（仅发起人）* | 可选群聊审批人白名单（`["*"]` 允许任意群成员审批）。私聊审批始终仅允许消息发起人本人操作。 |
+| `allow_users` | 字符串列表（支持 `${VAR}`） | *（允许全部）* | 允许访问的用户 ID 白名单（省略或 `["*"]` 表示放行所有人）。可在对话中发送 `/whoami`（或 `/id`）获取精确用户 ID。 |
+| `allow_chats` | 字符串列表（支持 `${VAR}`） | *（允许全部）* | 允许访问的群聊 ID 白名单（省略或 `["*"]` 表示放行所有群）。可在群聊中 `@` 机器人发送 `/whoami`（或 `/id`）获取群 `chat_id`。 |
+| `approval_users` | 字符串列表（支持 `${VAR}`） | *（仅发起人）* | 可选群聊审批人白名单（`["*"]` 允许任意群成员审批）。私聊审批始终仅允许消息发起人本人操作。可在对话中发送 `/whoami`（或 `/id`）获取需要填写的审批人用户 ID。 |
 | `streaming` | 布尔值 | `true` | 是否开启流式回复（飞书 CardKit v1、企微 `msgtype: stream`、HTTP 默认 SSE）。 |
 
 > **默认拒绝（Fail-Closed）安全原则**：
@@ -394,7 +394,7 @@ FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 - **身份与工作区隔离**：私聊映射到 `<channel>_<open_id>`（1 人 1 UID/工作区）；群聊映射到 `<channel>_chat_<chat_id>`。
 - **精确群聊 `@` 识别**：启动时通过 `GET /open-apis/bot/v3/info` 拉取机器人自身的 `open_id`，在 `group_policy: mention` 下忽略 `@他人` 与 `@所有人`，仅剥离机器人的 `@_user_N` 占位符并还原其他被提及用户的昵称。
-- **延迟流式卡片与表情状态**：流式卡片与 👀 → ✅ 表情回应延迟至 `OnRunStart` 才启动，确保斜杠命令（`/help`、`/status`、`/env`、`/set`、`/new`）只发送一张干净的回复卡片，不闪烁 `"思考中…"` 或残留表情。
+- **延迟流式卡片与表情状态**：流式卡片与 👀 → ✅ 表情回应延迟至 `OnRunStart` 才启动，确保斜杠命令（`/help`、`/status`、`/whoami`、`/env`、`/set`、`/new`）只发送一张干净的回复卡片，不闪烁 `"思考中…"` 或残留表情。
 - **长文本自动分片与话题回复**：正文超出飞书 30 KB 卡片上限的安全阈值（约 24 KB）时自动拆分为多张续卡；话题内回复自动保留 `thread_id`，并与 `channel__read_history` 协同工作。
 - **交互审批卡片**：采用 Card JSON 2.0 渲染按钮（`允许一次` / `本会话始终允许` / `拒绝`），点击确认、超时或执行 `/stop` 取消后原地更新卡片状态。
 - **Webhook 加密校验（`mode: webhook`）**：配置 `encrypt_key` 后自动执行常量时间 `X-Lark-Signature`（`hex(SHA256(timestamp + nonce + encrypt_key + rawBody))`）验签与 AES-256-CBC 解密，并拒绝明文降级攻击。

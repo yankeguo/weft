@@ -173,7 +173,7 @@ Every `weft` root directory follows a strict, container-friendly layout:
   - `approval`, `dm_approval`, `group_approval` (optional: `ask` | `auto` | `readonly`, default `ask`): tool approval policy for interactive approval cards / HTTP callbacks.
   - `approval_timeout` (optional duration, default `5m`).
   - `group_policy` (optional: `mention` | `all` | `disabled`, default `mention`), `session_scope` (`thread` | `chat`, default `thread`).
-  - `allow_users`, `allow_chats`, `approval_users` (optional string lists; empty or `["*"]` allows all).
+  - `allow_users`, `allow_chats`, `approval_users` (optional string lists; empty or `["*"]` allows all; users can run `/whoami` or `/id` in chat to inspect their exact sender ID and chat ID).
   - `streaming` (bool, default `true`): enable CardKit / SSE streaming where supported.
   - **For `type: feishu`**:
     - `mode`: `websocket` (default, no public domain required) | `webhook`.

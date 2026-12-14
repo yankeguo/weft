@@ -1180,8 +1180,10 @@ func TestCLIREPLAndTUIControllerCommands(t *testing.T) {
 		t.Fatalf("expected plain banner to mention missing user_env:\n%s", out.String())
 	}
 
-	// 2. Plain REPL slash commands (/env table, /mcp missing user_env, /prompt UnavailableMCP, /set, /unset, /help).
-	for _, cmd := range []string{"/help", "/agent", "/thinking", "/thinking high", "/tools", "/skills", "/mcp", "/env", "/prompt", "/user", "/sessions", "/usage", "/set\tEXTRA_KEY extra-val-12345678", "/unset EXTRA_KEY", "/unset NOT_SET"} {
+	// 2. Plain REPL slash commands (/env table, /mcp missing user_env, /prompt UnavailableMCP, /set, /unset, /help, /whoami, /id).
+	st.uctx.Meta.Channel = "feishu"
+	st.uctx.Meta.ExternalID = "ou_alice_ext"
+	for _, cmd := range []string{"/help", "/agent", "/thinking", "/thinking high", "/tools", "/skills", "/mcp", "/env", "/prompt", "/user", "/whoami", "/id", "/sessions", "/usage", "/set\tEXTRA_KEY extra-val-12345678", "/unset EXTRA_KEY", "/unset NOT_SET"} {
 		out.Reset()
 		quit, herr := st.handleSlashCommand(context.Background(), cmd)
 		if herr != nil || quit {
@@ -1190,8 +1192,12 @@ func TestCLIREPLAndTUIControllerCommands(t *testing.T) {
 		got := out.String()
 		switch cmd {
 		case "/help":
-			if !strings.Contains(got, "./channels") {
-				t.Fatalf("plain /help missing ./channels:\n%s", got)
+			if !strings.Contains(got, "./channels") || !strings.Contains(got, "/whoami") {
+				t.Fatalf("plain /help missing ./channels or /whoami:\n%s", got)
+			}
+		case "/whoami", "/id":
+			if !strings.Contains(got, "User ID: alice") || !strings.Contains(got, "Channel: feishu") || !strings.Contains(got, "External ID: ou_alice_ext") {
+				t.Fatalf("plain %s unexpected output:\n%s", cmd, got)
 			}
 		case "/mcp":
 			if !strings.Contains(got, "missing user_env: MCP_TOK") {
@@ -1243,13 +1249,21 @@ func TestCLIREPLAndTUIControllerCommands(t *testing.T) {
 		t.Fatalf("expected success removing CUSTOM_KEY, got %+v", ures)
 	}
 
-	// TUI /mcp, /reload (with channel count), /prompt (with UnavailableMCP), /env, /help, /skills, /tools, /agent, /thinking, /user, /sessions, /usage, /new, /exit.
-	for _, cmd := range []string{"/help", "/agent", "/thinking", "/thinking low", "/tools", "/skills", "/mcp", "/env", "/reload", "/user", "/sessions", "/usage", "/prompt", "/new"} {
+	// TUI /mcp, /reload (with channel count), /prompt (with UnavailableMCP), /env, /help, /skills, /tools, /agent, /thinking, /user, /whoami, /id, /sessions, /usage, /new, /exit.
+	for _, cmd := range []string{"/help", "/agent", "/thinking", "/thinking low", "/tools", "/skills", "/mcp", "/env", "/reload", "/user", "/whoami", "/id", "/sessions", "/usage", "/prompt", "/new"} {
 		r := ctrl.HandleCommand(context.Background(), cmd)
 		if r.IsError {
 			t.Fatalf("TUI HandleCommand(%q) error: %s", cmd, r.Output)
 		}
 		switch cmd {
+		case "/help":
+			if !strings.Contains(r.Output, "/whoami") {
+				t.Fatalf("TUI /help missing /whoami:\n%s", r.Output)
+			}
+		case "/whoami", "/id":
+			if !strings.Contains(r.Output, "`alice`") || !strings.Contains(r.Output, "`feishu`") || !strings.Contains(r.Output, "`ou_alice_ext`") {
+				t.Fatalf("TUI %s unexpected output:\n%s", cmd, r.Output)
+			}
 		case "/mcp":
 			if !strings.Contains(r.Output, "missing user_env: MCP_TOK") {
 				t.Fatalf("TUI /mcp missing user_env status:\n%s", r.Output)

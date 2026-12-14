@@ -191,6 +191,7 @@ When stdin and stdout are an interactive TTY (and `--no-tui` is not set), both `
 | `/image <path> [prompt] \| clear` | Attach a local image (sends immediately if prompt is provided, else queues for next message), or `clear` queued attachments. |
 | `/reload` | Hot-reload `./models`, `./agents`, `./skills`, `./mcp_servers`, `./channels`, and `./.env` from the startup weft root. |
 | `/user` | Show root dir, active user, workspace, session directory, and asset count. |
+| `/whoami` (`/id`) | Show the current user ID (plus channel/external ID if recorded in `user.yaml`). |
 | `/sessions` | List saved sessions for the current user. |
 | `/resume <id\|last>` | Load and switch to an existing session (restoring history and bound agent, closing previous session-scoped MCP connections). |
 | `/new` / `/clear` | Clear pending images, close session-scoped MCP connections, and start a fresh session. |
@@ -212,6 +213,7 @@ Inside Feishu, WeCom, and HTTP channels, users can send the following slash comm
 | `/unset <KEY>` | Remove a saved environment variable and refresh cached MCP connections. |
 | `/agent` | Display the bound agent and model for this channel (read-only; channels are 1:1 bound to a single agent). |
 | `/status` | Display channel name/type, user principal, active session ID and message count, bound agent/model, effective approval policy, and token usage. |
+| `/whoami` (`/id`) | Display your sender user ID (e.g. Feishu `open_id`, WeCom `userid`, or HTTP `user`), workspace user, channel, and chat ID for configuring `approval_users`, `allow_users`, and `allow_chats`. |
 | `/help` | Show available channel slash commands. |
 
 > **Warning — Group Chats & `/set`**: A group chat maps to a shared workspace (`<channel>_chat_<chat_id>`). Never send personal tokens with `/set` in a group chat (both visible in chat history and stored in the shared group workspace); always configure personal credentials in a **direct message** with the bot, or recall the message immediately if sent by mistake.

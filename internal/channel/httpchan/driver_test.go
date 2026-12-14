@@ -832,15 +832,25 @@ func TestHTTPChannelSSEKeepaliveNonDeltaAndSlashCommand(t *testing.T) {
 		t.Fatalf("expected Finish text fallback for non-delta provider, got:\n%s", s)
 	}
 
-	// 2. Slash command /help over SSE emits text_delta + turn_end(command).
+	// 2. Slash command /help and /whoami over SSE emit text_delta + turn_end(command).
 	helpResp, err := http.Post(ts.URL+"/channels/sse/turns?stream=true", "application/json", strings.NewReader(`{"user":"alice","text":"/help"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	helpBody, _ := io.ReadAll(helpResp.Body)
 	helpResp.Body.Close()
-	if !strings.Contains(string(helpBody), `"stop_reason":"command"`) || !strings.Contains(string(helpBody), "Available commands") {
+	if !strings.Contains(string(helpBody), `"stop_reason":"command"`) || !strings.Contains(string(helpBody), "Available commands") || !strings.Contains(string(helpBody), "/whoami") {
 		t.Fatalf("unexpected /help SSE output:\n%s", string(helpBody))
+	}
+
+	whoamiResp, err := http.Post(ts.URL+"/channels/sse/turns?stream=true", "application/json", strings.NewReader(`{"user":"alice","text":"/whoami"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	whoamiBody, _ := io.ReadAll(whoamiResp.Body)
+	whoamiResp.Body.Close()
+	if !strings.Contains(string(whoamiBody), `"stop_reason":"command"`) || !strings.Contains(string(whoamiBody), "User ID: `alice`") {
+		t.Fatalf("unexpected /whoami SSE output:\n%s", string(whoamiBody))
 	}
 }
 

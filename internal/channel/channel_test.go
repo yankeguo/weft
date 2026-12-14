@@ -918,7 +918,7 @@ func TestRouterSecurityACLsApprovalOverrideAndSetProtections(t *testing.T) {
 	rt.HandleMessage(context.Background(), InboundMessage{
 		ChannelName: "api", SenderID: "alice", ChatID: "c-help", Text: "/help", ExplicitResponder: rHelp,
 	})
-	for _, want := range []string{"/agent", "/cancel", "/clear", "/status", "/env"} {
+	for _, want := range []string{"/agent", "/cancel", "/clear", "/status", "/env", "/whoami", "/id"} {
 		if !strings.Contains(rHelp.finalText, want) {
 			t.Fatalf("/help missing %q:\n%s", want, rHelp.finalText)
 		}
@@ -1439,5 +1439,188 @@ func TestChannelToolsHelpersStreamBufferAndUTF8(t *testing.T) {
 	}, nil, nil)
 	if strings.Count(strings.ToLower(meta), "</message_meta>") != 1 {
 		t.Fatalf("FormatInboundUserText did not neutralize </message_meta> injection:\n%s", meta)
+	}
+}
+
+func TestSlashWhoamiAndID(t *testing.T) {
+	root := t.TempDir()
+	reg := &config.Registry{
+		RootDir: root,
+		Models: map[string]*config.ModelConfig{
+			"m1": {Name: "m1", Provider: config.ProviderOpenAI, Tools: true, Default: true},
+		},
+		Agents: map[string]*config.AgentConfig{
+			"default": {Name: "default", Model: "m1", MaxTurns: 5, Default: true},
+		},
+		Skills:     map[string]*config.SkillConfig{},
+		MCPServers: map[string]*config.MCPServerConfig{},
+		Channels:   map[string]*config.ChannelConfig{},
+	}
+
+	feishuDrv := &mockDriver{
+		cfg: &config.ChannelConfig{Name: "feishu", Type: config.ChannelTypeFeishu, Enabled: true},
+	}
+	wecomDrv := &mockDriver{
+		cfg: &config.ChannelConfig{Name: "wecom", Type: config.ChannelTypeWeCom, Enabled: true},
+	}
+	httpDrv := &mockDriver{
+		cfg: &config.ChannelConfig{Name: "api", Type: config.ChannelTypeHTTP, Enabled: true},
+	}
+
+	var llmCalls atomic.Int32
+	rt, err := NewRuntime(RuntimeOptions{
+		Registry:      reg,
+		Drivers:       []Driver{feishuDrv, wecomDrv, httpDrv},
+		IsolationMode: sandbox.ModeOff,
+		ProviderFactory: func(*config.ModelConfig) (llm.Provider, error) {
+			return &fakeLLM{fn: func(_ context.Context, _ *llm.GenerateRequest) (*llm.Response, error) {
+				llmCalls.Add(1)
+				return &llm.Response{
+					Message:    llm.Message{Role: llm.RoleAssistant, Parts: []llm.ContentPart{llm.TextPart("unexpected")}},
+					StopReason: "stop",
+				}, nil
+			}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+
+	// 1. Feishu DM via /whoami and /WHOAMI (case-insensitive) — read-only, no thread binding created.
+	rDM := &mockResponder{}
+	rt.HandleMessage(context.Background(), InboundMessage{
+		ChannelName:       "feishu",
+		ChannelType:       config.ChannelTypeFeishu,
+		MessageID:         "m_dm_1",
+		ChatID:            "oc_dm_1",
+		SenderID:          "ou_alice",
+		Text:              "/WHOAMI",
+		ExplicitResponder: rDM,
+	})
+	if rDM.finalErr != nil {
+		t.Fatalf("/WHOAMI error: %v", rDM.finalErr)
+	}
+	for _, want := range []string{
+		"User ID: `ou_alice`",
+		"Workspace User: `feishu_ou_alice`",
+		"Channel: `feishu` (feishu · direct message)",
+		"Chat ID: `oc_dm_1`",
+		"Use `ou_alice` for `approval_users` / `allow_users` in `./channels/feishu.md`.",
+	} {
+		if !strings.Contains(rDM.finalText, want) {
+			t.Fatalf("Feishu DM /WHOAMI missing %q:\n%s", want, rDM.finalText)
+		}
+	}
+	if strings.Contains(rDM.finalText, "allow_chats") {
+		t.Fatalf("Feishu DM /whoami should not suggest allow_chats:\n%s", rDM.finalText)
+	}
+	if _, ok := rt.StateStoreFor("feishu").GetThread("feishu_ou_alice\x00oc_dm_1"); ok {
+		t.Fatalf("/whoami must not create a thread binding")
+	}
+
+	// 2. Feishu Group via /id — reports sender ID separately from shared group workspace user and suggests allow_chats.
+	rGrp := &mockResponder{}
+	rt.HandleMessage(context.Background(), InboundMessage{
+		ChannelName:       "feishu",
+		ChannelType:       config.ChannelTypeFeishu,
+		MessageID:         "m_grp_1",
+		ChatID:            "oc_team",
+		IsGroup:           true,
+		MentionedBot:      true,
+		SenderID:          "ou_bob",
+		SenderName:        "Bob",
+		Text:              "/id",
+		ExplicitResponder: rGrp,
+	})
+	if rGrp.finalErr != nil {
+		t.Fatalf("Feishu group /id error: %v", rGrp.finalErr)
+	}
+	for _, want := range []string{
+		"User ID: `ou_bob`",
+		"Sender Name: `Bob`",
+		"Workspace User: `feishu_chat_oc_team`",
+		"Channel: `feishu` (feishu · group chat)",
+		"Chat ID: `oc_team`",
+		"Use `ou_bob` for `approval_users` / `allow_users`, and `oc_team` for `allow_chats` in `./channels/feishu.md`.",
+	} {
+		if !strings.Contains(rGrp.finalText, want) {
+			t.Fatalf("Feishu group /id missing %q:\n%s", want, rGrp.finalText)
+		}
+	}
+
+	// 3. WeCom DM via /whoami.
+	rWeCom := &mockResponder{}
+	rt.HandleMessage(context.Background(), InboundMessage{
+		ChannelName:       "wecom",
+		ChannelType:       config.ChannelTypeWeCom,
+		MessageID:         "w_1",
+		ChatID:            "zhangsan",
+		SenderID:          "zhangsan",
+		Text:              "/whoami",
+		ExplicitResponder: rWeCom,
+	})
+	for _, want := range []string{
+		"User ID: `zhangsan`",
+		"Workspace User: `wecom_zhangsan`",
+		"Channel: `wecom` (wecom · direct message)",
+		"`./channels/wecom.md`",
+	} {
+		if !strings.Contains(rWeCom.finalText, want) {
+			t.Fatalf("WeCom DM /whoami missing %q:\n%s", want, rWeCom.finalText)
+		}
+	}
+
+	// 4. HTTP DM without ChatID.
+	rHTTP := &mockResponder{}
+	rt.HandleMessage(context.Background(), InboundMessage{
+		ChannelName:       "api",
+		ChannelType:       config.ChannelTypeHTTP,
+		SenderID:          "alice",
+		UserOverride:      "alice",
+		Text:              "/whoami",
+		ExplicitResponder: rHTTP,
+	})
+	for _, want := range []string{
+		"User ID: `alice`",
+		"Workspace User: `alice`",
+		"Channel: `api` (http · direct message)",
+		"Use `alice` for `approval_users` / `allow_users` in `./channels/api.md`.",
+	} {
+		if !strings.Contains(rHTTP.finalText, want) {
+			t.Fatalf("HTTP DM /whoami missing %q:\n%s", want, rHTTP.finalText)
+		}
+	}
+	if strings.Contains(rHTTP.finalText, "Chat ID:") {
+		t.Fatalf("HTTP DM without ChatID should omit Chat ID line:\n%s", rHTTP.finalText)
+	}
+
+	// 5. Backticks & newlines in untrusted SenderID are safely fenced and kept single-line.
+	rSafe := &mockResponder{}
+	rt.HandleMessage(context.Background(), InboundMessage{
+		ChannelName:       "api",
+		ChannelType:       config.ChannelTypeHTTP,
+		SenderID:          "bad`id\nspoof",
+		UserOverride:      "safe_user",
+		Text:              "/id",
+		ExplicitResponder: rSafe,
+	})
+	if !strings.Contains(rSafe.finalText, "User ID: ``bad`id spoof``") {
+		t.Fatalf("expected backtick/newline-safe inline code, got:\n%s", rSafe.finalText)
+	}
+
+	// 6. Empty SenderID gracefully reports (unknown).
+	rEmpty := &mockResponder{}
+	rt.HandleMessage(context.Background(), InboundMessage{
+		ChannelName:       "api",
+		ChannelType:       config.ChannelTypeHTTP,
+		Text:              "/whoami",
+		ExplicitResponder: rEmpty,
+	})
+	if !strings.Contains(rEmpty.finalText, "User ID: `(unknown)`") {
+		t.Fatalf("expected (unknown) for empty SenderID, got:\n%s", rEmpty.finalText)
+	}
+
+	if llmCalls.Load() != 0 {
+		t.Fatalf("/whoami or /id must never invoke the LLM, got %d call(s)", llmCalls.Load())
 	}
 }

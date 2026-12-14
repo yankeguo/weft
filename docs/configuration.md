@@ -324,9 +324,9 @@ The relative file path under `./channels/` without `.md` becomes the channel nam
 | `approval_timeout` | Go duration | `5m` | How long an interactive IM/HTTP approval prompt waits before timing out and denying the tool call. |
 | `group_policy` | `mention` \| `all` \| `disabled` | `mention` | Group activation rule (`mention`: respond only when `@`-mentioned; `all`: respond to every group message; `disabled`: ignore group chats). |
 | `session_scope` | `thread` \| `chat` | `thread` | Session boundary (`thread`: separate sessions per thread/topic when supported; `chat`: single shared session per chat). |
-| `allow_users` | list of strings (supports `${VAR}`) | *(all allowed)* | Sender ID allowlist (`["*"]` or omitted allows everyone). |
-| `allow_chats` | list of strings (supports `${VAR}`) | *(all allowed)* | Group chat ID allowlist (`["*"]` or omitted allows all chats). |
-| `approval_users` | list of strings (supports `${VAR}`) | *(requester only)* | Optional group approver allowlist (`["*"]` allows any group member). Direct message approvals always require the original requester. |
+| `allow_users` | list of strings (supports `${VAR}`) | *(all allowed)* | Sender ID allowlist (`["*"]` or omitted allows everyone). Run `/whoami` (or `/id`) in chat to inspect your exact sender ID. |
+| `allow_chats` | list of strings (supports `${VAR}`) | *(all allowed)* | Group chat ID allowlist (`["*"]` or omitted allows all chats). Run `/whoami` (or `/id`) in the group chat to inspect its `chat_id`. |
+| `approval_users` | list of strings (supports `${VAR}`) | *(requester only)* | Optional group approver allowlist (`["*"]` allows any group member). Direct message approvals always require the original requester. Run `/whoami` (or `/id`) in chat to get the exact user ID to put here. |
 | `streaming` | boolean | `true` | Enable streaming replies (Feishu CardKit v1, WeCom `msgtype: stream`, HTTP default SSE). |
 
 > **Fail-closed security rules**:
@@ -396,7 +396,7 @@ FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 - **Identity isolation**: DMs map to `<channel>_<open_id>` (1 person = 1 workspace/UID); groups map to `<channel>_chat_<chat_id>`.
 - **Precise group `@mention` detection**: Fetches the bot's own `open_id` via `GET /open-apis/bot/v3/info` at startup so `group_policy: mention` ignores `@SomeoneElse` and `@all`, strips only the bot's `@_user_N` placeholder, and restores other mentioned users' display names.
-- **Lazy streaming & reactions**: Streaming cards and 👀 → ✅ reactions start lazily on `OnRunStart`, so slash commands (`/help`, `/status`, `/env`, `/set`, `/new`) reply cleanly with a single card without flashing `"思考中…"` or stale reactions.
+- **Lazy streaming & reactions**: Streaming cards and 👀 → ✅ reactions start lazily on `OnRunStart`, so slash commands (`/help`, `/status`, `/whoami`, `/env`, `/set`, `/new`) reply cleanly with a single card without flashing `"思考中…"` or stale reactions.
 - **Long responses & threads**: Responses exceeding Feishu's ~24 KB safe Markdown budget (under the 30 KB card limit) are automatically split across continuation cards. Thread replies preserve `thread_id` and work with `channel__read_history`.
 - **Interactive approvals**: Card JSON 2.0 approval cards (`Allow Once` / `Allow for Session` / `Deny`) are patched in place upon click, timeout, or `/stop` cancellation.
 - **Webhook security (`mode: webhook`)**: When `encrypt_key` is configured, `weft` verifies `X-Lark-Signature` (`hex(SHA256(timestamp + nonce + encrypt_key + rawBody))` in constant time), decrypts AES-256-CBC payloads, and rejects plaintext downgrade attempts.

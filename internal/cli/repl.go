@@ -289,6 +289,7 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
   /image <path> [prompt]     Attach a local image (or '/image clear' to unstage pending images)
   /reload                    Hot-reload ./models, ./agents, ./skills, ./mcp_servers, ./channels, ./.env
   /user                      Show active user, workspace, session directory, and asset count
+  /whoami                    Show current user ID (alias: /id)
   /sessions                  List sessions for the current user
   /resume <id|last>          Switch to an existing session
   /new                       Start a fresh session
@@ -464,6 +465,16 @@ func (st *replState) handleSlashCommand(ctx context.Context, line string) (bool,
 		fmt.Fprintf(st.app.Stdout, "Session:     %s\n", st.sess.Meta.ID)
 		fmt.Fprintf(st.app.Stdout, "Session Dir: %s\n", st.sess.Dir)
 		fmt.Fprintf(st.app.Stdout, "Assets:      %d file(s)\n", st.sess.AssetCount())
+		return false, nil
+
+	case "/whoami", "/id":
+		fmt.Fprintf(st.app.Stdout, "User ID: %s\n", st.uctx.User)
+		if ch := strings.TrimSpace(st.uctx.Meta.Channel); ch != "" {
+			fmt.Fprintf(st.app.Stdout, "Channel: %s\n", ch)
+		}
+		if ext := strings.TrimSpace(st.uctx.Meta.ExternalID); ext != "" {
+			fmt.Fprintf(st.app.Stdout, "External ID: %s\n", ext)
+		}
 		return false, nil
 
 	case "/sessions":
@@ -800,6 +811,29 @@ func wrapMarkdownFence(body, lang string) string {
 	return fence + lang + "\n" + body + "\n" + fence
 }
 
+func formatInlineCode(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	fence := strings.Repeat("`", maxRun+1)
+	if len(s) > 0 && (s[0] == '`' || s[len(s)-1] == '`' || (maxRun > 0 && (s[0] == ' ' || s[len(s)-1] == ' '))) {
+		return fence + " " + s + " " + fence
+	}
+	return fence + s + fence
+}
+
 var chatSlashCommands = []tui.SlashCommand{
 	{Name: "/agent", ArgsHint: "[name]", Description: "Show active agent & bound model, or switch agent"},
 	{Name: "/thinking", ArgsHint: "[effort]", Description: "Override thinking effort (none|minimal|low|medium|high|xhigh|max)"},
@@ -813,6 +847,7 @@ var chatSlashCommands = []tui.SlashCommand{
 	{Name: "/image", ArgsHint: "<path|clear> [prompt]", Description: "Attach a local image or clear staged images"},
 	{Name: "/reload", Description: "Hot-reload models/, agents/, skills/, mcp_servers/, channels/, .env from root"},
 	{Name: "/user", Description: "Show active user, workspace, session path, and asset count"},
+	{Name: "/whoami", Description: "Show current user ID (alias: /id)"},
 	{Name: "/sessions", Description: "List saved sessions for the current user"},
 	{Name: "/resume", ArgsHint: "<id|last>", Description: "Switch to an existing saved session"},
 	{Name: "/new", Description: "Start a fresh session"},
@@ -1271,6 +1306,16 @@ func (c *chatTUIController) HandleCommand(_ context.Context, line string) tui.Co
 				c.st.sess.Meta.ID, c.st.sess.Dir, c.st.sess.AssetCount(),
 			),
 		}
+
+	case "/whoami", "/id":
+		lines := []string{fmt.Sprintf("- **User ID**: `%s`", c.st.uctx.User)}
+		if ch := strings.TrimSpace(c.st.uctx.Meta.Channel); ch != "" {
+			lines = append(lines, fmt.Sprintf("- **Channel**: %s", formatInlineCode(ch)))
+		}
+		if ext := strings.TrimSpace(c.st.uctx.Meta.ExternalID); ext != "" {
+			lines = append(lines, fmt.Sprintf("- **External ID**: %s", formatInlineCode(ext)))
+		}
+		return tui.CommandResult{Output: strings.Join(lines, "\n")}
 
 	case "/sessions":
 		sums, err := c.st.store.List(c.st.uctx.User)

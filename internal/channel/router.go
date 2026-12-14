@@ -495,7 +495,7 @@ func (rt *Runtime) handleMessageTracked(ctx context.Context, msg InboundMessage)
 	// 6. Handle built-in slash commands before invoking the LLM — regardless of
 	// attachments or whitespace separators so /set secrets never leak to LLM/session.jsonl.
 	if slashCmd != "" {
-		if handled, reply, cmdErr := rt.handleSlashCommand(drv, chState, uctx, cfg, msg.ChatID, msg.IsGroup, threadKey, lockKey, slashCmd, slashRest, ag, model); handled {
+		if handled, reply, cmdErr := rt.handleSlashCommand(drv, chState, uctx, cfg, msg, threadKey, lockKey, slashCmd, slashRest, ag, model); handled {
 			finishResp(reply, cmdErr)
 			return
 		}
@@ -783,12 +783,13 @@ func (rt *Runtime) handleSlashCommand(
 	chState *StateStore,
 	uctx *session.UserContext,
 	cfg *config.ChannelConfig,
-	chatID string,
-	isGroup bool,
+	msg InboundMessage,
 	threadKey, lockKey, cmd, rest string,
 	ag *config.AgentConfig,
 	model *config.ModelConfig,
 ) (handled bool, reply string, err error) {
+	chatID := msg.ChatID
+	isGroup := msg.IsGroup
 	switch cmd {
 	case "/new", "/reset", "/clear":
 		stateKey := uctx.User + "\x00" + threadKey
@@ -890,6 +891,9 @@ func (rt *Runtime) handleSlashCommand(
 			ag.Name, model.Name, approval, sess.Usage.InputTokens, sess.Usage.OutputTokens,
 		), nil
 
+	case "/whoami", "/id":
+		return true, formatWhoamiReply(cfg, msg, uctx), nil
+
 	case "/help":
 		return true, strings.Join([]string{
 			"Available commands:",
@@ -900,6 +904,7 @@ func (rt *Runtime) handleSlashCommand(
 			"- `/unset <KEY>` — Remove a saved environment variable",
 			"- `/agent` — Show the bound agent and model for this channel",
 			"- `/status` — Show current session, bound agent, approval policy, and token usage",
+			"- `/whoami` (or `/id`) — Show your user ID, chat ID, and workspace user (for `approval_users` / `allow_users` / `allow_chats`)",
 			"- `/help` — Show this help message",
 		}, "\n"), nil
 
@@ -1018,6 +1023,59 @@ func splitSlashCommand(trimmed string) (cmd, rest string) {
 		return strings.ToLower(trimmed), ""
 	}
 	return strings.ToLower(trimmed[:idx]), strings.TrimSpace(trimmed[idx+1:])
+}
+
+func formatWhoamiReply(cfg *config.ChannelConfig, msg InboundMessage, uctx *session.UserContext) string {
+	senderID := sanitizeInlineSingleLine(msg.SenderID)
+	chatID := sanitizeInlineSingleLine(msg.ChatID)
+	senderName := sanitizeInlineSingleLine(msg.SenderName)
+
+	scope := "direct message"
+	if msg.IsGroup {
+		scope = "group chat"
+	}
+
+	var lines []string
+	if senderID != "" {
+		lines = append(lines, fmt.Sprintf("User ID: %s", formatInlineCode(senderID)))
+	} else {
+		lines = append(lines, "User ID: `(unknown)`")
+	}
+	if senderName != "" {
+		lines = append(lines, fmt.Sprintf("Sender Name: %s", formatInlineCode(senderName)))
+	}
+	lines = append(lines, fmt.Sprintf("Workspace User: %s", formatInlineCode(uctx.User)))
+	lines = append(lines, fmt.Sprintf("Channel: %s (%s · %s)", formatInlineCode(cfg.Name), cfg.Type, scope))
+	if chatID != "" {
+		lines = append(lines, fmt.Sprintf("Chat ID: %s", formatInlineCode(chatID)))
+	}
+
+	cfgPath := formatInlineCode("./channels/" + cfg.Name + ".md")
+	switch {
+	case senderID != "" && msg.IsGroup && chatID != "":
+		lines = append(lines, "", fmt.Sprintf(
+			"Use %s for `approval_users` / `allow_users`, and %s for `allow_chats` in %s.",
+			formatInlineCode(senderID), formatInlineCode(chatID), cfgPath,
+		))
+	case senderID != "":
+		lines = append(lines, "", fmt.Sprintf(
+			"Use %s for `approval_users` / `allow_users` in %s.",
+			formatInlineCode(senderID), cfgPath,
+		))
+	case msg.IsGroup && chatID != "":
+		lines = append(lines, "", fmt.Sprintf(
+			"Use %s for `allow_chats` in %s.",
+			formatInlineCode(chatID), cfgPath,
+		))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func sanitizeInlineSingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return strings.TrimSpace(s)
 }
 
 func approvalModeRank(m tools.ApprovalMode) (int, bool) {
