@@ -341,19 +341,55 @@ user_env:
 
 #### 1. 飞书开放平台后台配置步骤
 
-1. 在[飞书开放平台](https://open.feishu.cn/app)或 [Lark 开发者后台](https://open.larksuite.com/app)创建**企业自建应用**，记录 **App ID** 与 **App Secret**。
-2. 在**添加应用能力**中启用 **机器人（Bot）**。
-3. 在**权限管理**中按需开通以下权限：
-   - `im:message`（或 `im:message.p2p_msg:readonly` + `im:message.group_at_msg:readonly`）
-   - `im:message:send_as_bot`
-   - `im:resource`（收发图片与文件附件）
-   - `im:chat:readonly`（群成员列表 `channel__feishu_list_members` 与群信息）
-   - `im:message.reactions:write_only`（👀 / ✅ 处理状态表情回应）
-   - `cardkit:card:write`（推荐开通以启用平滑的 CardKit v1 流式打字机卡片；若无权限会自动降级为经典卡片 `PATCH` 刷新）
-4. 在**事件与回调**中配置订阅：
-   - **推荐（`mode: websocket`）**：事件与回调均选择**使用长连接接收事件**，添加事件 **`im.message.receive_v1`** 与回调 **`card.action.trigger`**。
+1. **创建应用并开启机器人能力**：
+   - 在[飞书开放平台](https://open.feishu.cn/app)或 [Lark 开发者后台](https://open.larksuite.com/app)创建**企业自建应用**，记录 **App ID**（`cli_...`）与 **App Secret**，并在**添加应用能力**中启用**机器人（Bot）**。
+   - **关于二维码扫码快速创建机器人**：飞书官方 CLI（`npx @larksuite/cli@latest config init --new`）及部分第三方引导工具支持基于设备码流程（`accounts.feishu.cn/oauth/v1/app/registration`）的扫码建应用模式，手机飞书扫码确认后即可自动创建应用并返回 `App ID` / `App Secret`。该接口并非飞书公开文档化 API，`weft` 当前未直接集成；若通过扫码方式快速创建应用，仍建议登录飞书开发者后台按下方 JSON 补齐权限、确认事件与回调订阅（尤其是 `card.action.trigger`）并发布版本。
+
+2. **配置权限（推荐：JSON 批量导入）**：
+   - 进入左侧 **开发配置 → 权限管理**，点击 **批量导入/导出权限**，粘贴下方 JSON 后确认并申请开通。`weft` 全部接口均使用应用身份（`tenant_access_token`）调用，因此权限全部位于 `"tenant"` 下，`"user"` 保持为空数组：
+
+   ```json
+   {
+     "scopes": {
+       "tenant": [
+         "im:message.p2p_msg:readonly",
+         "im:message.group_at_msg:readonly",
+         "im:message:send_as_bot",
+         "im:message:readonly",
+         "im:resource",
+         "im:message.reactions:write_only",
+         "im:chat.members:read",
+         "cardkit:card:write"
+       ],
+       "user": []
+     }
+   }
+   ```
+
+   **权限用途说明**：
+
+   | 权限标识 | 是否必需 | 对应 `weft` 功能 |
+   | --- | --- | --- |
+   | `im:message.p2p_msg:readonly` | 必需（私聊） | 通过 `im.message.receive_v1` 接收用户发给机器人的单聊消息 |
+   | `im:message.group_at_msg:readonly` | 必需（群聊 `@`） | 通过 `im.message.receive_v1` 接收群聊中 `@机器人` 的消息（`group_policy: mention`） |
+   | `im:message:send_as_bot` | 必需 | 发送消息、话题回复、向 `approval_users` 主动私聊发送审批卡片，以及原地 `PATCH` 更新互动卡片 |
+   | `im:message:readonly` | 推荐 | 读取被引用/回复的父消息内容，以及单聊/话题历史记录（`channel__read_history`） |
+   | `im:resource` | 推荐 | 下载入站图片/文件附件，以及上传发送图片/文件（`channel__send_image`、`channel__send_file`） |
+   | `im:message.reactions:write_only` | 推荐 | 添加与移除 👀 / ✅ 处理状态表情回应及 `channel__react` |
+   | `im:chat.members:read` | 可选（群聊） | 获取群成员列表 `channel__feishu_list_members`（使用 `im:chat:readonly` 亦可） |
+   | `cardkit:card:write` | 推荐 | 启用平滑的 CardKit v1 流式打字机卡片（未开通时自动降级为经典卡片 `PATCH` 刷新） |
+   | `im:message.group_msg` | **可选（敏感权限）** | 因飞书将其标记为敏感权限（通常需管理员审批），未默认放入上方 JSON；若需配置 `group_policy: all`（免 `@` 监听群内全部消息）**或**在群聊中使用 `channel__read_history` / 读取群内引用消息，请将其加入 `"tenant"` 列表 |
+
+   > **说明**：
+   > - `GET /open-apis/bot/v3/info` 与卡片回调 `card.action.trigger` **无需额外 API 权限**，开启机器人能力即可使用。
+   > - `weft` 统一使用飞书 `open_id` 识别用户（可通过 `/whoami` 查看），**无需**开通 `contact:user.employee_id:readonly` 等通讯录权限。
+
+3. **配置事件与回调（事件与回调）**：
+   - **推荐（`mode: websocket`）**：先配置好 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 并启动 `weft serve`（飞书后台保存长连接配置前会检测是否已有活跃客户端连接），再在**事件配置**与**回调配置**中均选择**使用长连接接收事件**，添加事件 **`im.message.receive_v1`** 与回调 **`card.action.trigger`**。
    - **Webhook（`mode: webhook`）**：将请求地址设为 `https://<你的域名>/channels/<name>/webhook`（与 `webhook_path` 一致），配置 **Encrypt Key** 与 **Verification Token**，并订阅 `im.message.receive_v1` 与 `card.action.trigger`。
-5. 创建并发布应用版本使权限和订阅生效。
+
+4. **创建并发布应用版本（版本管理与发布）**：
+   - 每次修改权限或事件/回调配置后，均需创建新版本并发布生效；同时确认目标用户（含 `approval_users` 中的审批人）位于应用的**可用范围**内。
 
 #### 2. 渠道配置示例（`./channels/feishu.md`）
 

@@ -181,6 +181,7 @@ Every `weft` root directory follows a strict, container-friendly layout:
     - `domain`: `feishu` (default) | `lark` | custom `http(s)://...`.
     - `app_id`, `app_secret` (required; use `${VAR}` in `./.env`).
     - When `mode: webhook`: `webhook_path` (default `/channels/<name>/webhook`), `verify_token` (`${VAR}`), and `encrypt_key` (`${VAR}` for AES-256-CBC + `X-Lark-Signature` verification).
+    - Feishu Open Platform permissions (batch-importable JSON under `scopes.tenant`, `user: []`): `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`, `im:message:send_as_bot`, `im:message:readonly`, `im:resource`, `im:message.reactions:write_only`, `im:chat.members:read`, `cardkit:card:write` (plus optional sensitive `im:message.group_msg` for `group_policy: all` or group history/quoted-message lookup); subscribe to event `im.message.receive_v1` and callback `card.action.trigger`.
     - Exposes dynamic tools: `channel__send_file`, `channel__send_image`, `channel__read_history`, `channel__react`, `channel__feishu_send_card`, and (in groups) `channel__feishu_list_members`.
   - **For `type: wecom`** (AI Bot WebSocket long connection, DM & group chats, no public domain required):
     - `bot_id`, `secret` (required; use `${VAR}` in `./.env`).

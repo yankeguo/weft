@@ -343,19 +343,55 @@ Feishu / Lark supports **WebSocket Long Connection** (`mode: websocket`, default
 
 #### 1. Feishu Open Platform Console Setup
 
-1. Create a Custom App (企业自建应用) in the [Feishu Open Platform](https://open.feishu.cn/app) or [Lark Developer Console](https://open.larksuite.com/app) and note its **App ID** and **App Secret**.
-2. Under **Add Features** (添加应用能力), enable **Bot** (机器人).
-3. Under **Permissions & Scopes** (权限管理), enable:
-   - `im:message` (or `im:message.p2p_msg:readonly` + `im:message.group_at_msg:readonly`)
-   - `im:message:send_as_bot`
-   - `im:resource` (for inbound/outbound images and files)
-   - `im:chat:readonly` (for `channel__feishu_list_members` and group context)
-   - `im:message.reactions:write_only` (for 👀 / ✅ processing reactions)
-   - `cardkit:card:write` (recommended for smooth CardKit v1 streaming; automatically falls back to classic card `PATCH` updates if unavailable)
-4. Under **Events & Callbacks** (事件与回调):
-   - **Recommended (`mode: websocket`)**: Choose **Receive events through persistent connection** (使用长连接接收事件) for both Events and Callbacks, then subscribe to event **`im.message.receive_v1`** and callback **`card.action.trigger`**.
+1. **Create the app & enable Bot capability**:
+   - In the [Feishu Open Platform](https://open.feishu.cn/app) or [Lark Developer Console](https://open.larksuite.com/app), create a **Custom App** (企业自建应用), copy its **App ID** (`cli_...`) and **App Secret**, and enable **Bot** (机器人) under **Add Features** (添加应用能力).
+   - **About QR-code quick bot setup**: Feishu's official CLI (`npx @larksuite/cli@latest config init --new`) and some third-party onboarding tools support a scan-to-create device flow (`accounts.feishu.cn/oauth/v1/app/registration`) that auto-creates a bot app and returns `App ID` / `App Secret` after scanning a QR code in mobile Feishu/Lark. `weft` does not invoke this undocumented registration endpoint directly; if you bootstrap an app via QR code, still open the Developer Console afterward to batch-import the permissions below, verify event/callback subscriptions (especially `card.action.trigger`), and publish the app version.
+
+2. **Configure permissions (JSON batch import — recommended)**:
+   - Open **Permissions & Scopes** (权限管理) → **Batch Import/Export Permissions** (批量导入/导出权限), paste the JSON below, confirm, and submit. Because `weft` calls Feishu APIs exclusively with `tenant_access_token`, all scopes live under `"tenant"` and `"user"` stays empty:
+
+   ```json
+   {
+     "scopes": {
+       "tenant": [
+         "im:message.p2p_msg:readonly",
+         "im:message.group_at_msg:readonly",
+         "im:message:send_as_bot",
+         "im:message:readonly",
+         "im:resource",
+         "im:message.reactions:write_only",
+         "im:chat.members:read",
+         "cardkit:card:write"
+       ],
+       "user": []
+     }
+   }
+   ```
+
+   **Scope reference**:
+
+   | Scope | Requirement | Used by `weft` for |
+   | --- | --- | --- |
+   | `im:message.p2p_msg:readonly` | Required (DM) | Receiving direct messages via `im.message.receive_v1` |
+   | `im:message.group_at_msg:readonly` | Required (Group `@bot`) | Receiving group `@`-mentions (`group_policy: mention`) via `im.message.receive_v1` |
+   | `im:message:send_as_bot` | Required | Sending messages, thread replies, proactive DM approval cards (`approval_users`), and in-place interactive card `PATCH` updates |
+   | `im:message:readonly` | Recommended | Reading quoted parent messages and DM/thread history (`channel__read_history`) |
+   | `im:resource` | Recommended | Downloading inbound images/files and uploading outbound images/files (`channel__send_image`, `channel__send_file`) |
+   | `im:message.reactions:write_only` | Recommended | Adding/removing 👀 / ✅ processing status reactions and `channel__react` |
+   | `im:chat.members:read` | Optional (Group) | Listing group members via `channel__feishu_list_members` (`im:chat:readonly` also works) |
+   | `cardkit:card:write` | Recommended | Smooth CardKit v1 streaming cards (automatically falls back to classic card `PATCH` updates if omitted) |
+   | `im:message.group_msg` | **Optional (Sensitive)** | Not included in the JSON above because Feishu marks it sensitive (often requires admin review). Add it to `"tenant"` if you set `group_policy: all` (receive all group messages without `@bot`) **or** need `channel__read_history` / quoted-message lookup inside group chats |
+
+   > **Notes**:
+   > - `GET /open-apis/bot/v3/info` and callback `card.action.trigger` require **no extra scopes** beyond enabling the **Bot** capability.
+   > - `weft` identifies Feishu users by `open_id` (also returned by `/whoami`), so `contact:*` scopes such as `contact:user.employee_id:readonly` are **not required**.
+
+3. **Configure Events & Callbacks** (事件与回调):
+   - **Recommended (`mode: websocket`)**: Start `weft serve` with `FEISHU_APP_ID` and `FEISHU_APP_SECRET` first so Feishu detects an active client, then select **Receive events through persistent connection** (使用长连接接收事件) for both **Events** and **Callbacks**, and add event **`im.message.receive_v1`** and callback **`card.action.trigger`**.
    - **Webhook (`mode: webhook`)**: Point the Request URL to `https://<your-host>/channels/<name>/webhook` (matching `webhook_path`), configure **Encrypt Key** and **Verification Token**, and subscribe to `im.message.receive_v1` and `card.action.trigger`.
-5. Publish a version of the app so permissions and subscriptions take effect.
+
+4. **Publish a version** (版本管理与发布):
+   - Create and publish an app version so newly imported permissions and event/callback subscriptions take effect. Ensure target users (including any `approval_users`) are inside the app's **Availability** (可用范围).
 
 #### 2. Channel Configuration (`./channels/feishu.md`)
 
